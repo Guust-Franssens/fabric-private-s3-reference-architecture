@@ -1,0 +1,48 @@
+{
+  "type": "excalidraw",
+  "version": 2,
+  "source": "fabric-private-s3-medallion-demo",
+  "elements": [
+    {"id":"title","type":"text","x":40,"y":30,"width":1320,"height":75,"text":"Fabric + private S3: read with shortcuts, write back with Spark","fontSize":30,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"subtitle","type":"text","x":40,"y":105,"width":1200,"height":45,"text":"Proposed two-VM Azure lab: a private-storage simulation, not physical on-premises","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+
+    {"id":"fabric-boundary","type":"rectangle","x":30,"y":175,"width":520,"height":550,"strokeColor":"#0078d4","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3}},
+    {"id":"fabric-label","type":"text","x":55,"y":190,"width":450,"height":55,"text":"Microsoft Fabric workspace","fontSize":22,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"azure-boundary","type":"rectangle","x":580,"y":175,"width":790,"height":550,"strokeColor":"#495057","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3}},
+    {"id":"azure-label","type":"text","x":605,"y":190,"width":700,"height":55,"text":"Azure VNet: simulated private environment","fontSize":22,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+
+    {"id":"onelake","type":"rectangle","x":70,"y":270,"width":220,"height":160,"strokeColor":"#0078d4","backgroundColor":"#cfe4fa","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"onelake-text","type":"text"}]},
+    {"id":"onelake-text","type":"text","x":82,"y":285,"width":195,"height":142,"text":"OneLake shortcuts\nstaging + three\nlayer schemas","originalText":"OneLake shortcuts\nstaging + three\nlayer schemas","fontSize":19,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"onelake","autoResize":true,"lineHeight":1.25},
+    {"id":"spark","type":"rectangle","x":70,"y":520,"width":220,"height":140,"strokeColor":"#e67700","backgroundColor":"#fff3bf","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"spark-text","type":"text"}]},
+    {"id":"spark-text","type":"text","x":82,"y":525,"width":195,"height":135,"text":"Spark notebook\ntransforms data\nDelta-rs writes","originalText":"Spark notebook\ntransforms data\nDelta-rs writes","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"spark","autoResize":true,"lineHeight":1.25},
+    {"id":"mpe","type":"rectangle","x":330,"y":520,"width":190,"height":140,"strokeColor":"#107c10","backgroundColor":"#dff6dd","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"mpe-text","type":"text"}]},
+    {"id":"mpe-text","type":"text","x":340,"y":545,"width":170,"height":90,"text":"Managed private\nendpoint","originalText":"Managed private\nendpoint","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"mpe","autoResize":true,"lineHeight":1.25},
+
+    {"id":"pls","type":"rectangle","x":610,"y":520,"width":180,"height":140,"strokeColor":"#107c10","backgroundColor":"#dff6dd","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"pls-text","type":"text"}]},
+    {"id":"pls-text","type":"text","x":620,"y":525,"width":160,"height":135,"text":"Private Link\nService +\nStandard LB","originalText":"Private Link\nService +\nStandard LB","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"pls","autoResize":true,"lineHeight":1.25},
+    {"id":"vm1","type":"rectangle","x":820,"y":250,"width":220,"height":410,"strokeColor":"#495057","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3}},
+    {"id":"vm1-label","type":"text","x":840,"y":260,"width":190,"height":45,"text":"VM 1: Windows","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"top"},
+    {"id":"gateway","type":"rectangle","x":840,"y":320,"width":180,"height":110,"strokeColor":"#0078d4","backgroundColor":"#cfe4fa","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"gateway-text","type":"text"}]},
+    {"id":"gateway-text","type":"text","x":850,"y":330,"width":160,"height":90,"text":"On-premises\ndata gateway","originalText":"On-premises\ndata gateway","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"gateway","autoResize":true,"lineHeight":1.25},
+    {"id":"relay","type":"rectangle","x":840,"y":520,"width":180,"height":110,"strokeColor":"#107c10","backgroundColor":"#dff6dd","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"relay-text","type":"text"}]},
+    {"id":"relay-text","type":"text","x":850,"y":530,"width":160,"height":90,"text":"Separate TCP\nforwarder","originalText":"Separate TCP\nforwarder","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"relay","autoResize":true,"lineHeight":1.25},
+    {"id":"minio","type":"rectangle","x":1100,"y":350,"width":230,"height":200,"strokeColor":"#5c2d91","backgroundColor":"#e8daef","fillStyle":"solid","strokeWidth":2,"roundness":{"type":3},"boundElements":[{"id":"minio-text","type":"text"}]},
+    {"id":"minio-text","type":"text","x":1110,"y":360,"width":210,"height":180,"text":"VM 2: MinIO / S3\nstaging\nbronze / silver / gold","originalText":"VM 2: MinIO / S3\nstaging\nbronze / silver / gold","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"center","verticalAlign":"middle","containerId":"minio","autoResize":true,"lineHeight":1.25},
+
+    {"id":"read-label","type":"text","x":610,"y":265,"width":190,"height":45,"text":"1  READ via gateway","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"read-storage-gateway","type":"arrow","x":1020,"y":375,"width":80,"height":0,"strokeColor":"#0078d4","strokeWidth":3,"points":[[0,0],[80,0]],"startArrowhead":"arrow","endArrowhead":null},
+    {"id":"read-gateway-onelake","type":"arrow","x":290,"y":375,"width":550,"height":0,"strokeColor":"#0078d4","strokeWidth":3,"points":[[0,0],[550,0]],"startArrowhead":"arrow","endArrowhead":null},
+    {"id":"read-onelake-spark","type":"arrow","x":180,"y":430,"width":0,"height":90,"strokeColor":"#0078d4","strokeWidth":3,"points":[[0,0],[0,90]],"startArrowhead":null,"endArrowhead":"arrow"},
+    {"id":"write-label","type":"text","x":70,"y":680,"width":430,"height":43,"text":"2  WRITE via Private Link, not the gateway","fontSize":17,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"write-spark-mpe","type":"arrow","x":290,"y":590,"width":40,"height":0,"strokeColor":"#107c10","strokeWidth":3,"points":[[0,0],[40,0]],"startArrowhead":null,"endArrowhead":"arrow"},
+    {"id":"write-mpe-pls","type":"arrow","x":520,"y":590,"width":90,"height":0,"strokeColor":"#107c10","strokeWidth":3,"points":[[0,0],[90,0]],"startArrowhead":null,"endArrowhead":"arrow"},
+    {"id":"write-pls-relay","type":"arrow","x":790,"y":575,"width":50,"height":0,"strokeColor":"#107c10","strokeWidth":3,"points":[[0,0],[50,0]],"startArrowhead":null,"endArrowhead":"arrow"},
+    {"id":"write-relay-storage","type":"arrow","x":1020,"y":575,"width":80,"height":75,"strokeColor":"#107c10","strokeWidth":3,"points":[[0,0],[40,0],[40,-75],[80,-75]],"startArrowhead":null,"endArrowhead":"arrow"},
+
+    {"id":"status","type":"text","x":40,"y":760,"width":1300,"height":100,"text":"Two-VM lab is planned, not validated. Both VMs are in Azure.\nA physical on-premises target requires a private route and separate verification.","fontSize":19,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"preview","type":"text","x":40,"y":890,"width":1300,"height":135,"text":"Alternative: PLS Direct Connect (public preview) can remove the load balancer and TCP forwarder.\nThe gateway still handles shortcut reads. Region, routing and cost restrictions apply.","fontSize":18,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"},
+    {"id":"cache","type":"text","x":40,"y":1030,"width":1300,"height":45,"text":"Fabric processes data and may cache reads. CMK is not demonstrated here.","fontSize":17,"fontFamily":2,"strokeColor":"#000000","textAlign":"left","verticalAlign":"top"}
+  ],
+  "appState": {"viewBackgroundColor":"#ffffff","gridSize":null},
+  "files": {}
+}

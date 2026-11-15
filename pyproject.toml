@@ -1,0 +1,91 @@
+[project]
+name = "fabric-private-s3-medallion-demo"
+version = "0.1.0"
+description = "Fabric shortcut reads and private S3 Delta writeback demo"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["boto3>=1.35", "cryptography>=42"]
+
+[dependency-groups]
+dev = [
+    "deltalake==1.6.3",
+    "pyarrow>=19,<26",
+    "pylint>=4.0",
+    "pytest>=8.0",
+    "ruff>=0.15",
+    "tzdata>=2025.2; sys_platform == 'win32'",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.ruff]
+exclude = [
+    ".bzr", ".direnv", ".eggs", ".git", ".git-rewrite", ".hg",
+    ".ipynb_checkpoints", ".mypy_cache", ".nox", ".pants.d",
+    ".pyenv", ".pytest_cache", ".pytype", ".ruff_cache", ".svn",
+    ".tox", ".venv", ".vscode", "__pypackages__", "_build",
+    "buck-out", "build", "dist", "node_modules", "site-packages", "venv",
+]
+line-length = 120
+indent-width = 4
+target-version = "py311"
+builtins = ["spark", "display", "notebookutils"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = []
+fixable = ["ALL"]
+unfixable = []
+dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+docstring-code-format = false
+docstring-code-line-length = "dynamic"
+
+[tool.pylint.format]
+max-line-length = 120
+
+[tool.pylint.main]
+fail-under = 10
+ignore = ["CVS"]
+ignore-patterns = ["^\\.#"]
+jobs = 1
+limit-inference-results = 100
+persistent = true
+py-version = "3.11"
+
+[tool.pylint.basic]
+argument-naming-style = "snake_case"
+attr-naming-style = "snake_case"
+class-attribute-naming-style = "any"
+class-const-naming-style = "UPPER_CASE"
+class-naming-style = "PascalCase"
+const-naming-style = "UPPER_CASE"
+docstring-min-length = -1
+function-naming-style = "snake_case"
+good-names = ["i", "l", "j", "k", "ex", "Run", "_", "df", "f", "k", "v"]
+inlinevar-naming-style = "any"
+method-naming-style = "snake_case"
+module-naming-style = "snake_case"
+no-docstring-rgx = "^_"
+property-classes = ["abc.abstractproperty"]
+variable-naming-style = "snake_case"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1100" viewBox="0 0 1400 1100" role="img" aria-labelledby="title description">
+  <title id="title">Fabric private S3 architecture</title>
+  <desc id="description">Proposed two-VM Azure simulation: read from MinIO through the on-premises data gateway and OneLake shortcuts; write Delta results from a Fabric notebook through a managed private endpoint, Private Link Service, load balancer and separate TCP forwarder.</desc>
+  <defs>
+    <marker id="read-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#0078d4"/>
+    </marker>
+    <marker id="write-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#107c10"/>
+    </marker>
+  </defs>
+  <rect width="1400" height="1100" fill="#fff"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#000">
+    <text x="40" y="58" font-size="30">Fabric + private S3: read with shortcuts, write back with Spark</text>
+    <text x="40" y="124" font-size="18">Proposed two-VM Azure lab: a private-storage simulation, not physical on-premises</text>
+
+    <rect x="30" y="175" width="520" height="550" rx="12" fill="none" stroke="#0078d4" stroke-width="2"/>
+    <text x="55" y="213" font-size="22">Microsoft Fabric workspace</text>
+    <rect x="580" y="175" width="790" height="550" rx="12" fill="none" stroke="#495057" stroke-width="2"/>
+    <text x="605" y="213" font-size="22">Azure VNet: simulated private environment</text>
+
+    <rect x="70" y="270" width="220" height="160" rx="12" fill="#cfe4fa" stroke="#0078d4" stroke-width="2"/>
+    <text x="180" y="324" font-size="19" text-anchor="middle">
+      <tspan x="180">OneLake shortcuts</tspan>
+      <tspan x="180" dy="24">staging + three</tspan>
+      <tspan x="180" dy="24">layer schemas</tspan>
+    </text>
+    <rect x="70" y="520" width="220" height="140" rx="12" fill="#fff3bf" stroke="#e67700" stroke-width="2"/>
+    <text x="180" y="563" font-size="18" text-anchor="middle">
+      <tspan x="180">Spark notebook</tspan>
+      <tspan x="180" dy="23">transforms data</tspan>
+      <tspan x="180" dy="23">Delta-rs writes</tspan>
+    </text>
+    <rect x="330" y="520" width="190" height="140" rx="12" fill="#dff6dd" stroke="#107c10" stroke-width="2"/>
+    <text x="425" y="582" font-size="18" text-anchor="middle">
+      <tspan x="425">Managed private</tspan>
+      <tspan x="425" dy="23">endpoint</tspan>
+    </text>
+    <rect x="610" y="520" width="180" height="140" rx="12" fill="#dff6dd" stroke="#107c10" stroke-width="2"/>
+    <text x="700" y="563" font-size="18" text-anchor="middle">
+      <tspan x="700">Private Link</tspan>
+      <tspan x="700" dy="23">Service +</tspan>
+      <tspan x="700" dy="23">Standard LB</tspan>
+    </text>
+    <rect x="820" y="250" width="220" height="410" rx="12" fill="none" stroke="#495057" stroke-width="2"/>
+    <text x="930" y="279" font-size="18" text-anchor="middle">VM 1: Windows</text>
+    <rect x="840" y="320" width="180" height="110" rx="12" fill="#cfe4fa" stroke="#0078d4" stroke-width="2"/>
+    <text x="930" y="368" font-size="18" text-anchor="middle">
+      <tspan x="930">On-premises</tspan>
+      <tspan x="930" dy="23">data gateway</tspan>
+    </text>
+    <rect x="840" y="520" width="180" height="110" rx="12" fill="#dff6dd" stroke="#107c10" stroke-width="2"/>
+    <text x="930" y="568" font-size="18" text-anchor="middle">
+      <tspan x="930">Separate TCP</tspan>
+      <tspan x="930" dy="23">forwarder</tspan>
+    </text>
+    <rect x="1100" y="350" width="230" height="200" rx="12" fill="#e8daef" stroke="#5c2d91" stroke-width="2"/>
+    <text x="1215" y="427" font-size="18" text-anchor="middle">
+      <tspan x="1215">VM 2: MinIO / S3</tspan>
+      <tspan x="1215" dy="23">staging</tspan>
+      <tspan x="1215" dy="23">bronze / silver / gold</tspan>
+    </text>
+
+    <text x="610" y="284" font-size="18">1  READ via gateway</text>
+    <text x="70" y="697" font-size="17">2  WRITE via Private Link, not the gateway</text>
+    <g fill="none" stroke-width="3">
+      <path d="M1020 375 H1100" stroke="#0078d4" marker-start="url(#read-arrow)"/>
+      <path d="M290 375 H840" stroke="#0078d4" marker-start="url(#read-arrow)"/>
+      <path d="M180 430 V520" stroke="#0078d4" marker-end="url(#read-arrow)"/>
+      <path d="M290 590 H330" stroke="#107c10" marker-end="url(#write-arrow)"/>
+      <path d="M520 590 H610" stroke="#107c10" marker-end="url(#write-arrow)"/>
+      <path d="M790 575 H840" stroke="#107c10" marker-end="url(#write-arrow)"/>
+      <path d="M1020 575 H1060 V500 H1100" stroke="#107c10" marker-end="url(#write-arrow)"/>
+    </g>
+
+    <text x="40" y="780" font-size="19">
+      <tspan x="40">Two-VM lab is planned, not validated. Both VMs are in Azure.</tspan>
+      <tspan x="40" dy="25">A physical on-premises target requires a private route and separate verification.</tspan>
+    </text>
+    <text x="40" y="910" font-size="18">
+      <tspan x="40">Alternative: PLS Direct Connect (public preview) can remove the load balancer and TCP forwarder.</tspan>
+      <tspan x="40" dy="24">The gateway still handles shortcut reads. Region, routing and cost restrictions apply.</tspan>
+    </text>
+    <text x="40" y="1049" font-size="17">Fabric processes data and may cache reads. CMK is not demonstrated here.</text>
+  </g>
+</svg>
