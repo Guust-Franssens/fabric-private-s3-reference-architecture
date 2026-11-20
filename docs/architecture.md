@@ -1,22 +1,23 @@
 # Architecture
 
-## What exists and what is proposed
+## What was rehearsed
 
 The original rehearsal used **one Azure VM** for both the on-premises data gateway and MinIO. Its notebook wrote to
 that VM through a Fabric managed private endpoint, Azure Private Link Service and an internal load balancer. The
 VM was the S3 server, not a forwarder to another machine. That earlier setup demonstrated private S3 write/readback
 in Azure, not writeback to a physical on-premises server.
 
-The editable [architecture diagram](architecture.excalidraw), also shown as an [SVG preview](architecture.svg),
-shows a **proposed two-VM lab**:
+The editable [logo-based SVG](architecture.svg), also available as a [high-resolution PNG](architecture.png)
+and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **two-VM lab**:
 
 - **VM 1:** Windows on-premises data gateway plus a separate TCP forwarder.
 - **VM 2:** MinIO serving an S3-compatible bucket. It represents the private data source, but is still in Azure.
 - **Fabric:** a schema-enabled Lakehouse, read-only S3 shortcuts and one Spark notebook.
 - **Azure networking:** a Standard Load Balancer and Private Link Service for the notebook's outbound connection.
 
-This topology and the sanitized notebook have not yet been validated together. The forwarding service, VM
-bootstrap, Azure infrastructure and Fabric item provisioning are not supplied as deployable IaC yet.
+The notebook ran in a dedicated two-VM Azure lab, was reset, and ran again. All five Delta tables were read
+independently through the gateway-backed schema shortcuts after each run. Setup and recovery involved manual steps;
+the experimental deployment helpers are not a verified hands-off recipe.
 
 ## Read and write are different connections
 
@@ -60,15 +61,15 @@ Central is not in the published preview-region list. The documentation also list
 hour per Direct Connect resource** from 15 October 2026, before other charges. Check current availability, limitations
 and pricing before choosing it. This repo does not provision or validate that alternative.
 
-## Future deployment automation
+## Experimental deployment
 
-The intended follow-up is Bicep for Azure networking, VM infrastructure and Key Vault, plus a small Python/`fab`
-orchestration layer for Fabric items and binding. It must default to a plan, require `--confirm` for meaningful costs
-or destructive operations, reuse explicitly selected capacity, and clearly identify manual gateway registration and
-approval steps. Teardown must distinguish newly created resources from existing capacity, workspaces and data.
+The [setup guide](setup.md) describes the Bicep and Python/`fab` helpers. They default to a local plan and require
+`--confirm` for deployment or recovery checks. They reuse an explicitly selected Fabric capacity, while gateway
+registration, MinIO access setup, private endpoint approval and shortcuts remain manual. The helpers do not delete
+the workspace or resource group; inspect the dedicated lab before following the manual cleanup steps.
 
-For a release claim, deploy from a clean environment and verify the exact notebook run, independently read all five
-Delta outputs from MinIO, reset the dedicated demo data, and rerun. No current result substitutes for that check.
+Repeat the notebook run, independent five-table read, scoped reset and replay in each new environment. The Azure lab
+rehearsal does not establish that the same network path works against a physical on-premises system.
 
 ## References
 

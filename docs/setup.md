@@ -1,30 +1,277 @@
 # Setup and replay
 
-This is a manual starting point, not a tested deployment recipe. The current public notebook and the proposed
-two-VM lab still need a clean-environment end-to-end rehearsal.
+This is a manual starting point, not an unattended deployment recipe. A dedicated two-VM Azure lab was configured
+with manual setup and recovery, then the notebook, scoped reset and replay were verified.
+
+## Install through a trusted package mirror
+
+The public lockfile records PyPI download URLs. If your network requires a mirror, changing the index alone does
+not redirect `uv sync --locked`. Export the locked versions and hashes, install them from your trusted mirror,
+then verify the environment against the original lockfile:
+
+```powershell
+# Skip this command if .venv already exists.
+uv venv --python 3.11
+New-Item -ItemType Directory -Force .cache
+uv export --locked --group dev --no-emit-project --output-file .cache\locked-requirements.txt
+uv pip sync --python .venv\Scripts\python.exe --default-index <trusted-mirror-url> --require-hashes --strict .cache\locked-requirements.txt
+uv sync --locked --python 3.11 --group dev --offline
+```
+
+If the mirror uses a CA in your operating system's trust store, add `--native-tls` to `uv pip sync`. Do not
+disable certificate verification. The mirror must provide the locked distributions and their matching hashes.
+
+## Experimental dedicated lab
+
+The helpers below have local tests and were used during a manually recovered Azure lab deployment, but have not been
+verified as an unattended end-to-end deployment. They create a new resource group and Fabric workspace; they do not
+reuse an existing group or workspace. The selected Fabric capacity is reused. No cloud calls are made by the default
+plans. Creating VMs, Bastion, NAT, private networking, Key Vault and publishing an Environment can incur charges.
+
+**Do not run a confirmed lab deployment yet.** The current-state workflow has not been independently established as
+a reliable unattended deployment and retains the limitations described below.
+
+Confirmed deployment also requires `--exclusive-lab`: you must control the new group, vault and workspace exclusively
+during deployment and cleanup. Azure and Fabric do not atomically guard every create or cleanup operation, so another
+administrator can race these checks. If exclusivity cannot be assured, do not run the confirmed commands.
+
+Use a trusted local project directory, `.cache`, and SSH public-key file. Do not use network shares, device paths or
+pipes, and do not allow another user to change these paths while a command runs. The helpers do not defend against
+concurrent local path replacement.
+
+For a new disposable lab, `--current-network-review` starts a base-only deployment and then checks the current
+gateway attachments, effective NSG rules, and security-admin policy before the forwarder is configured. Review
+the actual resource inventory before resuming. These checks do not prove resource history or prevent changes
+between observations; VM-local access and later network-rule changes remain outside the checked boundary.
+Do not use this mode to adopt an existing lab. The older signed-evidence workflow remains experimental.
+
+On a disposable current-network-review lab, `--allow-existing-inbound-rules` explicitly skips the extra
+Windows cross-check of other inbound allow rules; the scoped listener rule and Azure network checks remain.
+Other Windows rules may permit additional traffic if the network boundary changes. After inspecting a
+failed forwarder, `--retry-known-forwarder-failure` permits retry only for the specifically recognized
+inbound-rule failure. Both flags apply to `resume` and still require `--confirm --exclusive-lab`.
+
+Install and authenticate the Azure CLI, Bicep and `fab` CLI. For an existing Azure CLI session, use
+`fab auth login --azure-cli`. Keep the intended Azure subscription explicit. The included Bastion Standard supports
+a native SSH tunnel to the Linux VM and incurs additional charges. Create a
+dedicated RSA key pair of at least 2048 bits and keep its private key protected. The PEM format also supports portal
+SSH. For example, if the target does not already exist:
+
+```powershell
+New-Item -ItemType Directory -Force .cache
+ssh-keygen -t rsa -b 3072 -m PEM -f .cache\minio-lab-rsa
+```
+
+Choose a passphrase when prompted. The example configuration points to the resulting public key; Bastion needs the
+matching private key. The helper validates the public key, not the format of the private key. See the
+[Bastion Linux SSH requirements](https://learn.microsoft.com/en-us/azure/bastion/bastion-connect-vm-ssh-linux).
+Arrange a server certificate for the chosen S3 FQDN, its matching private key, and the trusted CA bundle. The
+gateway must trust the same CA. The MinIO Community server is built from a pinned source commit; the archived
+project is unmaintained and AGPL-licensed.
+
+Copy `infra\lab.example.json` to `.cache\lab.json` and replace every placeholder. Generate `lab_id` with
+`uv run python -c "import secrets; print(secrets.token_hex(16))"`. Supply the subscription ID, operator Entra
+object ID, valid Azure region, VM administrator names, SSH **public** key path and S3 hostname. Keep this file and
+the private key in the ignored `.cache` directory; never commit them.
+
+```powershell
+# Plan only; no Azure calls.
+uv run python -m scripts.deploy_lab deploy --config .cache\lab.json
+
+# Only after reviewing the deployment plan, approving the charges, and confirming exclusive control:
+uv run python -m scripts.deploy_lab deploy --config .cache\lab.json --base-only --current-network-review --confirm --exclusive-lab
+
+# Inspect the new group's resource inventory and policy before continuing:
+az resource list --subscription <subscription-id> --resource-group <new-lab-resource-group> --output table
+uv run python -m scripts.deploy_lab resume --config .cache\lab.json --current-network-review --confirm --exclusive-lab
+```
+
+The confirmed deployment requires an interactive terminal. Azure CLI prompts for the Windows administrator password
+as a masked `secureString`; it is not placed in the configuration, process arguments, parameter file or local state.
+The helper records ownership and non-secret deployment outputs in an ignored file under `.cache`. Retain that file
+until cleanup. A failed deployment may leave billable resources; inspect the record and Azure before continuing.
+
+After deployment, place the server key in `.cache`, then validate and provision the MinIO root credentials and TLS
+material. The CA bundle and server certificate contain public certificates only. The helper validates the certificate
+chain, FQDN and key locally; it will not overwrite existing MinIO secrets.
+
+The template disables public Key Vault access and creates a private endpoint and DNS link for the lab VNet. Fabric
+Spark also needs an approved managed private endpoint to the vault. The operator must open a loopback SSH tunnel
+before confirmed provisioning. This private-vault setup was used in the manually configured Azure lab.
+
+Retrieve the Linux VM's public SSH host key through the authenticated Azure control plane:
+
+```powershell
+az vm run-command invoke --subscription <subscription-id> --resource-group <lab-resource-group> --name inventory-minio --command-id RunShellScript --scripts "cat /etc/ssh/ssh_host_ed25519_key.pub"
+```
+
+Verify the response and save one line in `.cache\minio-known-hosts` containing
+`inventory-minio-<lab-id> ssh-ed25519 <public-key>`. Do not copy private keys or disable host-key checking.
+In two separate terminals, keep the Bastion tunnel and SSH forward open:
+
+```powershell
+# Terminal 1: the VM resource ID must identify this dedicated lab.
+az network bastion tunnel --subscription <subscription-id> --resource-group <lab-resource-group> --name inventory-bastion --target-resource-id <minio-vm-resource-id> --resource-port 22 --port 50022
+
+# Terminal 2: the vault name and SSH user must match the lab deployment.
+ssh -N -F none -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none -o UserKnownHostsFile=.cache\minio-known-hosts -o HostKeyAlias=inventory-minio-<lab-id> -o IdentitiesOnly=yes -i .cache\minio-lab-rsa -p 50022 -L 127.0.0.1:18443:<vault-name>.vault.azure.net:443 <minio-admin>@127.0.0.1
+```
+
+The private key passphrase, if set, is entered at the SSH prompt. The helper verifies the vault's real TLS hostname
+through the local tunnel and does not use HTTP proxies. Keep both terminals open through MinIO setup, then stop
+those two tunnel commands.
+
+```powershell
+uv run python -m scripts.provision_minio --config .cache\lab.json --certificate .cache\server.crt --private-key .cache\server.key --ca-bundle .cache\ca.crt
+uv run python -m scripts.provision_minio --config .cache\lab.json --certificate .cache\server.crt --private-key .cache\server.key --ca-bundle .cache\ca.crt --vault-tunnel-port 18443 --confirm --exclusive-lab
+```
+
+If provisioning fails after a write, inspect the new lab vault before retrying. Once cloud-init and Key Vault role
+propagation finish, generate the seed files using the [README](../README.md) commands. With both tunnel terminals
+still open, plan and then optionally run the MinIO setup:
+
+```powershell
+uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory
+uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory --vault-tunnel-port 18443 --confirm --exclusive-lab
+```
+
+The confirmed setup starts MinIO, creates separate scoped identities, uploads the synthetic CSVs and checks access.
+If a setup attempt fails or its outcome is ambiguous, inspect the recorded state and lab before any recovery; do not
+blindly retry. The manual setup below is an alternative, not an additional step.
+
+Create the Fabric workspace on an existing, active capacity. Use a new workspace name and its capacity ID; the
+helper imports the checked-in Environment and notebook definitions and binds the notebook locally.
+
+```powershell
+uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt
+uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt --confirm --exclusive-lab
+```
+
+The helper records asynchronous operation IDs before polling, so known in-progress operations can be resumed with
+the same command. If a request's outcome is unknown, or an item creation fails, it stops rather than creating a
+duplicate; inspect Fabric and the private record before any manual recovery, even if the item is not yet visible.
+For an asynchronous Environment publish, the helper normally accepts a target version only from the submission
+response or the recorded operation's result. If that result is absent, invalid or uncorrelated, inspect the operation
+and Environment before retrying. For a known pending publish whose operation record is unusable, you can rerun the
+confirmed deploy command with `--adopt-published-environment`. This explicitly adopts the Environment's current
+successful publish and target version, rather than proving they came from the recorded operation. The helper checks
+the Environment identity, overall success, and any reported component states; it does not adopt a recorded failed
+operation. Do not edit the ownership record to force recovery. Redeploying replaces the remote notebook definition,
+including saved outputs, with the local source.
+
+Approve the managed private endpoint under the Azure Private Link Service's **Private endpoint connections**.
+Fabric's API may omit the endpoint's FQDN from its response; verify the requested S3 hostname in the Fabric portal
+before running the notebook.
+
+Separately, create a workspace managed private endpoint for the dedicated Key Vault, using the vault's Azure resource
+ID and the `vault` subresource if prompted. After reviewing any charges, approve only that endpoint's request in the
+vault's **Networking > Private endpoint connections**. Confirm that the Fabric endpoint is provisioned and approved.
+The notebook uses the submitting user's identity to read the writer secret, so grant that user permission to read it.
+See [Fabric managed private endpoints](https://learn.microsoft.com/en-us/fabric/security/security-managed-private-endpoints-create)
+and [Spark secret access](https://learn.microsoft.com/en-us/fabric/data-engineering/spark-best-practices-security#accessing-azure-key-vault-akv-from-notebook).
+
+Install and register the gateway on the Windows VM, and create the S3 shortcuts separately. Creating a gateway cluster
+requires user-based authentication; the gateway recovery key must be kept secure. The deployment helper does not
+install or register the gateway or accept its license. Do not run the notebook until all prerequisites and permissions
+are verified. See [Add-DataGatewayCluster](https://learn.microsoft.com/en-us/powershell/module/datagateway/add-datagatewaycluster).
+
+For cleanup, stop all jobs and writers, verify the workspace and group are dedicated, and back up anything needed.
+**The helpers do not delete the workspace or resource group.** An administrator must inspect and delete the dedicated
+Fabric workspace first, then the dedicated Azure resource group. Workspace deletion removes **all** its items and data;
+group deletion removes **both VM disks**, MinIO data and the lab vault. Do not delete the shared capacity, other
+workspaces or backups. Key Vault soft-delete retention still applies.
+
+The following commands inspect recorded operations and inventory or verify group absence; they do not perform
+deletion. A manually deleted workspace cannot currently be reconciled automatically, so retain the ownership record
+and inspect it before manual cleanup.
+
+```powershell
+uv run python -m scripts.deploy_fabric teardown --config .cache\lab.json
+uv run python -m scripts.deploy_fabric teardown --config .cache\lab.json --confirm
+uv run python -m scripts.deploy_lab teardown --config .cache\lab.json
+uv run python -m scripts.deploy_lab teardown --config .cache\lab.json --confirm --exclusive-lab
+```
 
 ## Prerequisites
 
-1. Create a dedicated test bucket and an S3-compatible HTTPS endpoint. For the proposed lab, run MinIO on VM 2 and
+1. Create a dedicated test bucket and an S3-compatible HTTPS endpoint. For the lab, run MinIO on VM 2 and
    the on-premises data gateway plus a separate TCP forwarder on Windows VM 1. Configure private networking as
    described in [architecture](architecture.md).
-2. Arrange a trusted public CA and a server certificate matching the S3 hostname. Give the gateway access to MinIO
-   and configure a Fabric managed private endpoint to the approved Private Link Service for writeback.
+2. Arrange a CA trusted by the gateway and notebook, and a server certificate matching the S3 hostname. Give the
+   gateway access to MinIO and configure a Fabric managed private endpoint to the approved Private Link Service for
+   writeback.
 3. Use a reader identity for the gateway shortcuts. Use a different writer identity limited to the `bronze/`,
    `silver/` and `gold/` prefixes. Never grant the notebook write access to `staging/`.
 4. Create a Fabric workspace on an active capacity and a **schema-enabled** Lakehouse. Create an Environment with
-   Fabric runtime 1.3, `deltalake==1.6.3`, `pyarrow>=19` and `cryptography`, and publish it.
+   Fabric runtime 2.0, `deltalake==1.6.3`, `pyarrow>=19` and `cryptography`, and publish it.
 5. In Key Vault, store the writer credentials as one secret whose JSON object has exactly `access_key`,
    `secret_key`, `region` and `endpoint_url`. The URL must be the HTTPS hostname that resolves through the managed
    private endpoint. Ensure the notebook identity can read the secret and, if the vault is private, can reach it.
    Never paste actual credentials or private keys into the notebook, this repository or command history.
 
+## Manual MinIO setup
+
+These steps are an alternative to the experimental setup helper and are **not covered by its confirmation flags**.
+Review and explicitly approve the resulting changes and charges before performing them. The policies have been
+exercised against local Windows and Linux builds of the pinned MinIO source. The Azure VMs, Fabric and gateway
+were also exercised together in the manually configured lab.
+
+1. Connect to the Linux VM through Bastion and check that cloud-init completed successfully before starting the
+   service. The provisioner stores its root username and password in the dedicated vault as `minio-root-user` and
+   `minio-root-password`. Use those only for initial administration, never for the gateway or notebook.
+2. Obtain an approved, compatible MinIO `mc` client; the bootstrap does not install it. Configure it to verify the
+   server certificate using the trusted CA and connect to `https://<s3-fqdn>:9000`. The embedded console on port
+   9001 is an object browser, not the user/policy administration interface in current MinIO Community builds.
+   `mc` can save alias credentials in its config and its user-creation command accepts secrets as process
+   arguments. Use a private, single-operator administration environment and approved secret handling; do not put
+   credentials in shell history or the repository. If process-argument exposure is unacceptable, stop and use an
+   approved administration method instead. Remove the temporary client configuration when finished.
+3. Create the dedicated `fabric-inventory-demo` bucket without enabling versioning. Create separate random,
+   non-root identities and attach the matching policy from [`infra\minio`](../infra/minio). These policies target
+   the default bucket; if using another bucket, adjust all bucket ARNs in private copies before applying them.
+   On the machine running `mc`, use [`mc admin policy create`](https://minio.community/community/minio-object-store/reference/minio-mc-admin/mc-admin-policy-create.html)
+   for each file, create the users, then use [`mc admin policy attach`](https://minio.community/community/minio-object-store/reference/minio-mc-admin/mc-admin-policy-attach.html)
+   for the corresponding user. Do not use MinIO's broad built-in `readwrite` policy. Verify these permissions
+   against the actual connector and client:
+
+   | Identity | Bucket permissions | Object permissions |
+   | --- | --- | --- |
+   | Gateway reader | `s3:GetBucketLocation`, `s3:ListBucket` | `s3:GetObject` on `staging/`, `bronze/`, `silver/`, `gold/` |
+   | Notebook writer | `s3:GetBucketLocation`, `s3:ListBucket` for the three output prefixes | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on `bronze/`, `silver/`, `gold/` only |
+   | Reset operator | `s3:GetBucketVersioning`, `s3:ListBucket` for the three output prefixes | `s3:PutObject`, `s3:DeleteObject` on those prefixes only |
+
+   Allow bucket listing for the gateway's discovery, but do not grant it object writes. Restrict writer and reset
+   listing with `s3:prefix` conditions, including each layer prefix and its descendants. Delta-rs needs delete
+   permission for temporary files, but the notebook writer must not write or delete `staging/`. MinIO denies actions
+   not explicitly granted; if the actual client needs an additional operation, investigate and grant only the
+   needed action and prefix. Test both allowed and denied access on the dedicated bucket before proceeding. See
+   [MinIO policy management](https://minio.community/community/minio-object-store/administration/identity-access-management/policy-based-access-control.html),
+   [Delta-rs S3 permissions](https://delta-io.github.io/delta-rs/latest/integrations/object-storage/s3/) and
+   [S3 shortcut authorization](https://learn.microsoft.com/en-us/fabric/onelake/create-s3-shortcut#authorization).
+4. Using an authorized seed identity, upload the two generated CSV files to `staging/` and create zero-byte
+   `bronze/`, `silver/` and `gold/` folder markers. Do not upload the manifest. Independently confirm the four
+   paths and the two CSV filenames before creating shortcuts.
+5. In the dedicated vault, create the notebook writer secret named `inventory-s3-writer` through an approved
+   secure input. Its value is a JSON object with exactly these four string fields:
+
+   ```json
+   {"access_key":"<writer-access-key>","secret_key":"<writer-secret-key>","region":"us-east-1","endpoint_url":"https://<s3-fqdn>:9000"}
+   ```
+
+   Use the configured MinIO signing region and hostname, not literal placeholders. The notebook's executing user
+   must have permission to read this secret. Pass the reader credentials only to the gateway connection. Never
+   display the secret in a notebook or put it in a command argument or tracked file.
+
 ## Seed data and create shortcuts
 
-Run the local generation commands from the [README](../README.md). Upload only the two CSVs to `staging/` in the
-dedicated S3 bucket. Create empty `bronze/`, `silver/` and `gold/` layer prefixes or zero-byte folder markers.
+Run the local generation commands from the [README](../README.md) and complete either the helper or manual MinIO
+setup above.
 
-Create these read-only S3-compatible shortcuts using the gateway connection:
+Install a **standard** on-premises data gateway on the Windows VM and trust the MinIO CA there. Verify the gateway
+machine can list and read the bucket using the reader identity. Create an S3-compatible connection through that
+gateway with the non-bucket URL `https://<s3-fqdn>:9000`, select the dedicated bucket, and use the reader
+credentials. See [gateway-backed shortcuts](https://learn.microsoft.com/en-us/fabric/onelake/create-on-premises-shortcut).
+Create these read-only shortcuts within that bucket:
 
 | Lakehouse path | S3 target |
 | --- | --- |
@@ -33,9 +280,11 @@ Create these read-only S3-compatible shortcuts using the gateway connection:
 | `Tables/silver` | `/silver` |
 | `Tables/gold` | `/gold` |
 
-The layer shortcuts are **schema shortcuts**, so they can discover Delta tables created under each target. Confirm
-that the layer schemas are empty before the first run. The explicit `Files/staging` name is a readability exception
-for this demo.
+The layer shortcuts are **schema shortcuts** that discover Delta tables created under each target.
+Microsoft documents [schema shortcuts](https://learn.microsoft.com/en-us/fabric/data-engineering/lakehouse-schemas#bring-multiple-tables-with-schema-shortcut)
+and gateway-backed S3-compatible shortcuts separately; this combination was verified in the two-VM Azure lab.
+Confirm that the layer schemas are empty before the first run. The explicit `Files/staging` name is a readability
+exception for this demo.
 
 ## Bind and import the notebook
 
@@ -69,8 +318,8 @@ template, then rebind it; do not reformat the generated copy before importing. T
 guard, not a guarantee: Git can still force-add ignored files or tracking can change later. Never force-add the copy.
 
 Import the bound notebook into the workspace and verify its attached Lakehouse and Environment before running.
-Make changes locally and rebind before publishing them. The import and binding flow has **not yet been verified from
-a clean deployment**.
+Make changes locally and rebind before publishing them. Binding and import were used in the manually configured
+Azure lab; repeat the checks for each new deployment.
 
 Run the cells in order. Refresh the Lakehouse tree as the notebook creates the five Delta tables. Independently
 inspect MinIO to verify that the Delta logs and Parquet files are really present in the corresponding bucket
@@ -101,13 +350,17 @@ listings, versioned buckets or incomplete delete acknowledgements stop it. It le
 ensures three empty folder markers. A failure during deletion may leave a partially cleared demo; inspect it before
 retrying.
 
+Reset does not list or abort incomplete multipart uploads. Interrupted Delta writes can leave uploads that consume
+space even after a successful retry. Inspect and, if necessary, abort uploads under the output prefixes separately
+with a suitably privileged storage administrator.
+
 After reset, refresh the Lakehouse and independently confirm that the three schema shortcuts expose no tables
 before rerunning the notebook. The helper does not run the notebook, change shortcuts, start compute or verify
 Fabric metadata.
 
 ## Costs and cleanup
 
-VMs, disks, network services, Fabric capacity and Key Vault can incur charges. This repo currently supplies no
-automated deployment or teardown. Stop/deallocate or remove only resources that you created for this demo; do not
+VMs, disks, network services, Fabric capacity and Key Vault can incur charges. The experimental helpers operate
+only on their recorded dedicated lab; inspect their plans and the live inventory before confirming cleanup. Do not
 delete a shared capacity, workspace, bucket or key. Follow your organization's retention requirements and retain
 any required backups.

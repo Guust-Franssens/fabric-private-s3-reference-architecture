@@ -1,0 +1,523 @@
+"""
+purpose: Plan or run private MinIO demo setup on the dedicated lab VM.
+usage:   python -m scripts.setup_minio --config <path> --ca-bundle <path> --seeds <directory>
+         [--confirm --exclusive-lab --vault-tunnel-port <port>]
+Seeds must be the exact exports generated from data/inventory/source_snapshot.json.
+Confirmed setup requires a user-opened loopback SSH tunnel to the lab vault.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import io
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from typing import Any
+from urllib.parse import urlsplit
+
+from scripts.bind_notebook import ROOT, _safe_output, public_ca
+from scripts.build_inventory_raw_dumps import RAW_FIELDS, raw_rows
+from scripts.deploy_lab import (
+    Lab,
+    OWNER,
+    _az as _raw_az,
+    _read_state,
+    _state_lock,
+    _write_state,
+    load_lab,
+)
+from scripts.provision_minio import (
+    SECRET_NAMES,
+    _lab_vault,
+    _vault_request as _raw_vault_request,
+)
+
+ROLES = ("reader", "writer", "reset")
+ROLE_SECRETS = {role: f"inventory-s3-{role}" for role in ROLES}
+MARKER = "__INVENTORY_DEMO_COMPLETED__"
+
+
+class SafeOperationError(RuntimeError):
+    """A fixed, secret-free diagnostic from an external operation."""
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    """Avoid printing untrusted argument values in parse errors."""
+
+    def error(self, message: str) -> None:
+        raise ValueError("Invalid command-line arguments.") from None
+
+
+def _encoded(value: Any) -> str:
+    return base64.b64encode(json.dumps(value, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+def _az(lab: Lab, *arguments: str) -> Any:
+    try:
+        return _raw_az(lab, *arguments)
+    except Exception:  # pylint: disable=broad-exception-caught
+        operation = arguments[0] if arguments and arguments[0] in ("vm", "account") else "request"
+        raise SafeOperationError(f"Azure CLI {operation} operation failed; inspect before retrying.") from None
+
+
+def _validate_tunnel_port(port: Any) -> int:
+    if type(port) is not int or not 1 <= port <= 65535:  # pylint: disable=unidiomatic-typecheck
+        raise ValueError("A local vault tunnel port from 1 to 65535 is required.")
+    return port
+
+
+def _vault_request(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    vault: str, token: str, method: str, path: str, value: str | None = None, *, tunnel_port: int
+) -> Any:
+    try:
+        return _raw_vault_request(vault, token, method, path, value, tunnel_port=_validate_tunnel_port(tunnel_port))
+    except Exception:  # pylint: disable=broad-exception-caught
+        operation = method if method in ("GET", "PUT") else "request"
+        raise SafeOperationError(f"Key Vault {operation} operation failed; inspect before retrying.") from None
+
+
+def _seeds(seed_dir: Path) -> dict[str, str]:
+    # Accept only the deterministic exports of the checked-in synthetic snapshot.
+    source = json.loads((ROOT / "data" / "inventory" / "source_snapshot.json").read_text(encoding="utf-8"))
+    day, rows = raw_rows(source)
+    groups = [[row for row in rows if row["site_id"] <= 3], [row for row in rows if row["site_id"] >= 4]]
+    groups[0].append(dict(rows[0]))
+    groups[1].append(dict(rows[-1], on_hand_units="not-a-quantity"))
+    expected = {}
+    for index, group in enumerate(groups, 1):
+        output = io.StringIO(newline="")
+        writer = csv.DictWriter(output, fieldnames=RAW_FIELDS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(group)
+        expected[f"inventory_stock_{day:%Y%m%d}_000000_{index:03d}.csv"] = output.getvalue()
+    paths = sorted(seed_dir.glob("*.csv"))
+    if {path.name for path in paths} != set(expected) or any(path.is_symlink() or not path.is_file() for path in paths):
+        raise ValueError("Seed files must be the two exports of the checked-in synthetic snapshot.")
+    for path in paths:
+        if path.read_bytes() != expected[path.name].encode("utf-8"):
+            raise ValueError("Seed contents must match the checked-in synthetic snapshot exports.")
+    return {f"staging/{name}": contents for name, contents in expected.items()}
+
+
+def _public_inputs(lab: Lab, ca_path: Path, seed_dir: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    ca = public_ca(ca_path.read_text(encoding="ascii"))
+    seeds = _seeds(seed_dir)
+    policies = {}
+    for role in ROLES:
+        policy = ROOT / "infra" / "minio" / f"{role}-policy.json"
+        policies[role] = json.loads(policy.read_text(encoding="utf-8"))
+    sources = {
+        name: (ROOT / "infra" / "minio" / name).read_text(encoding="utf-8")
+        for name in ("lab_admin.go", "go.mod", "go.sum")
+    }
+    return {
+        "endpoint": f"{lab.s3_fqdn}:9000",
+        "ca_pem": ca,
+        "policies": policies,
+        "seeds": seeds,
+    }, sources
+
+
+def _owned_vm(lab: Lab, state: dict[str, Any]) -> str:
+    outputs = state.get("outputs")
+    item = outputs.get("minioVmName") if isinstance(outputs, dict) else None
+    name = item.get("value") if isinstance(item, dict) else None
+    if name != "inventory-minio" or state.get("minio_secrets_provisioned") is not True:
+        raise ValueError("The recorded MinIO VM or provisioned root secrets are missing.")
+    vm = _az(lab, "vm", "show", "--resource-group", lab.resource_group, "--name", name)
+    expected = f"/subscriptions/{lab.subscription_id}/resourceGroups/{lab.resource_group}"
+    expected += f"/providers/Microsoft.Compute/virtualMachines/{name}"
+    tags = vm.get("tags") if isinstance(vm, dict) else None
+    if (
+        not isinstance(vm, dict)
+        or str(vm.get("id", "")).lower() != expected.lower()
+        or not isinstance(tags, dict)
+        or tags.get("managedBy") != OWNER
+        or tags.get("labId") != lab.lab_id
+    ):
+        raise ValueError("The selected VM is not the recorded, owned lab VM.")
+    return name
+
+
+def _status_metadata_ok(item: dict[str, Any]) -> bool:
+    # Unknown or localized labels cannot safely corroborate a successful code.
+    label = item.get("displayStatus")
+    return ("level" not in item or item["level"] == "Info") and (
+        "displayStatus" not in item or (isinstance(label, str) and label.strip().casefold() == "provisioning succeeded")
+    )
+
+
+def _run_vm(lab: Lab, name: str, script: str) -> None:
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".sh",
+            prefix="inventory-run-",
+            dir=lab.state_path.parent,
+            delete=False,
+            newline="\n",
+        ) as stream:
+            path = Path(stream.name)
+            stream.write(script)
+        result = _az(
+            lab,
+            "vm",
+            "run-command",
+            "invoke",
+            "--resource-group",
+            lab.resource_group,
+            "--name",
+            name,
+            "--command-id",
+            "RunShellScript",
+            "--scripts",
+            f"@{path}",
+        )
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+    values = result.get("value") if isinstance(result, dict) else None
+    if (
+        not isinstance(values, list)
+        or not values
+        or any(not isinstance(item, dict) or not isinstance(item.get("message"), str) for item in values)
+    ):
+        raise RuntimeError("The VM command status was unsuccessful or unknown; inspect the VM before retrying.")
+    if any(not _status_metadata_ok(item) for item in values):
+        raise RuntimeError("The VM command status was unsuccessful or ambiguous; inspect the VM before retrying.")
+    envelope = len(values) == 1 and values[0].get("code") == "ProvisioningState/succeeded"
+    if envelope:
+        message = values[0]["message"]
+    else:
+        stdout = [item["message"] for item in values if item.get("code") == "ComponentStatus/StdOut/succeeded"]
+        stderr = [item["message"] for item in values if item.get("code") == "ComponentStatus/StdErr/succeeded"]
+        if len(values) != 2 or len(stdout) != 1 or len(stderr) != 1:
+            raise RuntimeError("The VM command status was unsuccessful or ambiguous; inspect the VM before retrying.")
+        if stderr[0].strip():
+            raise RuntimeError("The VM command reported diagnostics; inspect the VM before retrying.")
+        message = stdout[0]
+    lines = message.splitlines()
+    headers = [
+        (index, line.strip())
+        for index, line in enumerate(lines)
+        if line.strip().startswith(("[stdout", "[stderr")) or (line.strip().startswith("[") and "]" in line)
+    ]
+    if headers or envelope:
+        prefix = [line.strip() for line in lines[: headers[0][0]] if line.strip()] if headers else []
+        if (
+            len(headers) != 2
+            or headers[0][1] != "[stdout]"
+            or headers[1][1] != "[stderr]"
+            or (prefix != ["Enable succeeded:"] if envelope else prefix not in ([], ["Enable succeeded:"]))
+            or any(line.strip() for line in lines[headers[1][0] + 1 :])
+        ):
+            raise RuntimeError("The VM output sections were ambiguous; inspect the VM before retrying.")
+        lines = lines[headers[0][0] + 1 : headers[1][0]]
+    if [line for line in lines if line.strip()] != [MARKER]:
+        raise RuntimeError("The VM command output was unexpected; inspect the VM before retrying.")
+
+
+def _ready_script(lab: Lab, ca: str) -> str:
+    data = _encoded({"ca": ca, "url": f"https://{lab.s3_fqdn}:9000/minio/health/ready"})
+    return f"""#!/bin/sh
+set -eu
+timeout 900 cloud-init status --wait >/dev/null 2>&1
+test -x /usr/local/bin/minio
+systemctl start --no-block inventory-minio.service >/dev/null 2>&1
+python3 - <<'PY'
+import base64, json, ssl, sys, time, urllib.error, urllib.request
+data = json.loads(base64.b64decode("{data}"))
+context = ssl.create_default_context(cadata=data["ca"])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}), urllib.request.HTTPSHandler(context=context))
+for attempt in range(60):
+    try:
+        with opener.open(data["url"], timeout=10) as response:
+            if response.status == 200:
+                break
+    except (OSError, urllib.error.URLError):
+        time.sleep(10)
+else:
+    print("MinIO TLS health did not become ready.", file=sys.stderr)
+    sys.exit(1)
+PY
+printf '%s\\n' '{MARKER}'
+"""
+
+
+def _setup_script(vault: str, public: dict[str, Any], sources: dict[str, str]) -> str:
+    data = _encoded({"vault": vault, "public": public, "sources": sources, "secrets": ROLE_SECRETS})
+    return f"""#!/bin/sh
+set -eu
+umask 077
+mkdir -m 700 /tmp/inventory-demo-admin
+cleanup() {{
+    rm -f -- /tmp/inventory-demo-admin/lab_admin.go /tmp/inventory-demo-admin/go.mod /tmp/inventory-demo-admin/go.sum /tmp/inventory-demo-admin/lab-admin
+    rmdir -- /tmp/inventory-demo-admin
+}}
+trap cleanup EXIT
+if python3 - <<'PY' >/dev/null 2>&1
+import base64, json, os, runpy, subprocess, sys
+from pathlib import Path
+data = json.loads(base64.b64decode("{data}"))
+work = Path("/tmp/inventory-demo-admin")
+for name in ("lab_admin.go", "go.mod", "go.sum"):
+    (work / name).write_text(data["sources"][name], encoding="utf-8")
+env = os.environ.copy()
+env["GOTOOLCHAIN"] = "auto"
+env["GOWORK"] = "off"
+env["GOPATH"] = "/var/cache/inventory-minio-go"
+env["GOCACHE"] = "/var/cache/inventory-minio-build"
+subprocess.run(["go", "build", "-mod=readonly", "-o", "lab-admin", "lab_admin.go"],
+               cwd=work, env=env, check=True, timeout=900, capture_output=True)
+startup = runpy.run_path("/usr/local/bin/inventory-minio-start.py")
+token = startup["_token"]()
+def secret(name):
+    response = startup["_read_json"](
+        "https://" + data["vault"] + ".vault.azure.net/secrets/" + name + "?api-version=7.4",
+        {{"Authorization": "Bearer " + token}})
+    value = response.get("value")
+    if not isinstance(value, str) or not value:
+        raise ValueError("A required vault secret is empty.")
+    return value
+users = {{}}
+for role, name in data["secrets"].items():
+    value = json.loads(secret(name))
+    expected = {{"access_key", "secret_key", "region", "endpoint_url"}} if role == "writer" else {{"access_key", "secret_key"}}
+    if set(value) != expected:
+        raise ValueError("A scoped identity has an invalid shape.")
+    if role == "writer" and (value["region"] != "us-east-1" or value["endpoint_url"] != "https://" + data["public"]["endpoint"]):
+        raise ValueError("The writer target does not match the dedicated endpoint.")
+    users[role] = {{"access_key": value["access_key"], "secret_key": value["secret_key"]}}
+payload = data["public"] | {{
+    "root": {{"access_key": secret("minio-root-user"), "secret_key": secret("minio-root-password")}},
+    "users": users,
+}}
+result = subprocess.run([str(work / "lab-admin"), "--confirm"], input=json.dumps(payload),
+                        text=True, capture_output=True, timeout=300)
+if result.returncode:
+    sys.exit(1)
+PY
+then
+    :
+else
+    printf '%s\\n' 'Private VM setup failed; inspect the dedicated bucket and identities before retrying.' >&2
+    exit 1
+fi
+trap - EXIT
+cleanup
+printf '%s\\n' '{MARKER}'
+"""
+
+
+def _clean_vault(vault: str, token: str, tunnel_port: int, *, identities_expected: bool = False) -> None:
+    live = _vault_request(vault, token, "GET", "secrets", tunnel_port=tunnel_port)
+    deleted = _vault_request(vault, token, "GET", "deletedsecrets", tunnel_port=tunnel_port)
+    if not isinstance(live, dict) or not isinstance(deleted, dict):
+        raise RuntimeError("Key Vault returned an invalid secret inventory.")
+    rows = live.get("value")
+    if not isinstance(rows, list) or live.get("nextLink") is not None:
+        raise RuntimeError("Key Vault returned an incomplete secret inventory.")
+    names = set()
+    for row in rows:
+        identifier = row.get("id") if isinstance(row, dict) else None
+        parsed = urlsplit(identifier) if isinstance(identifier, str) else None
+        parts = parsed.path.strip("/").split("/") if parsed else []
+        if not parsed or parsed.scheme != "https" or parsed.hostname != f"{vault}.vault.azure.net" or len(parts) != 2:
+            raise RuntimeError("Key Vault returned an invalid secret identifier.")
+        if parts[0] != "secrets" or parts[1] in names:
+            raise RuntimeError("Key Vault returned an invalid secret inventory.")
+        names.add(parts[1])
+    expected_names = set(SECRET_NAMES)
+    if identities_expected:
+        expected_names.update(ROLE_SECRETS.values())
+    if names != expected_names or deleted.get("value") != [] or deleted.get("nextLink") is not None:
+        raise ValueError("The dedicated vault contains unexpected live or deleted secrets.")
+
+
+def _identity_values(endpoint: str) -> dict[str, str]:
+    identities: dict[str, str] = {}
+    access_keys = set()
+    for role in ROLES:
+        access = secrets.token_hex(10)
+        if access in access_keys:
+            raise RuntimeError("Generated access keys unexpectedly collided.")
+        access_keys.add(access)
+        value = {"access_key": access, "secret_key": secrets.token_urlsafe(30)}
+        if role == "writer":
+            value.update(region="us-east-1", endpoint_url=f"https://{endpoint}")
+        identities[ROLE_SECRETS[role]] = json.dumps(value, separators=(",", ":"))
+    return identities
+
+
+def apply(
+    lab: Lab, public: dict[str, Any], sources: dict[str, str], tunnel_port: int, *, retry_inspected_setup: bool = False
+) -> None:
+    """Apply once to the owned lab; preserve a record before every ambiguous write."""
+    _validate_tunnel_port(tunnel_port)
+    with _state_lock(lab):
+        state = _read_state(lab)
+        try:
+            vault = _lab_vault(lab, state)
+        except Exception:  # pylint: disable=broad-exception-caught
+            raise SafeOperationError("Lab vault verification failed; inspect before retrying.") from None
+        name = _owned_vm(lab, state)
+        if retry_inspected_setup:
+            required = (
+                "minio_service_ready",
+                "minio_identity_attempted",
+                "minio_identities_provisioned",
+                "minio_setup_attempted",
+            )
+            if (
+                any(state.get(key) is not True for key in required)
+                or state.get("minio_setup_complete") is True
+                or "minio_recovery_attempted" in state
+            ):
+                raise ValueError("The recorded setup is not eligible for an inspected retry.")
+            credential = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")
+            token = credential.get("accessToken") if isinstance(credential, dict) else None
+            if not isinstance(token, str) or not token:
+                raise RuntimeError("Azure CLI did not return a Key Vault access token.")
+            _clean_vault(vault, token, tunnel_port, identities_expected=True)
+            state["minio_recovery_attempted"] = True
+            _write_state(_safe_output(lab.state_path), state)
+            _run_vm(lab, name, _setup_script(vault, public, sources))
+            state["minio_setup_complete"] = True
+            _write_state(_safe_output(lab.state_path), state)
+            return
+        if state.get("minio_setup_attempted") or state.get("minio_identity_attempted"):
+            raise ValueError("A previous identity setup was attempted; inspect the lab before any recovery.")
+        if state.get("minio_readiness_attempted") and not state.get("minio_service_ready"):
+            raise ValueError("A previous service readiness attempt has an unknown outcome; inspect the VM.")
+        if not state.get("minio_service_ready"):
+            state["minio_readiness_attempted"] = True
+            _write_state(_safe_output(lab.state_path), state)
+            _run_vm(lab, name, _ready_script(lab, public["ca_pem"]))
+            state["minio_service_ready"] = True
+            _write_state(_safe_output(lab.state_path), state)
+        credential = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")
+        token = credential.get("accessToken") if isinstance(credential, dict) else None
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Azure CLI did not return a Key Vault access token.")
+        _clean_vault(vault, token, tunnel_port)
+        values = _identity_values(public["endpoint"])
+        state["minio_identity_attempted"] = True
+        _write_state(_safe_output(lab.state_path), state)
+        for secret_name, value in values.items():
+            _vault_request(vault, token, "PUT", f"secrets/{secret_name}", value, tunnel_port=tunnel_port)
+        state["minio_identities_provisioned"] = True
+        state["minio_setup_attempted"] = True
+        _write_state(_safe_output(lab.state_path), state)
+        _run_vm(lab, name, _setup_script(vault, public, sources))
+        state["minio_setup_complete"] = True
+        _write_state(_safe_output(lab.state_path), state)
+
+
+def _worker_entry(payload: dict[str, Any]) -> None:
+    tunnel_port = _validate_tunnel_port(payload.get("vault_tunnel_port"))
+    lab = load_lab(_safe_output(Path(payload["config"])))
+    public, sources = _public_inputs(lab, Path(payload["ca"]), Path(payload["seeds"]))
+    if payload.get("retry_inspected_setup") is True:
+        apply(lab, public, sources, tunnel_port, retry_inspected_setup=True)
+    else:
+        apply(lab, public, sources, tunnel_port)
+
+
+def _worker_command() -> list[str]:
+    code = """\
+import contextlib, io, json, runpy, sys
+try:
+    output, diagnostics = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics):
+        payload = json.load(sys.stdin)
+        runpy.run_path(sys.argv[1], run_name='minio_worker')['_worker_entry'](payload)
+    if output.getvalue() or diagnostics.getvalue():
+        raise RuntimeError('Unexpected worker output')
+    sys.stdout.write(payload['nonce'])
+except (Exception, SystemExit):
+    sys.stderr.write('Lab setup failed or is ambiguous; inspect the lab before retrying.\\n')
+    sys.exit(1)
+"""
+    return [sys.executable, "-B", "-c", code, str(Path(__file__).resolve())]
+
+
+def _run_worker(payload: dict[str, Any]) -> bool:
+    nonce = secrets.token_hex(32)
+    result = subprocess.run(
+        _worker_command(),
+        input=json.dumps(payload | {"nonce": nonce}).encode("utf-8"),
+        capture_output=True,
+        check=False,
+        cwd=ROOT,
+    )
+    return result.returncode == 0 and result.stdout == nonce.encode("ascii") and not result.stderr
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print a plan unless both explicit confirmation and exclusivity are provided."""
+    parser = SafeArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--ca-bundle", type=Path, required=True)
+    parser.add_argument("--seeds", type=Path, required=True)
+    parser.add_argument("--vault-tunnel-port", type=int)
+    parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--exclusive-lab", action="store_true")
+    parser.add_argument(
+        "--retry-inspected-setup",
+        action="store_true",
+        help="After inspecting a prior failure, reuse recorded identities and retry the guarded setup once.",
+    )
+    stage = "Input validation"
+    try:
+        try:
+            args = parser.parse_args(argv)
+        except SystemExit as exc:
+            if exc.code == 0:
+                return 0
+            raise
+        if args.confirm or args.vault_tunnel_port is not None:
+            _validate_tunnel_port(args.vault_tunnel_port)
+        lab = load_lab(_safe_output(args.config))
+        _public_inputs(lab, args.ca_bundle, args.seeds)
+        if not args.confirm:
+            if args.retry_inspected_setup:
+                print("Plan only: retry an inspected setup using existing identities; no Azure calls.")
+            else:
+                print("Plan only: start MinIO, provision scoped identities and seed two CSVs; no Azure calls.")
+            return 0
+        if not args.exclusive_lab:
+            raise ValueError("Confirmed setup requires --exclusive-lab.")
+        stage = "Lab setup"
+        payload = {
+            "config": str(args.config),
+            "ca": str(args.ca_bundle),
+            "seeds": str(args.seeds),
+            "vault_tunnel_port": args.vault_tunnel_port,
+        }
+        if args.retry_inspected_setup:
+            payload["retry_inspected_setup"] = True
+        if not _run_worker(payload):
+            raise SafeOperationError("Worker failed")
+        stage = "Setup completed; local reporting"
+        print("Dedicated MinIO identities, synthetic seed and access checks completed.")
+        return 0
+    except (Exception, SystemExit):  # pylint: disable=broad-exception-caught
+        message = {
+            "Input validation": "Input validation failed; inspect before retrying.",
+            "Lab setup": "Lab setup failed or is ambiguous; inspect the lab before retrying.",
+            "Setup completed; local reporting": "Setup completed; local reporting failed.",
+        }[stage]
+        print(f"MinIO setup stopped: {message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

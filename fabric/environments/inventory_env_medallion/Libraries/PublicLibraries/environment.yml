@@ -1,0 +1,5 @@
+dependencies:
+  - pip:
+      - deltalake==1.6.3
+      - pyarrow>=19,<26
+      - cryptography>=42

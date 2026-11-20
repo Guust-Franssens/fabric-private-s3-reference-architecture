@@ -1,0 +1,56 @@
+#cloud-config
+package_update: true
+packages:
+  - ca-certificates
+  - golang-go
+
+write_files:
+  - path: /usr/local/bin/inventory-minio-start.py
+    permissions: '0755'
+    content: |
+      __MINIO_START_SCRIPT__
+  - path: /etc/systemd/system/inventory-minio.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Inventory demo MinIO server
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=inventory-minio
+      Group=inventory-minio
+      Environment=MINIO_VAULT_URL=__VAULT_URI__
+      RuntimeDirectory=inventory-minio
+      RuntimeDirectoryMode=0700
+      StateDirectory=inventory-minio
+      ExecStart=/usr/bin/python3 /usr/local/bin/inventory-minio-start.py
+      Restart=on-failure
+      RestartSec=30
+      NoNewPrivileges=true
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - - sh
+    - -ec
+    - |
+      for package in ca-certificates golang-go; do
+        status=$(dpkg-query -W -f='${Status}' "$package")
+        test "$status" = 'install ok installed'
+      done
+      test ! -e /usr/local/bin/minio
+      test ! -L /usr/local/bin/minio
+      test -x /usr/local/bin/inventory-minio-start.py
+      python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), sys.argv[1], "exec")' /usr/local/bin/inventory-minio-start.py
+      useradd --system --user-group --home-dir /var/lib/inventory-minio --shell /usr/sbin/nologin inventory-minio
+      mkdir -m 0700 /var/lib/inventory-minio
+      chown inventory-minio:inventory-minio /var/lib/inventory-minio
+      mkdir -m 0700 /var/cache/inventory-minio-go
+      mkdir -m 0700 /var/cache/inventory-minio-build
+      mkdir -m 0700 /var/cache/inventory-minio-go/pkg /var/cache/inventory-minio-go/pkg/mod
+      GOPATH=/var/cache/inventory-minio-go GOMODCACHE=/var/cache/inventory-minio-go/pkg/mod GOCACHE=/var/cache/inventory-minio-build GOBIN=/usr/local/bin GOTOOLCHAIN=auto go install github.com/minio/minio@9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      test -x /usr/local/bin/minio
+      systemctl daemon-reload
+      systemctl enable inventory-minio.service

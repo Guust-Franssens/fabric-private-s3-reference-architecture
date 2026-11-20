@@ -3,7 +3,6 @@
 import ast
 import copy
 import ctypes
-from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -14,32 +13,13 @@ import tempfile
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 import pytest
 
 from scripts import bind_notebook
+from tests.support import public_certificate
 
 
 def _values(*, ca: bool = True) -> dict[str, str]:
-    key = ec.generate_private_key(ec.SECP256R1())
-    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Disposable test CA")])
-    now = datetime.now(timezone.utc)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(subject)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
-        .public_bytes(serialization.Encoding.PEM)
-        .decode("ascii")
-    )
     return {
         "workspace_id": str(uuid4()),
         "lakehouse_id": str(uuid4()),
@@ -48,7 +28,7 @@ def _values(*, ca: bool = True) -> dict[str, str]:
         "bucket": "another-demo-bucket",
         "vault_url": "https://demo-vault.vault.azure.net/",
         "secret_name": "another-demo-secret",
-        "ca_pem": certificate,
+        "ca_pem": public_certificate(ca=ca),
     }
 
 

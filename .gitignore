@@ -28,6 +28,8 @@ data/**/*_state.json
 data/generated/
 minio-data/
 *.log
+# Node diagnostic reports can contain environment variables.
+report.[0-9]*.json
 
 .DS_Store
 Thumbs.db
