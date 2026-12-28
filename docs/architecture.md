@@ -8,10 +8,10 @@ Azure Private Link Service and an internal load balancer. The lab was manually c
 demonstrates a private S3 path in Azure, not writeback to a physical on-premises server.
 
 The editable [logo-based SVG](architecture.svg), also available as a [high-resolution PNG](architecture.png)
-and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2 design**:
+and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.2 design**:
 
 - **VM 1:** Windows on-premises data gateway plus a separate TCP forwarder.
-- **VM 2:** MinIO for Iceberg data, Polaris for the REST Catalog, and PostgreSQL on a private service network.
+- **VM 2:** RustFS for Iceberg data, Polaris for the REST Catalog, and PostgreSQL on a private service network.
 - **Fabric:** a schema-enabled Lakehouse, read-only Iceberg table shortcuts and a Spark/PyIceberg notebook.
 - **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
   same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
@@ -22,7 +22,7 @@ gateway-backed schema shortcuts after each run.
 ## V2: Iceberg and Polaris
 
 V2 changes the writer and catalog, not the existing synthetic data or Bronze/Silver/Gold business
-transformations. PyIceberg writes Iceberg data files to MinIO over the private S3 route and commits
+transformations. PyIceberg writes Iceberg data files to S3 over the private route and commits
 table metadata through the Polaris Iceberg REST Catalog. Polaris uses PostgreSQL for persistent catalog state;
 PostgreSQL must remain private to the Linux service network.
 
@@ -32,10 +32,10 @@ notebook end to end over that route. The tagged Delta lab stays on the S3-only r
 
 The v2 flows are:
 
-1. **Catalog and data writes:** Fabric reaches Polaris on TLS port `8181` and MinIO S3 on TLS port `9000` through
+1. **Catalog and data writes:** Fabric reaches Polaris on TLS port `8181` and S3 on TLS port `9000` through
    the managed private endpoint, Private Link Service, load balancer and TCP forwarder. Table IO uses only the
-   short-lived S3 credentials that Polaris vends through MinIO STS; the notebook refuses any static-key fallback.
-2. **OneLake reads:** individual Iceberg table shortcuts read the MinIO storage path independently of Polaris.
+   short-lived S3 credentials that Polaris vends through STS; the notebook refuses any static-key fallback.
+2. **OneLake reads:** individual Iceberg table shortcuts read the storage path independently of Polaris.
    OneLake does not consult the catalog or inherit Polaris permissions. Do not describe this path as catalog
    federation or authorization through Polaris. The notebook's final, non-fatal check records whether each table
    shortcut shows the committed Polaris snapshot and row count.
@@ -46,11 +46,26 @@ for the secret access key. The reference uses delegated OAuth, so the authorizin
 access. This is separate from the notebook's Polaris client credentials and the temporary keys Polaris issues.
 
 Keep v2 objects under the separate `iceberg/` prefix. Reset must not touch v1 Delta objects, staging files or
-unknown objects. In the dedicated Azure lab, a Fabric run committed all five tables; the notebook's independent
+unknown objects. In the original MinIO lab, a Fabric run committed all five tables; the notebook's independent
 Polaris readback confirmed contents and snapshots; OneLake table shortcuts and the SQL analytics endpoint returned
 the same rows (146, 1, 144, 6 and 7, with 373 proposed units); and reset, replay and a Polaris restart preserved
 the results. The SQL analytics endpoint listed the tables only after a metadata refresh. The Fabric deployment
 helper still requires the explicit `--polaris-route-verified` attestation for each new lab.
+
+## V2.2: RustFS on the same private endpoint
+
+The [switch procedure](setup.md#switch-an-existing-v21-lab) preserves the VM names, DNS, ports, private
+endpoints, TLS trust, Fabric principal and gateway reader. Only the S3 implementation and its provisioning
+change. RustFS uses an empty persistent volume; it never mounts MinIO data. The synthetic inputs are reseeded.
+Polaris runs against a verified copy of its stopped PostgreSQL volume. Only that copy loses the five old
+registrations, without purging the underlying objects. The old volume and MinIO store stay paired for rollback.
+OneLake maintains its virtual Delta log separately. Restoring the original pair does not restore that log.
+In the [two-VM rehearsal](setup.md#v22-rehearsal-results), SQL still requested files from the newer store
+after rollback, even though OneLake could read the restored Iceberg files directly.
+
+Storage setup owns IAM, not the Polaris service. Only the gateway reader can read staging among the three
+application users. The reset identity can inspect versioning and list Iceberg paths, not delete files.
+Polaris uses a regular IAM user restricted to `iceberg/` for STS and catalog-managed file operations.
 
 ## V1 Delta read and write paths
 
@@ -105,7 +120,7 @@ and pricing before choosing it. This repo does not provision or validate that al
 
 The [setup guide](setup.md) describes the Bicep and Python/`fab` helpers. They default to a local plan and require
 `--confirm` for deployment or recovery checks. They reuse an explicitly selected Fabric capacity, while gateway
-registration, MinIO access setup, private endpoint approval and shortcuts remain manual. The helpers do not delete
+registration, Key Vault reference selection, private endpoint approval and shortcuts remain manual. The helpers do not delete
 the workspace or resource group; inspect the dedicated lab before following the manual cleanup steps.
 
 Repeat the notebook run, independent five-table read, scoped reset and replay in each new environment. The Azure lab

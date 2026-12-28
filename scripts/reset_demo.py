@@ -23,17 +23,15 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+if __package__:
+    from .polaris_targets import TABLES, validate_vault_url
+else:  # Direct execution: python scripts/reset_demo.py
+    from polaris_targets import TABLES, validate_vault_url  # pylint: disable=import-error
+
 POLARIS_CATALOG = "inventory_v2"
 POLARIS_REALM = "INVENTORY"
 POLARIS_ROOT_SECRET = "polaris-root-credentials"
 S3_RESET_SECRET = "inventory-s3-reset"
-TABLES = (
-    ("bronze", "br_inventory_stock"),
-    ("silver", "audit_inventory_rejected"),
-    ("silver", "sl_inventory"),
-    ("gold", "gd_agg_inventory_site"),
-    ("gold", "gd_fct_replenishment"),
-)
 MAX_PAGES = 10
 MAX_KEYS = 1000
 PURGE_TIMEOUT_SECONDS = 120
@@ -113,13 +111,6 @@ def validate_polaris_uri(uri: str) -> str:
     return uri
 
 
-def validate_vault_url(url: str) -> str:
-    """Require the Azure Key Vault HTTPS origin used by the VM managed identity."""
-    if not re.fullmatch(r"https://[a-z0-9-]{3,24}\.vault\.azure\.net/?", url):
-        raise ValueError("Use an HTTPS Azure Key Vault URL.")
-    return url.rstrip("/")
-
-
 def _json_request(  # pylint: disable=too-many-arguments
     url: str,
     method: str,
@@ -195,13 +186,13 @@ def _reset_credentials(vault_url: str) -> dict[str, str]:
     try:
         credentials = json.loads(secret)
     except json.JSONDecodeError:
-        raise ValueError("The MinIO reset Key Vault secret is not valid JSON.") from None
+        raise ValueError("The S3 reset Key Vault secret is not valid JSON.") from None
     if (
         not isinstance(credentials, dict)
         or set(credentials) != {"access_key", "secret_key"}
         or any(not isinstance(value, str) or not value for value in credentials.values())
     ):
-        raise ValueError("The MinIO reset Key Vault secret has an unexpected shape.")
+        raise ValueError("The S3 reset Key Vault secret has an unexpected shape.")
     return credentials
 
 
@@ -372,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bucket", required=True, help="Dedicated demo bucket; never a shared production bucket.")
     parser.add_argument("--endpoint", required=True, help="HTTPS S3 endpoint reachable from this machine.")
     parser.add_argument("--polaris-uri", required=True, help="Private Polaris REST catalog URI on port 8181.")
-    parser.add_argument("--vault-url", required=True, help="Azure Key Vault used by the MinIO VM identity.")
+    parser.add_argument("--vault-url", required=True, help="Azure Key Vault used by the storage VM identity.")
     parser.add_argument("--region", default="us-east-1", help="S3 signing region (default: us-east-1).")
     parser.add_argument("--ca-bundle", type=Path, help="Public CA bundle for the S3 endpoint, if not system-trusted.")
     parser.add_argument(

@@ -2302,7 +2302,7 @@ def _finish_forwarder(  # pylint: disable=too-many-arguments
     state["phase"] = "azure-ready"
     _write_state(state_path, state)
     print(f"Azure lab deployed. Private ownership record: {state_path}")
-    print("MinIO, Fabric items, gateway registration and shortcuts still require setup.")
+    print("RustFS, Fabric items, gateway registration and shortcuts still require setup.")
 
 
 def _create_group(lab: Lab, state_path: Path, state: dict[str, Any]) -> None:

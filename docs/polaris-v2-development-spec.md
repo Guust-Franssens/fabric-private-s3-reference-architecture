@@ -1,5 +1,8 @@
 # Apache Polaris v2 development spec
 
+> Historical record of the MinIO-based v2.0 design and lab results. For the current storage runtime and
+> upgrade procedure, see [setup and replay](setup.md).
+
 ## Purpose
 
 Replace the Delta writer in the next major version of the private S3 demo with Apache Iceberg tables managed by a

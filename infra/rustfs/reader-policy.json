@@ -12,12 +12,6 @@
       "Resource": [
         "arn:aws:s3:::fabric-inventory-demo/staging",
         "arn:aws:s3:::fabric-inventory-demo/staging/*",
-        "arn:aws:s3:::fabric-inventory-demo/bronze",
-        "arn:aws:s3:::fabric-inventory-demo/bronze/*",
-        "arn:aws:s3:::fabric-inventory-demo/silver",
-        "arn:aws:s3:::fabric-inventory-demo/silver/*",
-        "arn:aws:s3:::fabric-inventory-demo/gold",
-        "arn:aws:s3:::fabric-inventory-demo/gold/*",
         "arn:aws:s3:::fabric-inventory-demo/iceberg",
         "arn:aws:s3:::fabric-inventory-demo/iceberg/*"
       ]

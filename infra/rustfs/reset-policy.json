@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketVersioning"],
+      "Resource": ["arn:aws:s3:::fabric-inventory-demo"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::fabric-inventory-demo"],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["iceberg/*"]
+        }
+      }
+    }
+  ]
+}

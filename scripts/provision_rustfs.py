@@ -1,6 +1,6 @@
 """
-purpose: Validate TLS and provision MinIO secrets in an exclusively controlled new lab vault.
-usage:   python -m scripts.provision_minio --help
+purpose: Provision RustFS and Polaris secrets once in the dedicated lab vault.
+usage:   python -m scripts.provision_rustfs --help
 """
 
 # pylint: disable=duplicate-code  # Secret names are mirrored across VM and provisioning boundaries.
@@ -18,6 +18,7 @@ import ssl
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from cryptography import x509
@@ -38,7 +39,12 @@ from scripts.deploy_lab import (
     load_lab,
 )
 
-SECRET_NAMES = ("minio-root-user", "minio-root-password", "minio-tls-cert", "minio-tls-key")
+ADMIN_NAMES = ("rustfs-root-user", "rustfs-root-password")
+TLS_NAMES = ("minio-tls-cert", "minio-tls-key")
+SECRET_NAMES = ADMIN_NAMES + TLS_NAMES
+READER_SECRET = "inventory-s3-reader-secret-key"
+RESET_SECRET = "inventory-s3-reset"
+POLARIS_PRINCIPAL_SECRET = "polaris-fabric-principal"
 POLARIS_REALM = "INVENTORY"
 POLARIS_SECRET_NAMES = (
     "polaris-tls-cert",
@@ -50,6 +56,17 @@ POLARIS_SECRET_NAMES = (
     "polaris-storage-identity",
     "polaris-fabric-client-secret",
 )
+V21_NAMES = {
+    *TLS_NAMES,
+    "minio-root-user",
+    "minio-root-password",
+    "inventory-s3-reader",
+    "inventory-s3-writer",
+    READER_SECRET,
+    RESET_SECRET,
+    *POLARIS_SECRET_NAMES,
+    POLARIS_PRINCIPAL_SECRET,
+}
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -192,49 +209,96 @@ def _vault_request(  # pylint: disable=too-many-arguments
         raise RuntimeError(f"Key Vault {method} failed or returned invalid JSON.") from error
 
 
-def _check_empty_vault(vault_name: str, token: str, tunnel_port: int) -> None:
-    # A new dedicated vault must have no live or soft-deleted secrets of any name.
-    for path in ("secrets", "deletedsecrets"):
-        page = _vault_request(vault_name, token, "GET", path, tunnel_port=tunnel_port)
-        if not isinstance(page, dict) or not isinstance(page.get("value"), list):
-            raise RuntimeError("Key Vault returned an invalid secret inventory.")
-        if page["value"] or page.get("nextLink") is not None:
-            raise ValueError("The lab vault contains existing or deleted secrets, or an incomplete inventory.")
+def _check_deleted_secrets(vault: str, token: str, tunnel_port: int) -> None:
+    # Key Vault can return an empty page with a continuation even when no secrets are deleted.
+    path = "deletedsecrets"
+    for _ in range(10):
+        page = _vault_request(vault, token, "GET", path, tunnel_port=tunnel_port)
+        if not isinstance(page, dict) or page.get("value") != []:
+            raise ValueError("The dedicated vault contains deleted secrets or an invalid inventory.")
+        if page.get("nextLink") is None:
+            return
+        link = urlsplit(page["nextLink"])
+        if (
+            link.scheme != "https"
+            or link.netloc not in {f"{vault}.vault.azure.net", f"{vault}.vault.azure.net:443"}
+            or link.path != "/deletedsecrets"
+            or link.fragment
+        ):
+            raise ValueError("Invalid Key Vault deleted-secret continuation.")
+        query = parse_qs(link.query, strict_parsing=True, keep_blank_values=True)
+        cursor = query.pop("$skiptoken", [])
+        if query != {"api-version": ["7.4"]} or len(cursor) != 1 or not cursor[0]:
+            raise ValueError("Invalid Key Vault deleted-secret cursor.")
+        path = "deletedsecrets?" + urlencode({"$skiptoken": cursor[0]}, safe="$")
+    raise ValueError("Incomplete Key Vault deleted-secret inventory.")
 
 
-def provision(lab: Lab, certificate: str, private_key: str, tunnel_port: int) -> None:
-    """Provision a new empty lab vault under exclusive operator control."""
-    if not certificate or not private_key:
+def check_vault(vault: str, token: str, tunnel_port: int, expected: set[str]) -> None:
+    """Require the exact live inventory and an empty deleted inventory before writing."""
+    page = _vault_request(vault, token, "GET", "secrets", tunnel_port=tunnel_port)
+    rows = page.get("value") if isinstance(page, dict) else None
+    if not isinstance(rows, list) or page.get("nextLink") is not None:
+        raise RuntimeError("Key Vault returned an invalid or incomplete secret inventory.")
+    ids = {row.get("id") for row in rows if isinstance(row, dict)}
+    if len(rows) != len(expected) or ids != {f"https://{vault}.vault.azure.net/secrets/{name}" for name in expected}:
+        raise ValueError("The dedicated vault does not hold exactly the expected secrets.")
+    _check_deleted_secrets(vault, token, tunnel_port)
+
+
+def require_v21(lab: Lab, state: dict[str, Any]) -> None:
+    """Only the completed v2.1 upgrade path has a rollback reader and a fixed gateway password."""
+    required = (
+        "minio_secrets_provisioned",
+        "minio_setup_complete",
+        "polaris_secrets_provisioned",
+        "polaris_setup_complete",
+        "reader_upgrade_complete",
+    )
+    if lab.polaris_fqdn is None or any(state.get(key) is not True for key in required):
+        raise ValueError("Cutover requires the completed v2.1 reader upgrade and Polaris setup.")
+
+
+def provision(lab: Lab, certificate: str, private_key: str, tunnel_port: int, *, cutover: bool = False) -> None:
+    """Provision a new lab, or add only administrator credentials to an upgraded v2.1 lab."""
+    if not cutover and (not certificate or not private_key):
         raise ValueError("The validated TLS certificate and private key are required.")
     if not 1 <= tunnel_port <= 65535:
         raise ValueError("The vault tunnel port must be between 1 and 65535.")
     with _state_lock(lab):
         state = _read_state(lab)
-        if state.get("minio_secrets_provisioned"):
-            raise ValueError("MinIO secrets are already recorded as provisioned; they will not be overwritten.")
-        if state.get("minio_secrets_attempted"):
+        if "rustfs_secrets_provisioned" in state:
+            raise ValueError("RustFS secrets are already recorded as provisioned; they will not be overwritten.")
+        if "rustfs_secrets_attempted" in state:
             raise ValueError(
                 "A previous secret attempt may have created versions; inspect the vault before any manual recovery."
             )
+        if cutover:
+            require_v21(lab, state)
+        elif "minio_secrets_attempted" in state or "minio_secrets_provisioned" in state:
+            raise ValueError("An existing MinIO lab cannot be provisioned as a new lab.")
         vault_name = _lab_vault(lab, state)
         credential = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")
         token = credential.get("accessToken") if isinstance(credential, dict) else None
         if not isinstance(token, str) or not token:
             raise RuntimeError("Azure CLI did not return a Key Vault access token.")
-        _check_empty_vault(vault_name, token, tunnel_port)
-        values = (secrets.token_urlsafe(12), secrets.token_urlsafe(30), certificate, private_key)
-        state["minio_secrets_attempted"] = True
+        check_vault(vault_name, token, tunnel_port, V21_NAMES if cutover else set())
+        values = dict(zip(ADMIN_NAMES, (secrets.token_hex(10), secrets.token_urlsafe(30)), strict=True))
+        if not cutover:
+            values.update(zip(TLS_NAMES, (certificate, private_key), strict=True))
+        state["rustfs_cutover"] = cutover
+        state["rustfs_secrets_attempted"] = True
         _write_state(_safe_output(lab.state_path), state)
         try:
-            for name, value in zip(SECRET_NAMES, values, strict=True):
+            for name, value in values.items():
                 _vault_request(vault_name, token, "PUT", f"secrets/{name}", value, tunnel_port=tunnel_port)
-            state["minio_secrets_provisioned"] = True
+            state["rustfs_secrets_provisioned"] = True
             _write_state(_safe_output(lab.state_path), state)
         except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError(
                 "Secrets may be partially provisioned; inspect the vault before any recovery."
             ) from error
-        print("MinIO secrets were provisioned in the dedicated lab vault.")
+        print("RustFS secrets were provisioned in the dedicated lab vault.")
 
 
 def polaris_values(certificate: str, private_key: str, ca_pem: str) -> dict[str, str]:
@@ -259,22 +323,8 @@ def polaris_values(certificate: str, private_key: str, ca_pem: str) -> dict[str,
     return values
 
 
-def _check_no_polaris_secrets(vault_name: str, token: str, tunnel_port: int) -> None:
-    # Polaris material is written once; any live or soft-deleted polaris-* secret needs manual inspection.
-    for path in ("secrets", "deletedsecrets"):
-        page = _vault_request(vault_name, token, "GET", path, tunnel_port=tunnel_port)
-        rows = page.get("value") if isinstance(page, dict) else None
-        if not isinstance(rows, list) or page.get("nextLink") is not None:
-            raise RuntimeError("Key Vault returned an invalid or incomplete secret inventory.")
-        for row in rows:
-            identifier = row.get("id") if isinstance(row, dict) else None
-            name = identifier.rstrip("/").rsplit("/", 1)[-1] if isinstance(identifier, str) else None
-            if not isinstance(name, str) or name.startswith("polaris-"):
-                raise ValueError("The lab vault already contains live or deleted Polaris secrets; inspect it first.")
-
-
 def provision_polaris(lab: Lab, certificate: str, private_key: str, ca_pem: str, tunnel_port: int) -> None:
-    """Add Polaris secrets once to the provisioned lab vault without touching MinIO secrets."""
+    """Add Polaris secrets once to the provisioned lab vault without touching RustFS secrets."""
     if lab.polaris_fqdn is None:
         raise ValueError("The lab configuration has no polaris_fqdn; Polaris is disabled.")
     if not certificate or not private_key or not ca_pem:
@@ -283,8 +333,8 @@ def provision_polaris(lab: Lab, certificate: str, private_key: str, ca_pem: str,
         raise ValueError("The vault tunnel port must be between 1 and 65535.")
     with _state_lock(lab):
         state = _read_state(lab)
-        if state.get("minio_secrets_provisioned") is not True:
-            raise ValueError("Provision the MinIO secrets before the Polaris secrets.")
+        if state.get("rustfs_secrets_provisioned") is not True or state.get("rustfs_cutover") is not False:
+            raise ValueError("Provision the new lab's RustFS secrets before the Polaris secrets.")
         if state.get("polaris_secrets_provisioned") or state.get("polaris_secrets_attempted"):
             raise ValueError("A previous Polaris secret attempt is recorded; inspect the vault before any recovery.")
         outputs = state.get("outputs")
@@ -296,7 +346,7 @@ def provision_polaris(lab: Lab, certificate: str, private_key: str, ca_pem: str,
         token = credential.get("accessToken") if isinstance(credential, dict) else None
         if not isinstance(token, str) or not token:
             raise RuntimeError("Azure CLI did not return a Key Vault access token.")
-        _check_no_polaris_secrets(vault_name, token, tunnel_port)
+        check_vault(vault_name, token, tunnel_port, set(SECRET_NAMES))
         values = polaris_values(certificate, private_key, ca_pem)
         state["polaris_secrets_attempted"] = True
         _write_state(_safe_output(lab.state_path), state)
@@ -316,23 +366,34 @@ def main(argv: list[str] | None = None) -> int:
     """Validate local inputs and show a plan unless the operator confirms provisioning."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--certificate", type=Path, required=True)
-    parser.add_argument("--private-key", type=Path, required=True)
-    parser.add_argument("--ca-bundle", type=Path, required=True)
+    parser.add_argument("--certificate", type=Path)
+    parser.add_argument("--private-key", type=Path)
+    parser.add_argument("--ca-bundle", type=Path)
     parser.add_argument("--vault-tunnel-port", type=int)
-    parser.add_argument("--polaris", action="store_true", help="Provision Polaris secrets for polaris_fqdn instead.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--polaris", action="store_true", help="Provision Polaris secrets for polaris_fqdn instead.")
+    modes.add_argument("--cutover", action="store_true", help="Add only RustFS admin secrets to an upgraded v2.1 lab.")
     parser.add_argument("--exclusive-lab", action="store_true")
     parser.add_argument("--confirm", action="store_true")
     args = parser.parse_args(argv)
-    target = "Polaris" if args.polaris else "MinIO"
+    target = "Polaris" if args.polaris else "RustFS"
     try:
         lab = load_lab(_safe_output(args.config))
         if args.polaris and lab.polaris_fqdn is None:
             raise ValueError("The lab configuration has no polaris_fqdn; Polaris is disabled.")
-        hostname = lab.polaris_fqdn if args.polaris else lab.s3_fqdn
-        certificate, private_key = validate_tls(
-            args.certificate, _safe_output(args.private_key), args.ca_bundle, hostname
-        )
+        tls = (args.certificate, args.private_key, args.ca_bundle)
+        if args.cutover:
+            if any(tls):
+                raise ValueError("Cutover preserves existing TLS secrets and takes no certificate arguments.")
+            certificate = private_key = ""
+            print("Cutover: add only rustfs-root-user and rustfs-root-password; keep existing identities and TLS.")
+        else:
+            if not all(tls):
+                raise ValueError("Provide --certificate, --private-key and --ca-bundle.")
+            hostname = lab.polaris_fqdn if args.polaris else lab.s3_fqdn
+            certificate, private_key = validate_tls(
+                args.certificate, _safe_output(args.private_key), args.ca_bundle, hostname
+            )
         print(f"{target} secret target: the dedicated lab vault in {lab.resource_group}.")
         print(EXCLUSIVITY_WARNING)
         if args.confirm:
@@ -344,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
                 ca_pem = public_ca(args.ca_bundle.read_text(encoding="ascii"))
                 provision_polaris(lab, certificate, private_key, ca_pem, args.vault_tunnel_port)
             else:
-                provision(lab, certificate, private_key, args.vault_tunnel_port)
+                provision(lab, certificate, private_key, args.vault_tunnel_port, cutover=args.cutover)
         else:
             print("Plan only. No Azure calls were made; add --confirm --exclusive-lab to provision secrets.")
         return 0

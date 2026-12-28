@@ -1,44 +1,23 @@
 # Setup and replay
 
-This is a manual starting point, not an unattended deployment recipe. The detailed commands below document the
-rehearsed Delta v1 lab, which required manual setup and recovery. Polaris/Iceberg v2 passed its acceptance in a
-separate two-VM Azure lab; these v1 commands are not a v2 deployment procedure.
-See the [v2 development spec](polaris-v2-development-spec.md) for its
-service contract and live acceptance requirements. The throwaway managed-private-endpoint test passed. The v2
-Fabric helper requires `--polaris-route-verified` as well as `--confirm --exclusive-lab`. Use `polaris_fqdn` only
-in a new v2 lab to enable a second private listener on `8181`. The lab certificate must cover both service hostnames.
+For the v2.2 candidate, choose **one** path: [switch an upgraded v2.1 lab](#switch-an-existing-v21-lab) or
+[deploy a new lab](#experimental-dedicated-lab). Neither is unattended. For the previous MinIO deployment
+and reader upgrade, use the [v2.1.0 instructions](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.1.0/docs/setup.md).
+The [v2.0 spec](polaris-v2-development-spec.md) records the earlier MinIO results. The
+[v2.2 rehearsal](#v22-rehearsal-results) exposed a rollback limitation in the OneLake read path.
 
 The v2 deployment, provisioning, setup and reset commands require full option names. Omitting `--confirm`
 shows a plan; abbreviations such as `--confir` are rejected before any service calls.
 
 ## v2.1: Key Vault-backed gateway reader
 
-Keep MinIO, the Polaris writer and the existing shortcuts. The shared `AmazonS3Compatible` gateway connection
+The shared `AmazonS3Compatible` gateway connection
 still uses **Basic** authentication. Its username is the fixed S3 access key ID `inventory-reader`. The password
 is a reference to `inventory-s3-reader-secret-key`, a random **secret key only**, not a JSON credential pair.
 Generate a different secret for each lab. A vault reference does not provision the account on the storage server.
 
-**New labs:** the normal `scripts.setup_minio --seeds` step provisions this reader. Skip the upgrade below.
-
-**Interrupted v2.0 setup:** finish recovery with the `v2.0.0` checkout and its original configuration and
-ownership record. Its `--retry-inspected-setup` expects a JSON reader secret, whereas v2.1 expects a raw
-password. Inspect any partial writes first. Do not rename secrets or clear state flags to force a retry.
-Only upgrade after MinIO and Polaris setup are both complete.
-
-**Existing v2.0 Polaris labs:** keep the old reader and its `inventory-s3-reader` JSON secret for rollback.
-Do not repeat initial setup, reset the bucket or recreate the gateway. Use the existing lab configuration,
-public CA and [private vault tunnel](#experimental-dedicated-lab). The Linux VM must have the `mc` client
-installed by Polaris setup. Start with a local plan:
-
-```powershell
-uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --upgrade-reader
-# Only after checking the plan, starting the lab and opening the private vault tunnel:
-uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --upgrade-reader --vault-tunnel-port 18443 --confirm --exclusive-lab
-```
-
-The upgrade adds a new secret and user, verifies the existing read-only policy before attaching it and checks
-the staging listing. It does not edit Fabric. If it stops after a write, inspect the vault, user and deployment
-record before retrying. Do not clear the attempt marker or overwrite an existing key.
+**New labs:** `scripts.setup_rustfs --seeds` creates this reader. **Existing labs:** leave the working
+v2.1 connection alone. RustFS receives the same reader ID and secret, not a second copy in Fabric.
 
 **One-time Fabric setup** in **Manage connections and gateways**:
 
@@ -54,11 +33,133 @@ record before retrying. Do not clear the attempt marker or overwrite an existing
    connection fails, check the username before reapplying the reference. Keep connection testing enabled.
    Restore the previous reader on the same connection if needed.
 
-**Lab result:** the saved connection showed `inventory-reader`. Both staging CSVs matched the originals and
+**v2.1 MinIO result:** the saved connection showed `inventory-reader`. Both staging CSVs matched the originals and
 the five shortcuts returned the expected Parquet rows, including seven proposals totaling 373 units. Successful
 vault reads coincided with the check, but aggregate metrics do not identify a specific secret or prove that
 every read bypassed cache. The last Iceberg conversion logs still showed earlier failures from before the
 connection change. This was a read check, not a new Iceberg commit or a test of secret rotation.
+
+## Local RustFS compatibility check
+
+This optional test does not change the MinIO lab. From Linux or WSL with a local Docker daemon, the locked
+development dependencies and free loopback ports `9000` and `8181`, run:
+
+```bash
+RUN_RUSTFS_PROBE=1 uv run --locked pytest -q tests/test_rustfs_polaris.py
+```
+
+The test uses a disposable CA and HTTPS for RustFS 1.1.0 and Polaris 1.9.1. The VM's provisioning helper uses
+the bundled `rc` to seed both CSVs and create the three scoped accounts. It checks reader access and reset
+preflight. PyIceberg uses the notebook's TLS file IO to commit two snapshots and read the rows back. A sibling
+write must fail. Unregistering the test table must leave its metadata readable. The containers are removed
+on exit. The catalog is in memory; this is not evidence of Fabric interoperability or VM restart persistence.
+
+## Switch an existing v2.1 lab
+
+Use only the dedicated two-VM demo that completed the `v2.0.0` to `v2.1.0` reader upgrade. A fresh v2.1
+installation lacks the legacy reader and upgrade record required by the cutover checks. There is a service
+interruption. The process **reseeds synthetic data**, not a migration of arbitrary objects. Keep the same
+VM addresses, private DNS names, bucket, gateway connection, reference, notebook and six shortcuts. Never
+mount MinIO's directory in RustFS. Do not run `deploy_lab`, `deploy_fabric` or `reset_demo` to perform the switch.
+Confirmed switch and rollback commands take the same exclusive VM lock. This does not stop notebooks or
+other clients. Keep them stopped during either operation.
+
+1. Confirm exclusive control, stop all writers and check the original staging and five table reads. Verify
+   both TLS certificates and CA are valid for the entire rehearsal. If renewal is necessary, handle it first,
+   including gateway, Polaris and notebook trust. Save the existing Fabric connection ID and shortcut targets.
+   Keep a separate backup of anything needed. The local rollback copy is on the same disk.
+2. Use the **existing** lab config, ignored ownership record and public CA. Generate the two CSVs per
+   [README](../README.md) if missing. Open the [private vault tunnel](#private-vault-tunnel).
+   On the operator machine, run both local plans:
+
+```powershell
+uv run python -m scripts.provision_rustfs --config .cache\lab.json --cutover
+uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory --cutover
+```
+
+3. After approval, add **only** the two RustFS administrator secrets. Never generate a new reader, reset user,
+   Polaris identity or certificate for this path.
+
+```powershell
+uv run python -m scripts.provision_rustfs --config .cache\lab.json --cutover --vault-tunnel-port 18443 --confirm --exclusive-lab
+```
+
+4. On the Linux VM, use a trusted, root-owned copy of the current `infra/` and `scripts/` sources, not `.cache`
+   or a checkout containing secrets. Use the existing SSH host-key pin when transferring the files. From the
+   directory containing both folders run the plan, then the confirmed switch. Ubuntu needs its system Python
+   with cloud-init's PyYAML, Docker, Compose v2, curl and space for a second PostgreSQL volume.
+
+```bash
+python3 -m scripts.switch_storage switch --vault-url https://<lab-vault>.vault.azure.net
+sudo python3 -m scripts.switch_storage switch --vault-url https://<lab-vault>.vault.azure.net --confirm --exclusive-lab
+```
+
+The helper retains the original service definitions and metadata paths under `/var/lib/inventory-v21`.
+It stops PostgreSQL, copies and compares its data into the separate `inventory-polaris-rustfs` project,
+then verifies the existing principal and registrations against the clone. It unregisters **only the five
+demo tables in the clone**, with `purgeRequested=false`. The original PostgreSQL volume and MinIO objects
+remain available for rollback. It stops MinIO and starts RustFS on an empty `inventory-rustfs-data` volume.
+
+5. From the operator machine, provision the empty store. The VM retrieves existing secrets through its identity.
+   The bundled `rc` runs in the dedicated container. Its temporary configuration lives in memory; local container
+   administrators can observe process arguments, so do not share this host with untrusted operators.
+
+```powershell
+uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory --cutover --vault-tunnel-port 18443 --confirm --exclusive-lab
+```
+
+6. On the VM run `sudo systemctl enable --now inventory-polaris`. Do not rerun fresh-lab `--polaris` provisioning.
+   Verify both CSVs through `Files/staging` and run the existing notebook. Match all five **new** metadata
+   filenames to the OneLake conversion logs, not just cached rows. Check the SQL endpoint for 146 Bronze rows,
+   one rejection, 144 clean Silver rows, six site summaries and seven proposals totaling 373 units. Restart the
+   services once and verify the same snapshots and unchanged shortcut bindings. Recheck the conversion logs
+   after the initial success. Compare the execution ID in Bronze and Gold with the notebook receipt.
+
+**Rollback:** stop writers. If the switch stopped after taking its backup, inspect the VM and vault before acting.
+From the same trusted directory on the VM use `python3 -m scripts.switch_storage rollback --vault-url https://<lab-vault>.vault.azure.net`
+to see the plan. After approval repeat with `sudo` and `--confirm --exclusive-lab`. Verify the original metadata
+and gateway reads. Rollback does not copy RustFS changes back to MinIO, delete either volume, rotate keys or
+rewind OneLake's virtual Delta log. Verify that the active Delta files exist in the restored store and that SQL
+returns the **original** execution ID. Do not clear attempt markers to repeat the switch. Deallocate the VMs
+after the rehearsal.
+
+## v2.2 rehearsal results
+
+**Initial replay passed.** On the upgraded two-VM lab, both staging CSVs matched the local inputs. The unchanged
+notebook committed five new Iceberg snapshots through Polaris. All five OneLake conversion logs matched the
+new metadata filenames, with observed delays of 41 to 99 seconds. SQL returned 146 Bronze rows, one rejection,
+144 clean Silver rows, six site summaries and seven proposals. Both Gold totals were 373 units. After restarting
+RustFS, PostgreSQL and Polaris, all five snapshot IDs and metadata locations still matched the notebook receipt.
+The six shortcuts kept their original connection and paths.
+
+**Later conversion attempts failed.** All five logs later reported `SYSTEM` and `Latest Metadata: N/A`, even
+though the gateway could still read the new Iceberg metadata and Parquet files. The cause was not established.
+
+**Rollback restored storage, not the SQL view.** The original MinIO files, PostgreSQL registrations and
+gateway reads matched the pre-switch execution. OneLake initially reported successful conversions for the
+original metadata, but all five virtual Delta logs still referenced RustFS Parquet filenames. SQL metadata
+refresh reported success for every table, yet the Gold query failed with error `24596` (missing file).
+Later conversion attempts also reported `SYSTEM` on MinIO. This is not evidence of a RustFS-specific failure.
+
+**Resuming the retained RustFS store and its matching Polaris database restored SQL reads.** Before any new
+write or manual SQL refresh, the same Gold file that returned `404` on MinIO was readable again. All five
+virtual Delta tables were still at version 2. Their `XTABLE_METADATA.sourceIdentifier` values matched the
+RustFS snapshot IDs, not the older MinIO snapshots recorded in version 1. All six shortcuts retained the
+same connection. This was a manual reattachment, not a second run of the empty-store switch command.
+
+**One controlled update reached OneLake.** After the Gold replenishment conversion log reported `SYSTEM`,
+a VM-side PyIceberg client used Polaris-vended credentials to rewrite the same seven rows in one new Iceberg
+snapshot. OneLake published Delta version 3 about 15 seconds later. Its transaction removed the old file
+reference and added the new one. Both files contained identical rows, and SQL returned 373 units. The other
+four tables stayed at version 2. The file transition and snapshot ID prove freshness here, not the unchanged sum.
+
+Treat `latest_conversion_log.txt` as the result of the latest attempt, not the current table version.
+Compare the source snapshot ID with the virtual Delta transaction, then read its active files. A failed
+attempt can leave readable data behind, and a successful log alone did not prove the rollback took effect.
+
+Keep the lab out of service if these checks disagree. Preserve the receipt and each `_delta_log/latest_conversion_log.txt`
+before another attempt. Follow [Microsoft's conversion troubleshooting guidance](https://learn.microsoft.com/en-us/fabric/onelake/onelake-iceberg-tables#understand-the-conversion-log-and-error-categories)
+for persistent system errors. Do not edit the virtual Delta log or purge the restored tables to force a retry.
 
 ## Install through a trusted package mirror
 
@@ -123,8 +224,10 @@ Choose a passphrase when prompted. The example configuration points to the resul
 matching private key. The helper validates the public key, not the format of the private key. See the
 [Bastion Linux SSH requirements](https://learn.microsoft.com/en-us/azure/bastion/bastion-connect-vm-ssh-linux).
 Arrange a server certificate for the chosen S3 FQDN, its matching private key, and the trusted CA bundle. The
-gateway must trust the same CA. The MinIO Community server is built from a pinned source commit; the archived
-project is unmaintained and AGPL-licensed.
+gateway must trust the same CA. Supply `polaris_fqdn` and a certificate for it as well. Use the same CA bundle
+for both endpoints. RustFS runs from a digest-pinned image with the native `rc` client; no Go build is required.
+Existing names such as `inventory-minio`, `minio_*` parameters and the two `minio-tls-*` vault entries identify
+the original resources and endpoint certificate. They are retained to avoid replacing resources.
 
 Copy `infra\lab.example.json` to `.cache\lab.json` and replace every placeholder. Generate `lab_id` with
 `uv run python -c "import secrets; print(secrets.token_hex(16))"`. Supply the subscription ID, operator Entra
@@ -157,9 +260,11 @@ Teardown removes the encrypted file only after Azure reports the resource group 
 The helper records ownership and non-secret deployment outputs in an ignored file under `.cache`. Retain that file
 until cleanup. A failed deployment may leave billable resources; inspect the record and Azure before continuing.
 
-After deployment, place the server key in `.cache`, then validate and provision the MinIO root credentials and TLS
+After deployment, place the server key in `.cache`, then validate and provision the RustFS root credentials and TLS
 material. The CA bundle and server certificate contain public certificates only. The helper validates the certificate
-chain, FQDN and key locally; it will not overwrite existing MinIO secrets.
+chain, FQDN and key locally; it will not overwrite existing secrets.
+
+### Private vault tunnel
 
 The template disables public Key Vault access and creates a private endpoint and DNS link for the lab VNet. Fabric
 Spark also needs an approved managed private endpoint to the vault. The operator must open a loopback SSH tunnel
@@ -184,33 +289,32 @@ ssh -N -F none -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -o Globa
 ```
 
 The private key passphrase, if set, is entered at the SSH prompt. The helper verifies the vault's real TLS hostname
-through the local tunnel and does not use HTTP proxies. Keep both terminals open through MinIO setup, then stop
-those two tunnel commands.
+through the local tunnel and does not use HTTP proxies. Keep both terminals open through setup, then stop
+those two tunnel commands. For an existing lab, [return to the cutover](#switch-an-existing-v21-lab) now.
+
+### Fresh lab provisioning
+
+Run these four plans in order. After reviewing each plan, append `--vault-tunnel-port 18443 --confirm --exclusive-lab`
+to that command to apply it before moving to the next step. Generate the [synthetic seeds](../README.md) first.
 
 ```powershell
-uv run python -m scripts.provision_minio --config .cache\lab.json --certificate .cache\server.crt --private-key .cache\server.key --ca-bundle .cache\ca.crt
-uv run python -m scripts.provision_minio --config .cache\lab.json --certificate .cache\server.crt --private-key .cache\server.key --ca-bundle .cache\ca.crt --vault-tunnel-port 18443 --confirm --exclusive-lab
+uv run python -m scripts.provision_rustfs --config .cache\lab.json --certificate .cache\server.crt --private-key .cache\server.key --ca-bundle .cache\ca.crt
+uv run python -m scripts.provision_rustfs --config .cache\lab.json --polaris --certificate .cache\polaris.crt --private-key .cache\polaris.key --ca-bundle .cache\ca.crt
+uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory
+uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cache\ca.crt --polaris
 ```
 
-If provisioning fails after a write, inspect the new lab vault before retrying. Once cloud-init and Key Vault role
-propagation finish, generate the seed files using the [README](../README.md) commands. With both tunnel terminals
-still open, plan and then optionally run the MinIO setup:
-
-```powershell
-uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory
-uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --seeds data\generated\inventory --vault-tunnel-port 18443 --confirm --exclusive-lab
-```
-
-The confirmed setup starts MinIO, creates separate scoped identities, uploads the synthetic CSVs and checks access.
+The first two commands provision the vault. The third starts RustFS and applies the [policies](../infra/rustfs/).
+The last starts PostgreSQL and Polaris and publishes `polaris-fabric-principal`.
 If a setup attempt fails or its outcome is ambiguous, inspect the recorded state and lab before any recovery; do not
-blindly retry. The manual setup below is an alternative, not an additional step.
+blindly retry. Do not grant the gateway or notebook storage administrator credentials.
 
 Create the Fabric workspace on an existing, active capacity. Use a new workspace name and its capacity ID; the
 helper imports the checked-in Environment and notebook definitions and binds the notebook locally.
 
 ```powershell
 uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt
-uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt --confirm --exclusive-lab
+uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt --confirm --exclusive-lab --polaris-route-verified
 ```
 
 The helper records asynchronous operation IDs before polling, so known in-progress operations can be resumed with
@@ -232,7 +336,7 @@ before running the notebook.
 Separately, create a workspace managed private endpoint for the dedicated Key Vault, using the vault's Azure resource
 ID and the `vault` subresource if prompted. After reviewing any charges, approve only that endpoint's request in the
 vault's **Networking > Private endpoint connections**. Confirm that the Fabric endpoint is provisioned and approved.
-The notebook uses the submitting user's identity to read the writer secret, so grant that user permission to read it.
+The notebook uses the submitting user's identity to read `polaris-fabric-principal`, not an S3 writer secret.
 See [Fabric managed private endpoints](https://learn.microsoft.com/en-us/fabric/security/security-managed-private-endpoints-create)
 and [Spark secret access](https://learn.microsoft.com/en-us/fabric/data-engineering/spark-best-practices-security#accessing-azure-key-vault-akv-from-notebook).
 
@@ -244,7 +348,7 @@ are verified. See [Add-DataGatewayCluster](https://learn.microsoft.com/en-us/pow
 For cleanup, stop all jobs and writers, verify the workspace and group are dedicated, and back up anything needed.
 **The helpers do not delete the workspace or resource group.** An administrator must inspect and delete the dedicated
 Fabric workspace first, then the dedicated Azure resource group. Workspace deletion removes **all** its items and data;
-group deletion removes **both VM disks**, MinIO data and the lab vault. Do not delete the shared capacity, other
+group deletion removes **both VM disks**, storage data, the rollback copy and the lab vault. Do not delete the shared capacity, other
 workspaces or backups. Key Vault soft-delete retention still applies.
 
 The following commands inspect recorded operations and inventory or verify group absence; they do not perform
@@ -258,110 +362,14 @@ uv run python -m scripts.deploy_lab teardown --config .cache\lab.json
 uv run python -m scripts.deploy_lab teardown --config .cache\lab.json --confirm --exclusive-lab
 ```
 
-## Prerequisites
-
-1. Create a dedicated test bucket and an S3-compatible HTTPS endpoint. For the lab, run MinIO on VM 2 and
-   the on-premises data gateway plus a separate TCP forwarder on Windows VM 1. Configure private networking as
-   described in [architecture](architecture.md).
-2. Arrange a CA trusted by the gateway and notebook, and a server certificate matching the S3 hostname. Give the
-   gateway access to MinIO and configure a Fabric managed private endpoint to the approved Private Link Service for
-   writeback.
-3. Use a reader identity for the gateway shortcuts. Use a different writer identity limited to the `bronze/`,
-   `silver/` and `gold/` prefixes. Never grant the notebook write access to `staging/`.
-4. Create a Fabric workspace on an active capacity and a **schema-enabled** Lakehouse. Create an Environment with
-   Fabric runtime 2.0, `deltalake==1.6.3`, `pyarrow>=19` and `cryptography`, and publish it.
-5. In Key Vault, store the writer credentials as one secret whose JSON object has exactly `access_key`,
-   `secret_key`, `region` and `endpoint_url`. The URL must be the HTTPS hostname that resolves through the managed
-   private endpoint. Ensure the notebook identity can read the secret and, if the vault is private, can reach it.
-   Never paste actual credentials or private keys into the notebook, this repository or command history.
-
-## Manual MinIO setup
-
-These steps are an alternative to the experimental setup helper and are **not covered by its confirmation flags**.
-Review and explicitly approve the resulting changes and charges before performing them. The policies have been
-exercised against local Windows and Linux builds of the pinned MinIO source. The Azure VMs, Fabric and gateway
-were also exercised together in the manually configured lab.
-
-1. Connect to the Linux VM through Bastion and check that cloud-init completed successfully before starting the
-   service. The provisioner stores its root username and password in the dedicated vault as `minio-root-user` and
-   `minio-root-password`. Use those only for initial administration, never for the gateway or notebook.
-2. Obtain an approved, compatible MinIO `mc` client; the bootstrap does not install it. Configure it to verify the
-   server certificate using the trusted CA and connect to `https://<s3-fqdn>:9000`. The embedded console on port
-   9001 is an object browser, not the user/policy administration interface in current MinIO Community builds.
-   `mc` can save alias credentials in its config and its user-creation command accepts secrets as process
-   arguments. Use a private, single-operator administration environment and approved secret handling; do not put
-   credentials in shell history or the repository. If process-argument exposure is unacceptable, stop and use an
-   approved administration method instead. Remove the temporary client configuration when finished.
-3. Create the dedicated `fabric-inventory-demo` bucket without enabling versioning. Create separate random,
-   non-root identities and attach the matching policy from [`infra\minio`](../infra/minio). These policies target
-   the default bucket; if using another bucket, adjust all bucket ARNs in private copies before applying them.
-   On the machine running `mc`, use [`mc admin policy create`](https://minio.community/community/minio-object-store/reference/minio-mc-admin/mc-admin-policy-create.html)
-   for each file, create the users, then use [`mc admin policy attach`](https://minio.community/community/minio-object-store/reference/minio-mc-admin/mc-admin-policy-attach.html)
-   for the corresponding user. Do not use MinIO's broad built-in `readwrite` policy. Verify these permissions
-   against the actual connector and client:
-
-   | Identity | Bucket permissions | Object permissions |
-   | --- | --- | --- |
-   | Gateway reader | `s3:GetBucketLocation`, `s3:ListBucket` | `s3:GetObject` on `staging/`, `bronze/`, `silver/`, `gold/` |
-   | Notebook writer | `s3:GetBucketLocation`, `s3:ListBucket` for the three output prefixes | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on `bronze/`, `silver/`, `gold/` only |
-   | Reset operator | `s3:GetBucketVersioning`, `s3:ListBucket` for the three output prefixes | `s3:PutObject`, `s3:DeleteObject` on those prefixes only |
-
-   On the experimental v2 branch, the gateway reader also has read-only `s3:GetObject` access to `iceberg/` for
-   individual Iceberg table shortcuts. The reset role can list `iceberg/` only to check for orphan objects before
-   catalog purge; it has no object read or write permissions there. The tagged `v1.0.0` policies remain unchanged.
-
-   Allow bucket listing for the gateway's discovery, but do not grant it object writes. Restrict writer and reset
-   listing with `s3:prefix` conditions, including each layer prefix and its descendants. Delta-rs needs delete
-   permission for temporary files, but the notebook writer must not write or delete `staging/`. MinIO denies actions
-   not explicitly granted; if the actual client needs an additional operation, investigate and grant only the
-   needed action and prefix. Test both allowed and denied access on the dedicated bucket before proceeding. See
-   [MinIO policy management](https://minio.community/community/minio-object-store/administration/identity-access-management/policy-based-access-control.html),
-   [Delta-rs S3 permissions](https://delta-io.github.io/delta-rs/latest/integrations/object-storage/s3/) and
-   [S3 shortcut authorization](https://learn.microsoft.com/en-us/fabric/onelake/create-s3-shortcut#authorization).
-4. Using an authorized seed identity, upload the two generated CSV files to `staging/` and create zero-byte
-   `bronze/`, `silver/` and `gold/` folder markers. Do not upload the manifest. Independently confirm the four
-   paths and the two CSV filenames before creating shortcuts.
-5. **v1 only:** in the dedicated vault, create the notebook writer secret named `inventory-s3-writer` through an
-   approved secure input. Its value is a JSON object with exactly these four string fields:
-
-   ```json
-   {"access_key":"<writer-access-key>","secret_key":"<writer-secret-key>","region":"us-east-1","endpoint_url":"https://<s3-fqdn>:9000"}
-   ```
-
-   Use the configured MinIO signing region and hostname, not literal placeholders. The notebook's executing user
-   must have permission to read this secret. Pass the reader credentials only to the gateway connection. Never
-   display the secret in a notebook or put it in a command argument or tracked file.
-
-   The v2 Polaris notebook does not read `inventory-s3-writer` or any other S3 key. It reads only the Polaris
-   principal (`polaris-fabric-principal`) from Key Vault, takes the S3 endpoint and region as notebook parameters,
-   and performs all table IO with short-lived credentials that Polaris vends through MinIO STS. It refuses to run
-   when a table has no vended credentials. The writer secret can stay in the vault for v1 tooling; the v1 writer
-   policy still has no `iceberg/` access.
-
 ## Seed data and create shortcuts
 
-Run the local generation commands from the [README](../README.md) and complete either the helper or manual MinIO
-setup above.
+For fresh labs only, complete storage setup first. For a cutover, reuse the existing shortcuts.
 
-Install a **standard** on-premises data gateway on the Windows VM and trust the MinIO CA there. Verify the gateway
+Install a **standard** on-premises data gateway on the Windows VM and trust the S3 CA there. Verify the gateway
 machine can list and read the bucket using the reader identity. Create an S3-compatible connection through that
 gateway with the non-bucket URL `https://<s3-fqdn>:9000`, select the dedicated bucket, and use the reader
 credentials. See [gateway-backed shortcuts](https://learn.microsoft.com/en-us/fabric/onelake/create-on-premises-shortcut).
-Create these read-only shortcuts within that bucket. For the **v1 Delta baseline**:
-
-| Lakehouse path | S3 target |
-| --- | --- |
-| `Files/staging` | `/staging` |
-| `Tables/bronze` | `/bronze` |
-| `Tables/silver` | `/silver` |
-| `Tables/gold` | `/gold` |
-
-The layer shortcuts are **schema shortcuts** that discover Delta tables created under each target.
-Microsoft documents [schema shortcuts](https://learn.microsoft.com/en-us/fabric/data-engineering/lakehouse-schemas#bring-multiple-tables-with-schema-shortcut)
-and gateway-backed S3-compatible shortcuts separately; this combination was verified in the two-VM Azure lab.
-Confirm that the layer schemas are empty before the first run. The explicit `Files/staging` name is a readability
-exception for this demo.
-
 For the **v2 Polaris/Iceberg notebook**, create `Files/staging` plus one **table shortcut** per Iceberg
 table, inside the schemas `bronze`, `silver` and `gold` (the gateway reader has read-only access to `iceberg/`):
 
@@ -402,7 +410,7 @@ uv run python -m scripts.bind_notebook `
 
 Use the actual Lakehouse name, and pass `--bucket`, `--polaris-catalog` or `--polaris-secret-name` if you chose
 different demo names. `--s3-endpoint` must be exactly `https://<host>:<port>`; `--s3-region` defaults to the lab's
-MinIO signing region `us-east-1`. No S3 secret name is bound. By default
+RustFS signing region `us-east-1`. No S3 secret name is bound. By default
 the bound file is `.cache\inventory_nb_000_medallion.ipynb`. It contains identifiers and the public certificate,
 but no credentials. Keep this copy private and out of Git. An optional `--output` must name a direct child of the
 repository's real `.cache` directory; Git must be installed and report that path as ignored and untracked. The binder
@@ -428,49 +436,9 @@ the receipt (`polaris_commits`), and finally checks the five OneLake table short
 OneLake check does not fail the run; it means v2 OneLake interoperability was not shown for that run. After the run,
 the SQL analytics endpoint may list the tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
 
-For the v1 notebook, run the cells in order. Refresh the Lakehouse tree as the notebook creates the five Delta tables. Independently
-inspect MinIO to verify that the Delta logs and Parquet files are really present in the corresponding bucket
-prefixes. Normal runs refuse populated or partial output; changing an execution ID does not bypass this guard.
-
-## Reset the v1 Delta baseline
-
-This procedure applies to the tagged `v1.0.0` baseline. In the v2 branch, `scripts/reset_demo.py` is a
-Polaris/Iceberg reset helper with a different interface and scope; do not run the v1 commands below from that branch.
-
-**Stop all notebook jobs, interactive Spark sessions and other writers first.** The helper does not check Fabric
-sessions, shortcut bindings or Lakehouse metadata for you. This is a single-operator demo, not a distributed lock.
-Use it only on a dedicated, unversioned demo bucket. Its S3 identity needs bucket-versioning read permission,
-scoped layer-prefix listing and the required delete/marker-write permissions.
-
-Run the helper from a machine that can reach the private S3 endpoint, for example the MinIO VM. Credentials come
-from the standard AWS environment/profile provider, not command-line arguments. A custom CA must be passed as a
-public CA bundle; certificate verification is never disabled.
-
-```powershell
-# Plan only: validates inputs locally, makes no S3 calls.
-uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint https://s3.example.internal:9000 --ca-bundle C:\path\to\public-ca.pem
-
-# After stopping all writers, explicitly delete recognized generated output.
-uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint https://s3.example.internal:9000 --ca-bundle C:\path\to\public-ca.pem --confirm
-```
-
-The confirmed reset lists only `bronze/`, `silver/` and `gold/`, validates all three before deletion, and removes
-only recognized first-write files under the five demo table paths. Unknown objects, nonzero markers, incomplete
-listings, versioned buckets or incomplete delete acknowledgements stop it. It leaves `staging/` untouched and
-ensures three empty folder markers. A failure during deletion may leave a partially cleared demo; inspect it before
-retrying.
-
-Reset does not list or abort incomplete multipart uploads. Interrupted Delta writes can leave uploads that consume
-space even after a successful retry. Inspect and, if necessary, abort uploads under the output prefixes separately
-with a suitably privileged storage administrator.
-
-After reset, refresh the Lakehouse and independently confirm that the three schema shortcuts expose no tables
-before rerunning the notebook. The helper does not run the notebook, change shortcuts, start compute or verify
-Fabric metadata.
-
 ## Reset Polaris v2 for another take
 
-**Stop all notebook jobs, interactive Spark sessions and other writers first.** Run the helper from the MinIO VM so
+**Stop all notebook jobs, interactive Spark sessions and other writers first.** Run the helper from the storage VM so
 its managed identity can read the Key Vault secrets and it can reach both private endpoints. The confirmed reset
 uses the `inventory-s3-reset` secret for read-only S3 preflight and Polaris' separate storage identity for catalog
 purge. It preserves v1 Delta data, `staging/`, and unknown objects.

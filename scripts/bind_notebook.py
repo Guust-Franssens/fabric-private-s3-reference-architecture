@@ -124,7 +124,7 @@ def _reject_parameter_assignments(cells: list[dict], parameter_cell: dict, names
 
 
 def _validate_s3_settings(endpoint: str, region: str) -> None:
-    """Require the MinIO S3 API as https://<lowercase-host>:<port>; credentials are vended by Polaris, never bound."""
+    """Require the S3 API as https://<lowercase-host>:<port>; credentials are vended by Polaris, never bound."""
     try:
         parts = urlsplit(endpoint)
         port = parts.port
@@ -256,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault-url", required=True)
     parser.add_argument("--ca-bundle", required=True, type=Path)
     parser.add_argument("--bucket", default="fabric-inventory-demo")
-    parser.add_argument("--s3-endpoint", required=True, help="MinIO S3 API, for example https://<s3-fqdn>:9000.")
+    parser.add_argument("--s3-endpoint", required=True, help="S3 API, for example https://<s3-fqdn>:9000.")
     parser.add_argument("--s3-region", default="us-east-1")
     parser.add_argument("--polaris-uri", required=True)
     parser.add_argument("--polaris-catalog", default="inventory_v2")

@@ -1,0 +1,87 @@
+#cloud-config
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - docker.io
+  - docker-compose-v2
+
+write_files:
+  - path: /usr/local/bin/inventory-rustfs-start.py
+    permissions: '0700'
+    content: |
+      __RUSTFS_START_SCRIPT__
+  - path: /etc/systemd/system/inventory-rustfs.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Inventory demo RustFS server
+      After=network-online.target docker.service
+      Wants=network-online.target
+      Requires=docker.service
+
+      [Service]
+      Environment=RUSTFS_VAULT_URL=__VAULT_URI__
+      Environment=STORAGE_HOST_IP=__STORAGE_IP__
+      Environment=S3_FQDN=__S3_FQDN__
+      RuntimeDirectory=inventory-rustfs
+      RuntimeDirectoryMode=0700
+      ExecStart=/usr/bin/python3 /usr/local/bin/inventory-rustfs-start.py
+      ExecStartPost=/usr/bin/curl --fail --silent --show-error --output /dev/null --noproxy "*" \
+        --resolve __S3_FQDN__:9000:__STORAGE_IP__ --cacert /run/inventory-rustfs/files/ca.pem \
+        --retry 120 --retry-all-errors --retry-delay 3 --connect-timeout 5 --max-time 10 https://__S3_FQDN__:9000/health/ready
+      ExecStop=/usr/bin/docker stop --time 30 inventory-rustfs
+      TimeoutStartSec=600
+      Restart=always
+      RestartSec=30
+      NoNewPrivileges=true
+
+      [Install]
+      WantedBy=multi-user.target
+  # Polaris stays disabled until setup provisions its secrets.
+  - path: /usr/local/bin/inventory-polaris-start.py
+    permissions: '0700'
+    content: |
+      __POLARIS_START_SCRIPT__
+  - path: /etc/inventory-polaris/compose.json
+    permissions: '0644'
+    content: |
+      __POLARIS_COMPOSE__
+  - path: /etc/systemd/system/inventory-polaris.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Inventory demo Apache Polaris catalog
+      After=network-online.target docker.service inventory-rustfs.service
+      Wants=network-online.target
+      Requires=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      Environment=POLARIS_VAULT_URL=__VAULT_URI__
+      Environment=POLARIS_FQDN=__POLARIS_FQDN__
+      Environment=S3_FQDN=__S3_FQDN__
+      Environment=STORAGE_HOST_IP=__STORAGE_IP__
+      RuntimeDirectory=inventory-polaris
+      RuntimeDirectoryMode=0700
+      StateDirectory=inventory-polaris
+      ExecStart=/usr/bin/python3 /usr/local/bin/inventory-polaris-start.py
+      ExecStop=/usr/bin/docker compose --project-name inventory-polaris-rustfs --file /etc/inventory-polaris/compose.json stop
+      TimeoutStartSec=2400
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - - sh
+    - -ec
+    - |
+      test -x /usr/bin/curl
+      test -x /usr/local/bin/inventory-rustfs-start.py
+      python3 -m py_compile /usr/local/bin/inventory-rustfs-start.py
+      docker compose version
+      systemctl daemon-reload
+      systemctl enable --now docker.service
+      # Setup starts RustFS once Key Vault contains the credentials and certificate.
+      systemctl enable inventory-rustfs.service

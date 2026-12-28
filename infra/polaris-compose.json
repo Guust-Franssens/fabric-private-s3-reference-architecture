@@ -1,5 +1,5 @@
 {
-  "name": "inventory-polaris",
+  "name": "inventory-polaris-rustfs",
   "services": {
     "postgres": {
       "image": "postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579",
@@ -77,8 +77,8 @@
       "secrets": ["polaris-runtime-properties", "polaris-tls-cert", "polaris-tls-key", "polaris-token-key"],
       "volumes": ["polaris-truststore:/truststore:ro"],
       "networks": ["polaris-backend", "polaris-frontend"],
-      "ports": ["${MINIO_HOST_IP:?}:8181:8181"],
-      "extra_hosts": ["${S3_FQDN:?}:${MINIO_HOST_IP:?}"],
+      "ports": ["${STORAGE_HOST_IP:?}:8181:8181"],
+      "extra_hosts": ["${S3_FQDN:?}:${STORAGE_HOST_IP:?}"],
       "healthcheck": {
         "test": ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8182/q/health/ready"],
         "interval": "10s",
