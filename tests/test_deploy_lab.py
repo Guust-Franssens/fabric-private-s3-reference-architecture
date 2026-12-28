@@ -1614,6 +1614,7 @@ def test_activity_partition_boundary_and_density(
 @pytest.mark.usefixtures("offline_guard")
 def test_windows_activity_url_transport_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     """Raw filters survive az.cmd; escaped opaque continuations must not pass through CMD."""
+    monkeypatch.setattr(deploy_lab, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(deploy_lab, "_azure_cli", lambda: "az.cmd")
     raw = "https://management.azure.com/example?api-version=2015-04-01&$filter=eventTimestamp ge '2026-01-01T00:00:00Z'"
     command = deploy_lab._azure_command("rest", "--method", "get", "--url", raw)  # pylint: disable=protected-access

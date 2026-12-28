@@ -955,7 +955,11 @@ def test_unhandled_missing_listener_fails_the_process(powershell: str) -> None:
         "active_rules": [rule],
         "no_listener": True,
     }
-    script = MOCKS.split("$results = ", 1)[0] + "\n& $env:GATEWAY_TEST_SCRIPT -DestinationIp '10.76.1.5'\n"
+    # ConciseView inserts terminal-width line breaks and ANSI markup inside the error message.
+    script = (
+        MOCKS.split("$results = ", 1)[0]
+        + "\n$ErrorView = 'NormalView'\n& $env:GATEWAY_TEST_SCRIPT -DestinationIp '10.76.1.5'\n"
+    )
     result = _invoke(powershell, script, scenario)
     assert result.returncode != 0
     assert "no verified wildcard tcp listener" in result.stderr.lower()

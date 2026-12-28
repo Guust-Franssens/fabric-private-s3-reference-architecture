@@ -437,7 +437,7 @@ def test_known_ca_keeps_hostname_and_standard_trust(
 ) -> None:
     """Actual CA helper keeps standard trust and CERT_REQUIRED/check_hostname; no leaf-as-root shortcut."""
     monkeypatch.chdir(scratch)
-    monkeypatch.setenv("SSL_CERT_FILE", ssl.get_default_verify_paths().openssl_cafile)
+    monkeypatch.setenv("SSL_CERT_FILE", requests.certs.where())
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     standard = set(ssl.create_default_context().get_ca_certs(binary_form=True))
@@ -459,7 +459,7 @@ def test_preset_requests_bundle_cannot_drop_the_known_ca(
 ) -> None:
     """A runtime-provided REQUESTS_CA_BUNDLE must not override the CA bundle PyIceberg sets on its Session."""
     monkeypatch.chdir(scratch)
-    standard_file = ssl.get_default_verify_paths().openssl_cafile
+    standard_file = requests.certs.where()
     monkeypatch.setenv("SSL_CERT_FILE", standard_file)
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", standard_file)
     monkeypatch.setenv("CURL_CA_BUNDLE", standard_file)
