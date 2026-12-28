@@ -1,6 +1,7 @@
-"""Execute the actual notebook through a narrow SQLite/CSV adapter and real local Delta-rs."""
+"""Execute the actual notebook through narrow SQLite/CSV adapters and a real local PyIceberg catalog."""
 
-# Only the Spark surfaces used by this notebook are adapted. No JVM or S3 emulation is claimed.
+# Only the Spark surfaces used by this notebook are adapted. The PyIceberg SqlCatalog over local files is real
+# PyIceberg/PyArrow commit and read code, but it is NOT the Polaris REST catalog, S3, STS or Fabric.
 # pylint: disable=too-few-public-methods
 
 import ast
@@ -11,18 +12,23 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-from deltalake import DeltaTable, write_deltalake
-from deltalake.fs import DeltaStorageHandler
+from pyiceberg.catalog.sql import SqlCatalog
 
 from scripts.build_inventory_raw_dumps import RAW_FIELDS, build
 
 ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK = ROOT / "fabric" / "notebooks" / "inventory_nb_000_medallion.ipynb"
 PORTABLE = ("parameters", "imports", "contracts", "tls-credentials", "persistence-tools", "raw-tools")
-RECORDING = ("raw", "bronze", "silver", "gold", "verify")
+RECORDING = ("raw", "bronze", "silver", "gold", "verify", "onelake")
+VENDED = {
+    "s3.access-key-id": "vended-access",
+    "s3.secret-access-key": "vended-secret",
+    "s3.session-token": "vended-token",
+}
 
 
 def cells() -> dict[str, str]:
@@ -173,6 +179,17 @@ class Reader:
         self.options[key] = value
         return self
 
+    def format(self, name: str) -> "Reader":
+        """Only the OneLake Delta view of an Iceberg table shortcut."""
+        assert name == "delta"
+        self.options["format"] = name
+        return self
+
+    def load(self, uri: str) -> Frame:
+        """Row count of the fake OneLake Delta view; never a local file read."""
+        assert self.options == {"format": "delta"}
+        return Frame([{} for _ in range(self.engine.onelake.row_count(uri))], [], self.engine.connection)
+
     def text(self, uri: str, *, wholetext: bool) -> Frame:
         """The real notebook's exact-CSV validator sees actual local file contents."""
         assert wholetext is True
@@ -230,6 +247,7 @@ class SqlAdapter:
             "regexp", 2, lambda pattern, value: None if value is None else bool(re.search(pattern, value))
         )
         self.conf = SimpleNamespace(set=lambda _key, _value: None)
+        self.onelake = None
 
     @property
     def read(self) -> Reader:
@@ -270,6 +288,123 @@ class SqlAdapter:
         return Frame(rows, columns, self.connection)
 
 
+class RecordingCatalog:
+    """Delegate to a real local PyIceberg catalog while recording and bounding every table write/read.
+
+    Like Polaris with X-Iceberg-Access-Delegation, it places fake vended S3 credentials into each table's FileIO
+    properties unless the test's vend(action, identifier) policy denies them.
+    """
+
+    def __init__(self, catalog: SqlCatalog, calls: list, root: str, vend) -> None:
+        self.catalog, self.calls, self.root, self.vend = catalog, calls, root, vend
+
+    def create_table_transaction(self, identifier: tuple, **kwargs):
+        """Only the five fixed identifiers, under the local Iceberg root, with explicit table properties."""
+        self.calls.append(("write", ".".join(identifier)))
+        assert set(kwargs) == {"schema", "location", "properties"}
+        assert kwargs["location"] == f"{self.root}/{'/'.join(identifier)}", "No arbitrary table locations."
+        transaction = self.catalog.create_table_transaction(identifier, **kwargs)
+        if self.vend("create", ".".join(identifier)):
+            transaction._table.io.properties.update(VENDED)  # pylint: disable=protected-access
+        return transaction
+
+    def load_table(self, identifier: tuple):
+        """Record each actual readback."""
+        self.calls.append(("read", ".".join(identifier)))
+        table = self.catalog.load_table(identifier)
+        if self.vend("load", ".".join(identifier)):
+            table.io.properties.update(VENDED)
+        return table
+
+    def __getattr__(self, name: str):
+        return getattr(self.catalog, name)
+
+
+class FakeClock:
+    """Monotonic clock whose sleep advances time instantly, recording every requested pause."""
+
+    def __init__(self) -> None:
+        self.now, self.sleeps = 1000.0, []
+
+    def monotonic(self) -> float:
+        """Current fake monotonic time."""
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Advance without waiting."""
+        assert seconds > 0
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class FakeOneLake:
+    """Table shortcuts whose virtual Delta log mirrors the local catalog unless a test overrides it.
+
+    Overrides are keyed by Polaris identifier ("bronze.br_inventory_stock"): missing shortcuts, conversion-log text
+    (None means the log does not exist yet; a callable receives the observation count), and Delta row counts.
+    """
+
+    def __init__(self, catalog: SqlCatalog, prefix: str) -> None:
+        self.catalog, self.prefix = catalog, prefix
+        self.missing, self.logs, self.rows, self.observations = set(), {}, {}, []
+
+    def key(self, path: str) -> str:
+        """Map a shortcut (or its conversion log) path to the Polaris identifier."""
+        assert path.startswith(self.prefix), path
+        parts = path.removeprefix(self.prefix).split("/")
+        assert parts[0] in ("bronze", "silver", "gold") and re.fullmatch("[a-z_]+", parts[1]), path
+        assert parts[2:] in ([], ["_delta_log", "latest_conversion_log.txt"]), path
+        return f"{parts[0]}.{parts[1]}"
+
+    def default_log(self, key: str) -> str:
+        """Success-shaped log naming the committed metadata file."""
+        location = self.catalog.load_table(tuple(key.split("."))).metadata_location
+        return (
+            "Status:             Succeeded\n"
+            "Timestamp (UTC):    2026-01-01T00:00:00Z\n"
+            f"Latest Metadata:    {location.rsplit('/', 1)[-1]}\n"
+        )
+
+    def log(self, key: str) -> str | None:
+        """Current conversion-log text."""
+        value = self.logs.get(key, self.default_log)
+        return value(key) if callable(value) else value
+
+    def exists(self, path: str) -> bool:
+        """Shortcut folder or conversion log."""
+        key = self.key(path)
+        if key in self.missing:
+            return False
+        if path.endswith("latest_conversion_log.txt"):
+            self.observations.append(key)
+            return self.log(key) is not None
+        return True
+
+    def head(self, path: str, max_bytes: int) -> str:
+        """Bounded text read of the conversion log only."""
+        assert path.endswith("/_delta_log/latest_conversion_log.txt") and 0 < max_bytes <= 65536
+        return self.log(self.key(path))[:max_bytes]
+
+    def row_count(self, path: str) -> int:
+        """Delta-view cardinality of a shortcut folder."""
+        key = self.key(path)
+        assert not path.endswith(".txt") and key not in self.missing
+        if key in self.rows:
+            return self.rows[key]
+        return len(self.catalog.load_table(tuple(key.split("."))).scan().to_arrow())
+
+
+def local_catalog(root: Path, warehouse: str) -> SqlCatalog:
+    """A disposable file-backed SQLite catalog; callers dispose its engine."""
+    return SqlCatalog("local", uri=f"sqlite:///{(root / 'catalog.db').resolve().as_posix()}", warehouse=warehouse)
+
+
+def run_setup(namespace: dict) -> None:
+    """Execute the actual setup cell, then point the computed s3:// Iceberg root at the local output folder."""
+    execute(namespace, "setup")
+    namespace["iceberg_root"] = namespace["local_iceberg_root"]
+
+
 def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-many-locals
     """Configure actual cells and strict local-only IO mappings; callers close the SQL connection."""
     namespace = contract()
@@ -292,37 +427,23 @@ def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-man
         EXECUTION_ID=execution_id,
         S3_BUCKET="inventory-test-store",
         KEY_VAULT_URL="https://local-test.vault.azure.net",
-        S3_SECRET_NAME="local-test-reference",
+        S3_ENDPOINT="https://private.example.test:9000",
+        S3_REGION="us-east-1",
+        POLARIS_URI="https://polaris.local.test:8181/api/catalog",
+        POLARIS_CATALOG="inventory_v2",
+        POLARIS_SECRET_NAME="polaris-fabric-principal",
         display=lambda frame: frame,
         F=SimpleNamespace(input_file_name=lambda: "input_file_name()"),
     )
     source_uri = namespace["source_path"](workspace_id, lakehouse_id, namespace["RAW_SHORTCUT_PATH"])
-    run_uri = namespace["output_path"](namespace["S3_BUCKET"], namespace["OUTPUT_PREFIX"], execution_id)
     namespace["spark"] = SqlAdapter(raw_folder, source_uri)
     calls, exits = [], []
+    output.mkdir()
+    iceberg_root = f"{output.resolve().as_posix()}/{namespace['ICEBERG_PREFIX']}"
+    catalog = local_catalog(root, iceberg_root)
 
-    def local_table(uri: str) -> Path:
-        assert uri.startswith(run_uri + "/"), "No source or other-run writes."
-        table_name = uri.removeprefix(run_uri + "/")
-        assert table_name in namespace["STAGES"], "No arbitrary table paths."
-        return output.joinpath(*table_name.split("/"))
-
-    def local_write(uri: str, data, **kwargs) -> None:
-        calls.append(("write", uri))
-        assert kwargs["mode"] == "error" and kwargs["storage_options"] == {}
-        assert kwargs["commit_properties"].max_commit_retries == 0
-        write_deltalake(local_table(uri), data, **kwargs)
-
-    def local_read(uri: str, **kwargs) -> DeltaTable:
-        calls.append(("read", uri))
-        assert kwargs["storage_options"] == {}
-        return DeltaTable(local_table(uri), **kwargs)
-
-    def local_filesystem(uri: str, *, options: dict) -> DeltaStorageHandler:
-        assert uri == run_uri and options == {}
-        calls.append(("list", uri))
-        output.mkdir(exist_ok=True)
-        return DeltaStorageHandler(str(output.resolve()), options=options)
+    def no_credentials():
+        raise AssertionError("Local runs never resolve Key Vault credentials.")
 
     def local_list(uri: str) -> list:
         assert uri == source_uri
@@ -337,24 +458,44 @@ def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-man
             for path in raw_folder.iterdir()
         ]
 
+    catalogs = []
+
+    def current_vend(action, key):
+        # Resolved per call so tests can replace namespace["vend"] after setup.
+        return namespace["vend"](action, key)
+
+    def open_local_catalog():
+        local = catalog if not catalogs else local_catalog(root, iceberg_root)
+        catalogs.append(local)
+        return RecordingCatalog(local, calls, iceberg_root, current_vend)
+
+    clock = FakeClock()
+    onelake = FakeOneLake(catalog, f"abfss://{workspace_id}@onelake.dfs.fabric.microsoft.com/{lakehouse_id}/Tables/")
+    namespace["spark"].onelake = onelake
+
     namespace.update(
-        write_deltalake=local_write,
-        DeltaTable=local_read,
-        DeltaStorageHandler=local_filesystem,
-        s3_storage_options=lambda: {},
+        open_catalog=open_local_catalog,
+        polaris_credentials=no_credentials,
         configure_tls=lambda _public: None,
         notebookutils=SimpleNamespace(
-            fs=SimpleNamespace(ls=local_list),
+            fs=SimpleNamespace(ls=local_list, exists=onelake.exists, head=onelake.head),
             notebook=SimpleNamespace(exit=exits.append),
             conf=SimpleNamespace(get=lambda _key: "https://onelake.dfs.fabric.microsoft.com"),
             runtime=SimpleNamespace(
                 context={"defaultLakehouseWorkspaceId": workspace_id, "defaultLakehouseId": lakehouse_id}
             ),
         ),
+        vend=lambda _action, _key: True,
+        time=SimpleNamespace(time_ns=time.time_ns, monotonic=clock.monotonic, sleep=clock.sleep),
+        clock=clock,
+        onelake=onelake,
         calls=calls,
         exits=exits,
         raw_folder=raw_folder,
         local_output=output,
+        local_iceberg_root=iceberg_root,
+        local_catalog=catalog,
+        local_catalogs=catalogs,
     )
-    execute(namespace, "setup")
+    run_setup(namespace)
     return namespace

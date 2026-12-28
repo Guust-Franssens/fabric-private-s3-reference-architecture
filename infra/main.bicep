@@ -31,6 +31,9 @@ param gatewayVmSize string = 'Standard_D4s_v5'
 @description('Size of the Linux MinIO VM.')
 param minioVmSize string = 'Standard_D2s_v5'
 
+@description('Optional private Polaris hostname for a new v2 lab. Empty preserves the S3-only route.')
+param polarisFqdn string = ''
+
 var tags = {
   managedBy: 'fabric-private-s3-medallion-demo'
   labId: labId
@@ -46,6 +49,9 @@ var loadBalancerName = 'inventory-private-lb'
 var vaultName = 'kv-${uniqueString(resourceGroup().id)}'
 var vaultSecretsUserRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
 var vaultSecretsOfficerRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')
+var polarisEnabled = !empty(polarisFqdn)
+var polarisPort = 8181
+var privateServices = concat([{ name: 's3', port: 9000 }], polarisEnabled ? [{ name: 'polaris', port: polarisPort }] : [])
 
 resource natPublicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
   name: 'inventory-nat-ip'
@@ -154,7 +160,7 @@ resource gatewayNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   location: location
   tags: tags
   properties: {
-    securityRules: [
+    securityRules: concat([
       {
         name: 'allow-bastion-rdp'
         properties: {
@@ -207,7 +213,34 @@ resource gatewayNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '*'
         }
       }
-    ]
+    ], polarisEnabled ? [
+      {
+        name: 'allow-private-link-polaris'
+        properties: {
+          priority: 130
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: '10.76.2.0/24'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: string(polarisPort)
+        }
+      }
+      {
+        name: 'allow-polaris-probe'
+        properties: {
+          priority: 140
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: string(polarisPort)
+        }
+      }
+    ] : [])
   }
 }
 
@@ -240,10 +273,10 @@ resource minioNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourceAddressPrefix: gatewayIp
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
-          destinationPortRanges: [
+          destinationPortRanges: concat([
             '9000'
             '9001'
-          ]
+          ], polarisEnabled ? [string(polarisPort)] : [])
         }
       }
       {
@@ -288,38 +321,34 @@ resource loadBalancer 'Microsoft.Network/loadBalancers@2024-05-01' = {
         name: 'gateway'
       }
     ]
-    probes: [
-      {
-        name: 'tcp-s3'
-        properties: {
-          protocol: 'Tcp'
-          port: 9000
-          intervalInSeconds: 15
-          numberOfProbes: 2
-        }
+    probes: [for service in privateServices: {
+      name: 'tcp-${service.name}'
+      properties: {
+        protocol: 'Tcp'
+        port: service.port
+        intervalInSeconds: 15
+        numberOfProbes: 2
       }
-    ]
-    loadBalancingRules: [
-      {
-        name: 's3'
-        properties: {
-          protocol: 'Tcp'
-          frontendPort: 9000
-          backendPort: 9000
-          frontendIPConfiguration: {
-            id: resourceId('Microsoft.Network/loadBalancers/frontendIPConfigurations', loadBalancerName, 'frontend')
-          }
-          backendAddressPool: {
-            id: resourceId('Microsoft.Network/loadBalancers/backendAddressPools', loadBalancerName, 'gateway')
-          }
-          probe: {
-            id: resourceId('Microsoft.Network/loadBalancers/probes', loadBalancerName, 'tcp-s3')
-          }
-          enableFloatingIP: false
-          idleTimeoutInMinutes: 15
+    }]
+    loadBalancingRules: [for service in privateServices: {
+      name: service.name
+      properties: {
+        protocol: 'Tcp'
+        frontendPort: service.port
+        backendPort: service.port
+        frontendIPConfiguration: {
+          id: resourceId('Microsoft.Network/loadBalancers/frontendIPConfigurations', loadBalancerName, 'frontend')
         }
+        backendAddressPool: {
+          id: resourceId('Microsoft.Network/loadBalancers/backendAddressPools', loadBalancerName, 'gateway')
+        }
+        probe: {
+          id: resourceId('Microsoft.Network/loadBalancers/probes', loadBalancerName, 'tcp-${service.name}')
+        }
+        enableFloatingIP: false
+        idleTimeoutInMinutes: 15
       }
-    ]
+    }]
   }
 }
 
@@ -329,6 +358,8 @@ resource privateLinkService 'Microsoft.Network/privateLinkServices@2024-05-01' =
   tags: tags
   properties: {
     enableProxyProtocol: false
+    // Let Fabric's managed subscription request access; all requests still require explicit approval.
+    visibility: polarisEnabled ? { subscriptions: ['*'] } : null
     loadBalancerFrontendIpConfigurations: [
       {
         id: '${loadBalancer.id}/frontendIPConfigurations/frontend'
@@ -524,8 +555,30 @@ resource gatewayVm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
 }
 
 var minioStartScript = replace(loadTextContent('minio_start.py'), '\n', '\n      ')
+var polarisStartScript = replace(loadTextContent('polaris_start.py'), '\n', '\n      ')
+var polarisCompose = replace(loadTextContent('polaris-compose.json'), '\n', '\n      ')
 var minioCloudInit = replace(
-  replace(loadTextContent('minio-cloud-init.yaml'), '__MINIO_START_SCRIPT__', minioStartScript),
+  replace(
+    replace(
+      replace(
+        replace(
+          replace(
+            replace(loadTextContent('minio-cloud-init.yaml'), '__MINIO_START_SCRIPT__', minioStartScript),
+            '__POLARIS_START_SCRIPT__',
+            polarisStartScript
+          ),
+          '__POLARIS_COMPOSE__',
+          polarisCompose
+        ),
+        '__POLARIS_FQDN__',
+        polarisFqdn
+      ),
+      '__S3_FQDN__',
+      s3Fqdn
+    ),
+    '__MINIO_IP__',
+    minioIp
+  ),
   '__VAULT_URI__',
   keyVault.properties.vaultUri
 )
@@ -633,9 +686,44 @@ resource minioDnsRecord 'Microsoft.Network/privateDnsZones/A@2024-06-01' = {
   }
 }
 
+resource polarisDns 'Microsoft.Network/privateDnsZones@2024-06-01' = if (polarisEnabled) {
+  name: polarisEnabled ? polarisFqdn : 'polaris.invalid'
+  location: 'global'
+  tags: tags
+}
+
+resource polarisDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = if (polarisEnabled) {
+  parent: polarisDns
+  name: 'inventory-vnet'
+  location: 'global'
+  tags: tags
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: vnet.id
+    }
+  }
+}
+
+resource polarisDnsRecord 'Microsoft.Network/privateDnsZones/A@2024-06-01' = if (polarisEnabled) {
+  parent: polarisDns
+  name: '@'
+  properties: {
+    ttl: 60
+    aRecords: [
+      {
+        ipv4Address: minioIp
+      }
+    ]
+  }
+}
+
 output privateLinkServiceId string = privateLinkService.id
 output keyVaultName string = keyVault.name
 output gatewayVmName string = gatewayVm.name
 output minioVmName string = minioVm.name
 output minioPrivateIp string = minioIp
 output s3Hostname string = s3Fqdn
+// VNet-internal only: Fabric cannot reach this URI until the managed private endpoint route is proven.
+output polarisHostname string = polarisFqdn
+output polarisCatalogUri string = polarisEnabled ? 'https://${polarisFqdn}:${polarisPort}/api/catalog' : ''

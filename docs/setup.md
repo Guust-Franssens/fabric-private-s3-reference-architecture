@@ -1,7 +1,15 @@
 # Setup and replay
 
-This is a manual starting point, not an unattended deployment recipe. A dedicated two-VM Azure lab was configured
-with manual setup and recovery, then the notebook, scoped reset and replay were verified.
+This is a manual starting point, not an unattended deployment recipe. The detailed commands below document the
+rehearsed Delta v1 lab, which required manual setup and recovery. Polaris/Iceberg v2 passed its acceptance in a
+separate two-VM Azure lab; these v1 commands are not a v2 deployment procedure.
+See the [v2 development spec](polaris-v2-development-spec.md) for its
+service contract and live acceptance requirements. The throwaway managed-private-endpoint test passed. The v2
+Fabric helper requires `--polaris-route-verified` as well as `--confirm --exclusive-lab`. Use `polaris_fqdn` only
+in a new v2 lab to enable a second private listener on `8181`. The lab certificate must cover both service hostnames.
+
+The v2 deployment, provisioning, setup and reset commands require full option names. Omitting `--confirm`
+shows a plan; abbreviations such as `--confir` are rejected before any service calls.
 
 ## Install through a trusted package mirror
 
@@ -86,8 +94,17 @@ az resource list --subscription <subscription-id> --resource-group <new-lab-reso
 uv run python -m scripts.deploy_lab resume --config .cache\lab.json --current-network-review --confirm --exclusive-lab
 ```
 
-The confirmed deployment requires an interactive terminal. Azure CLI prompts for the Windows administrator password
-as a masked `secureString`; it is not placed in the configuration, process arguments, parameter file or local state.
+The confirmed deployment needs no password prompt. On first use the helper generates a random 32-character Windows
+administrator password and stores it DPAPI-encrypted in `.cache\gateway-password-<lab-id>.dpapi`, which only the
+current Windows user on this machine can decrypt. A retry reuses it. The password reaches Azure through a short-lived
+ARM parameters file in `.cache` that is deleted after the deployment call; it is never placed in the configuration,
+process arguments or the lab state. Before a Bastion sign-in, copy it to the clipboard without printing it:
+
+```powershell
+uv run python -m scripts.deploy_lab gateway-password --config .cache\lab.json
+```
+
+Teardown removes the encrypted file only after Azure reports the resource group absent.
 The helper records ownership and non-secret deployment outputs in an ignored file under `.cache`. Retain that file
 until cleanup. A failed deployment may leave billable resources; inspect the record and Azure before continuing.
 
@@ -240,6 +257,10 @@ were also exercised together in the manually configured lab.
    | Notebook writer | `s3:GetBucketLocation`, `s3:ListBucket` for the three output prefixes | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on `bronze/`, `silver/`, `gold/` only |
    | Reset operator | `s3:GetBucketVersioning`, `s3:ListBucket` for the three output prefixes | `s3:PutObject`, `s3:DeleteObject` on those prefixes only |
 
+   On the experimental v2 branch, the gateway reader also has read-only `s3:GetObject` access to `iceberg/` for
+   individual Iceberg table shortcuts. The reset role can list `iceberg/` only to check for orphan objects before
+   catalog purge; it has no object read or write permissions there. The tagged `v1.0.0` policies remain unchanged.
+
    Allow bucket listing for the gateway's discovery, but do not grant it object writes. Restrict writer and reset
    listing with `s3:prefix` conditions, including each layer prefix and its descendants. Delta-rs needs delete
    permission for temporary files, but the notebook writer must not write or delete `staging/`. MinIO denies actions
@@ -251,8 +272,8 @@ were also exercised together in the manually configured lab.
 4. Using an authorized seed identity, upload the two generated CSV files to `staging/` and create zero-byte
    `bronze/`, `silver/` and `gold/` folder markers. Do not upload the manifest. Independently confirm the four
    paths and the two CSV filenames before creating shortcuts.
-5. In the dedicated vault, create the notebook writer secret named `inventory-s3-writer` through an approved
-   secure input. Its value is a JSON object with exactly these four string fields:
+5. **v1 only:** in the dedicated vault, create the notebook writer secret named `inventory-s3-writer` through an
+   approved secure input. Its value is a JSON object with exactly these four string fields:
 
    ```json
    {"access_key":"<writer-access-key>","secret_key":"<writer-secret-key>","region":"us-east-1","endpoint_url":"https://<s3-fqdn>:9000"}
@@ -261,6 +282,12 @@ were also exercised together in the manually configured lab.
    Use the configured MinIO signing region and hostname, not literal placeholders. The notebook's executing user
    must have permission to read this secret. Pass the reader credentials only to the gateway connection. Never
    display the secret in a notebook or put it in a command argument or tracked file.
+
+   The v2 Polaris notebook does not read `inventory-s3-writer` or any other S3 key. It reads only the Polaris
+   principal (`polaris-fabric-principal`) from Key Vault, takes the S3 endpoint and region as notebook parameters,
+   and performs all table IO with short-lived credentials that Polaris vends through MinIO STS. It refuses to run
+   when a table has no vended credentials. The writer secret can stay in the vault for v1 tooling; the v1 writer
+   policy still has no `iceberg/` access.
 
 ## Seed data and create shortcuts
 
@@ -271,7 +298,7 @@ Install a **standard** on-premises data gateway on the Windows VM and trust the 
 machine can list and read the bucket using the reader identity. Create an S3-compatible connection through that
 gateway with the non-bucket URL `https://<s3-fqdn>:9000`, select the dedicated bucket, and use the reader
 credentials. See [gateway-backed shortcuts](https://learn.microsoft.com/en-us/fabric/onelake/create-on-premises-shortcut).
-Create these read-only shortcuts within that bucket:
+Create these read-only shortcuts within that bucket. For the **v1 Delta baseline**:
 
 | Lakehouse path | S3 target |
 | --- | --- |
@@ -286,6 +313,26 @@ and gateway-backed S3-compatible shortcuts separately; this combination was veri
 Confirm that the layer schemas are empty before the first run. The explicit `Files/staging` name is a readability
 exception for this demo.
 
+For the **v2 Polaris/Iceberg notebook**, create `Files/staging` plus one **table shortcut** per Iceberg
+table, inside the schemas `bronze`, `silver` and `gold` (the gateway reader has read-only access to `iceberg/`):
+
+| Lakehouse path | S3 target |
+| --- | --- |
+| `Files/staging` | `/staging` |
+| `Tables/bronze/br_inventory_stock` | `/iceberg/bronze/br_inventory_stock` |
+| `Tables/silver/audit_inventory_rejected` | `/iceberg/silver/audit_inventory_rejected` |
+| `Tables/silver/sl_inventory` | `/iceberg/silver/sl_inventory` |
+| `Tables/gold/gd_agg_inventory_site` | `/iceberg/gold/gd_agg_inventory_site` |
+| `Tables/gold/gd_fct_replenishment` | `/iceberg/gold/gd_fct_replenishment` |
+
+OneLake virtualizes each Iceberg table shortcut as Delta. The notebook reads only `Files/staging` through OneLake;
+its final, non-fatal section checks these five shortcuts against the Polaris commits. See
+[Use Iceberg tables with OneLake](https://learn.microsoft.com/en-us/fabric/onelake/onelake-iceberg-tables).
+
+Fabric rejects a table shortcut with `PathNotFound` while its schema folder or S3 target is missing. Create the
+`bronze`, `silver` and `gold` schemas first, create `Files/staging`, run the notebook once (its OneLake check then
+reports `missing_shortcut`), and only then create the five table shortcuts. They survive a v2 reset and replay.
+
 ## Bind and import the notebook
 
 Obtain the IDs of your existing workspace, Lakehouse and Environment from Fabric. Put a **public CA certificate** in
@@ -298,10 +345,15 @@ uv run python -m scripts.bind_notebook `
   --lakehouse-name inventory_lh_operations `
   --environment-id <environment-guid> `
   --vault-url https://<your-vault>.vault.azure.net/ `
+  --polaris-uri https://<polaris-fqdn>:8181/api/catalog `
+  --s3-endpoint https://<s3-fqdn>:9000 `
+  --s3-region us-east-1 `
   --ca-bundle C:\path\to\public-ca.pem
 ```
 
-Use the actual Lakehouse name, and pass `--bucket` or `--secret-name` if you chose different demo names. By default
+Use the actual Lakehouse name, and pass `--bucket`, `--polaris-catalog` or `--polaris-secret-name` if you chose
+different demo names. `--s3-endpoint` must be exactly `https://<host>:<port>`; `--s3-region` defaults to the lab's
+MinIO signing region `us-east-1`. No S3 secret name is bound. By default
 the bound file is `.cache\inventory_nb_000_medallion.ipynb`. It contains identifiers and the public certificate,
 but no credentials. Keep this copy private and out of Git. An optional `--output` must name a direct child of the
 repository's real `.cache` directory; Git must be installed and report that path as ignored and untracked. The binder
@@ -321,11 +373,20 @@ Import the bound notebook into the workspace and verify its attached Lakehouse a
 Make changes locally and rebind before publishing them. Binding and import were used in the manually configured
 Azure lab; repeat the checks for each new deployment.
 
-Run the cells in order. Refresh the Lakehouse tree as the notebook creates the five Delta tables. Independently
+For the v2 notebook, run the cells in order. It first asks Polaris that the `bronze`, `silver` and `gold`
+namespaces contain no tables, commits the five Iceberg tables, records each Polaris snapshot ID and row count in
+the receipt (`polaris_commits`), and finally checks the five OneLake table shortcuts (`onelake_interop`). A failed
+OneLake check does not fail the run; it means v2 OneLake interoperability was not shown for that run. After the run,
+the SQL analytics endpoint may list the tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
+
+For the v1 notebook, run the cells in order. Refresh the Lakehouse tree as the notebook creates the five Delta tables. Independently
 inspect MinIO to verify that the Delta logs and Parquet files are really present in the corresponding bucket
 prefixes. Normal runs refuse populated or partial output; changing an execution ID does not bypass this guard.
 
-## Reset for another take
+## Reset the v1 Delta baseline
+
+This procedure applies to the tagged `v1.0.0` baseline. In the v2 branch, `scripts/reset_demo.py` is a
+Polaris/Iceberg reset helper with a different interface and scope; do not run the v1 commands below from that branch.
 
 **Stop all notebook jobs, interactive Spark sessions and other writers first.** The helper does not check Fabric
 sessions, shortcut bindings or Lakehouse metadata for you. This is a single-operator demo, not a distributed lock.
@@ -357,6 +418,25 @@ with a suitably privileged storage administrator.
 After reset, refresh the Lakehouse and independently confirm that the three schema shortcuts expose no tables
 before rerunning the notebook. The helper does not run the notebook, change shortcuts, start compute or verify
 Fabric metadata.
+
+## Reset Polaris v2 for another take
+
+**Stop all notebook jobs, interactive Spark sessions and other writers first.** Run the helper from the MinIO VM so
+its managed identity can read the Key Vault secrets and it can reach both private endpoints. The confirmed reset
+uses the `inventory-s3-reset` secret for read-only S3 preflight and Polaris' separate storage identity for catalog
+purge. It preserves v1 Delta data, `staging/`, and unknown objects.
+
+```powershell
+# Plan only: validates inputs locally and makes no Key Vault, Polaris or S3 calls.
+uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint https://s3.example.internal:9000 --polaris-uri https://polaris.example.internal:8181/api/catalog --vault-url https://demo-vault.vault.azure.net
+
+# After stopping all writers, explicitly confirm the fixed v2 catalog purge.
+uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint https://s3.example.internal:9000 --polaris-uri https://polaris.example.internal:8181/api/catalog --vault-url https://demo-vault.vault.azure.net --confirm
+```
+
+The helper validates the fixed table paths and bucket state before requesting Polaris purges. It never accepts
+credentials on the command line or prints secret values. Inspect the plan and the target environment before using
+`--confirm`.
 
 ## Costs and cleanup
 

@@ -3,6 +3,8 @@ purpose: Validate TLS and provision MinIO secrets in an exclusively controlled n
 usage:   python -m scripts.provision_minio --help
 """
 
+# pylint: disable=duplicate-code  # Secret names are mirrored across VM and provisioning boundaries.
+
 from __future__ import annotations
 
 import argparse
@@ -37,6 +39,17 @@ from scripts.deploy_lab import (
 )
 
 SECRET_NAMES = ("minio-root-user", "minio-root-password", "minio-tls-cert", "minio-tls-key")
+POLARIS_REALM = "INVENTORY"
+POLARIS_SECRET_NAMES = (
+    "polaris-tls-cert",
+    "polaris-tls-key",
+    "polaris-ca-bundle",
+    "polaris-postgres-password",
+    "polaris-token-key",
+    "polaris-root-credentials",
+    "polaris-storage-identity",
+    "polaris-fabric-client-secret",
+)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -71,7 +84,6 @@ class _TunnelHandler(HTTPSHandler):
             lambda host, **kwargs: _TunnelConnection(host, self.tunnel_port, **kwargs),
             req,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 
@@ -224,35 +236,119 @@ def provision(lab: Lab, certificate: str, private_key: str, tunnel_port: int) ->
         print("MinIO secrets were provisioned in the dedicated lab vault.")
 
 
+def polaris_values(certificate: str, private_key: str, ca_pem: str) -> dict[str, str]:
+    """Generate the Polaris bootstrap material; only Key Vault ever receives these values."""
+    compact = {"separators": (",", ":")}
+    values = {
+        "polaris-tls-cert": certificate,
+        "polaris-tls-key": private_key,
+        "polaris-ca-bundle": ca_pem,
+        "polaris-postgres-password": secrets.token_urlsafe(32),
+        "polaris-token-key": secrets.token_urlsafe(48),
+        "polaris-root-credentials": json.dumps(
+            {"realm": POLARIS_REALM, "client_id": secrets.token_hex(16), "client_secret": secrets.token_urlsafe(32)},
+            **compact,
+        ),
+        "polaris-storage-identity": json.dumps(
+            {"access_key": secrets.token_hex(10), "secret_key": secrets.token_urlsafe(30)}, **compact
+        ),
+        "polaris-fabric-client-secret": secrets.token_urlsafe(32),
+    }
+    assert tuple(values) == POLARIS_SECRET_NAMES
+    return values
+
+
+def _check_no_polaris_secrets(vault_name: str, token: str, tunnel_port: int) -> None:
+    # Polaris material is written once; any live or soft-deleted polaris-* secret needs manual inspection.
+    for path in ("secrets", "deletedsecrets"):
+        page = _vault_request(vault_name, token, "GET", path, tunnel_port=tunnel_port)
+        rows = page.get("value") if isinstance(page, dict) else None
+        if not isinstance(rows, list) or page.get("nextLink") is not None:
+            raise RuntimeError("Key Vault returned an invalid or incomplete secret inventory.")
+        for row in rows:
+            identifier = row.get("id") if isinstance(row, dict) else None
+            name = identifier.rstrip("/").rsplit("/", 1)[-1] if isinstance(identifier, str) else None
+            if not isinstance(name, str) or name.startswith("polaris-"):
+                raise ValueError("The lab vault already contains live or deleted Polaris secrets; inspect it first.")
+
+
+def provision_polaris(lab: Lab, certificate: str, private_key: str, ca_pem: str, tunnel_port: int) -> None:
+    """Add Polaris secrets once to the provisioned lab vault without touching MinIO secrets."""
+    if lab.polaris_fqdn is None:
+        raise ValueError("The lab configuration has no polaris_fqdn; Polaris is disabled.")
+    if not certificate or not private_key or not ca_pem:
+        raise ValueError("The validated Polaris TLS certificate, private key and CA bundle are required.")
+    if not 1 <= tunnel_port <= 65535:
+        raise ValueError("The vault tunnel port must be between 1 and 65535.")
+    with _state_lock(lab):
+        state = _read_state(lab)
+        if state.get("minio_secrets_provisioned") is not True:
+            raise ValueError("Provision the MinIO secrets before the Polaris secrets.")
+        if state.get("polaris_secrets_provisioned") or state.get("polaris_secrets_attempted"):
+            raise ValueError("A previous Polaris secret attempt is recorded; inspect the vault before any recovery.")
+        outputs = state.get("outputs")
+        host = outputs.get("polarisHostname") if isinstance(outputs, dict) else None
+        if not isinstance(host, dict) or host.get("value") != lab.polaris_fqdn:
+            raise ValueError("The recorded deployment did not enable Polaris for this hostname.")
+        vault_name = _lab_vault(lab, state)
+        credential = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")
+        token = credential.get("accessToken") if isinstance(credential, dict) else None
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Azure CLI did not return a Key Vault access token.")
+        _check_no_polaris_secrets(vault_name, token, tunnel_port)
+        values = polaris_values(certificate, private_key, ca_pem)
+        state["polaris_secrets_attempted"] = True
+        _write_state(_safe_output(lab.state_path), state)
+        try:
+            for name, value in values.items():
+                _vault_request(vault_name, token, "PUT", f"secrets/{name}", value, tunnel_port=tunnel_port)
+            state["polaris_secrets_provisioned"] = True
+            _write_state(_safe_output(lab.state_path), state)
+        except (RuntimeError, OSError, ValueError) as error:
+            raise RuntimeError(
+                "Polaris secrets may be partially provisioned; inspect the vault before any recovery."
+            ) from error
+        print("Polaris secrets were provisioned in the dedicated lab vault.")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Validate local inputs and show a plan unless the operator confirms provisioning."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--certificate", type=Path, required=True)
     parser.add_argument("--private-key", type=Path, required=True)
     parser.add_argument("--ca-bundle", type=Path, required=True)
     parser.add_argument("--vault-tunnel-port", type=int)
+    parser.add_argument("--polaris", action="store_true", help="Provision Polaris secrets for polaris_fqdn instead.")
     parser.add_argument("--exclusive-lab", action="store_true")
     parser.add_argument("--confirm", action="store_true")
     args = parser.parse_args(argv)
+    target = "Polaris" if args.polaris else "MinIO"
     try:
         lab = load_lab(_safe_output(args.config))
+        if args.polaris and lab.polaris_fqdn is None:
+            raise ValueError("The lab configuration has no polaris_fqdn; Polaris is disabled.")
+        hostname = lab.polaris_fqdn if args.polaris else lab.s3_fqdn
         certificate, private_key = validate_tls(
-            args.certificate, _safe_output(args.private_key), args.ca_bundle, lab.s3_fqdn
+            args.certificate, _safe_output(args.private_key), args.ca_bundle, hostname
         )
-        print(f"MinIO secret target: the dedicated lab vault in {lab.resource_group}.")
+        print(f"{target} secret target: the dedicated lab vault in {lab.resource_group}.")
         print(EXCLUSIVITY_WARNING)
         if args.confirm:
             if not args.exclusive_lab:
                 raise ValueError("Confirmed provisioning requires explicit --exclusive-lab acceptance.")
             if args.vault_tunnel_port is None or not 1 <= args.vault_tunnel_port <= 65535:
                 raise ValueError("Confirmed provisioning requires a local --vault-tunnel-port from 1 to 65535.")
-            provision(lab, certificate, private_key, args.vault_tunnel_port)
+            if args.polaris:
+                ca_pem = public_ca(args.ca_bundle.read_text(encoding="ascii"))
+                provision_polaris(lab, certificate, private_key, ca_pem, args.vault_tunnel_port)
+            else:
+                provision(lab, certificate, private_key, args.vault_tunnel_port)
         else:
             print("Plan only. No Azure calls were made; add --confirm --exclusive-lab to provision secrets.")
         return 0
     except (ValueError, OSError, RuntimeError) as error:
-        print(f"MinIO provisioning failed: {error}", file=sys.stderr)
+        print(f"{target} provisioning failed: {error}", file=sys.stderr)
         return 1
 
 

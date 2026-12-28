@@ -27,7 +27,11 @@ def _values(*, ca: bool = True) -> dict[str, str]:
         "lakehouse_name": "inventory_lh_operations",
         "bucket": "another-demo-bucket",
         "vault_url": "https://demo-vault.vault.azure.net/",
-        "secret_name": "another-demo-secret",
+        "s3_endpoint": "https://s3.example.com:9000",
+        "s3_region": "eu-west-1",
+        "polaris_uri": "https://polaris.example.com:8181/api/catalog",
+        "polaris_catalog": "inventory",
+        "polaris_secret_name": "another-polaris-secret",
         "ca_pem": public_certificate(ca=ca),
     }
 
@@ -57,31 +61,46 @@ def test_bind_only_sets_expected_local_metadata_and_references() -> None:
     }
     assert parameters["KEY_VAULT_URL"] == values["vault_url"]
     assert parameters["S3_BUCKET"] == values["bucket"]
-    assert parameters["S3_SECRET_NAME"] == values["secret_name"]
+    assert parameters["S3_ENDPOINT"] == values["s3_endpoint"]
+    assert parameters["S3_REGION"] == values["s3_region"]
+    assert "S3_SECRET_NAME" not in parameters
+    assert parameters["POLARIS_URI"] == values["polaris_uri"]
+    assert parameters["POLARIS_CATALOG"] == values["polaris_catalog"]
+    assert parameters["POLARIS_SECRET_NAME"] == values["polaris_secret_name"]
     assert parameters["PUBLIC_CA_PEM"] == values["ca_pem"]
     assert parameters["EXECUTION_ID"] == ""
     assert "secret_key" not in "".join(cell["source"])
 
 
-@pytest.mark.parametrize(
-    "problem", ["invalid_id", "same_id", "bad_ca", "leaf_cert", "private_key", "bad_vault", "bad_bucket"]
-)
+INVALID_BINDINGS = {
+    "invalid_id": ("workspace_id", "not-a-uuid"),
+    "bad_ca": ("ca_pem", "not a certificate"),
+    "bad_vault": ("vault_url", "https://demo.invalid/?secret=example"),
+    "bad_bucket": ("bucket", "a/b"),
+    "bad_polaris_uri": ("polaris_uri", "https://Polaris.example.com:8181/api/catalog?token=hidden"),
+    "missing_polaris_port": ("polaris_uri", "https://polaris.example.com/api/catalog"),
+    "wrong_polaris_port": ("polaris_uri", "https://polaris.example.com:9000/api/catalog"),
+    "bad_polaris_catalog": ("polaris_catalog", "invalid/catalog"),
+    "bad_polaris_secret_name": ("polaris_secret_name", "secret value"),
+    "missing_s3_port": ("s3_endpoint", "https://s3.example.com"),
+    "s3_endpoint_path": ("s3_endpoint", "https://s3.example.com:9000/bucket"),
+    "http_s3_endpoint": ("s3_endpoint", "http://s3.example.com:9000"),
+    "bad_s3_region": ("s3_region", "US East 1"),
+}
+
+
+@pytest.mark.parametrize("problem", [*INVALID_BINDINGS, "same_id", "leaf_cert", "private_key"])
 def test_invalid_or_sensitive_binding_is_rejected(problem: str) -> None:
     """No malformed IDs, non-CA material, credentials or ambiguous storage target are accepted."""
     notebook = json.loads(bind_notebook.TEMPLATE.read_text(encoding="utf-8"))
     values = _values(ca=problem != "leaf_cert")
-    if problem == "invalid_id":
-        values["workspace_id"] = "not-a-uuid"
+    if problem in INVALID_BINDINGS:
+        key, value = INVALID_BINDINGS[problem]
+        values[key] = value
     elif problem == "same_id":
         values["lakehouse_id"] = values["workspace_id"]
-    elif problem == "bad_ca":
-        values["ca_pem"] = "not a certificate"
     elif problem == "private_key":
         values["ca_pem"] += "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n"
-    elif problem == "bad_vault":
-        values["vault_url"] = "https://demo.invalid/?secret=example"
-    else:
-        values["bucket"] = "a/b"
     with pytest.raises(ValueError):
         bind_notebook.bind(notebook, values)
 
@@ -146,7 +165,19 @@ def test_bind_preserves_crlf_across_source_entries() -> None:
     assert ast.literal_eval(tree.body[-1].value) == "first\nsecond"
 
 
-@pytest.mark.parametrize("name", ["S3_BUCKET", "KEY_VAULT_URL", "S3_SECRET_NAME", "PUBLIC_CA_PEM"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "S3_BUCKET",
+        "KEY_VAULT_URL",
+        "S3_ENDPOINT",
+        "S3_REGION",
+        "POLARIS_URI",
+        "POLARIS_CATALOG",
+        "POLARIS_SECRET_NAME",
+        "PUBLIC_CA_PEM",
+    ],
+)
 def test_rejects_bound_parameter_assignment_in_other_cell(name: str) -> None:
     """A later ordinary assignment must not silently override the chosen bucket."""
     notebook = json.loads(bind_notebook.TEMPLATE.read_text(encoding="utf-8"))
@@ -242,8 +273,16 @@ def _local_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
         str(ca_file),
         "--bucket",
         values["bucket"],
-        "--secret-name",
-        values["secret_name"],
+        "--s3-endpoint",
+        values["s3_endpoint"],
+        "--s3-region",
+        values["s3_region"],
+        "--polaris-uri",
+        values["polaris_uri"],
+        "--polaris-catalog",
+        values["polaris_catalog"],
+        "--polaris-secret-name",
+        values["polaris_secret_name"],
     ]
     return root, values, args
 
@@ -469,7 +508,11 @@ def test_cli_writes_ignored_file_once(local_repository: tuple[Path, dict[str, st
     source = "".join(next(cell for cell in bound["cells"] if cell["id"] == "parameters")["source"])
     parameters = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(source).body}
     assert parameters["S3_BUCKET"] == values["bucket"]
-    assert parameters["S3_SECRET_NAME"] == values["secret_name"]
+    assert parameters["S3_ENDPOINT"] == values["s3_endpoint"]
+    assert parameters["S3_REGION"] == values["s3_region"]
+    assert parameters["POLARIS_URI"] == values["polaris_uri"]
+    assert parameters["POLARIS_CATALOG"] == values["polaris_catalog"]
+    assert parameters["POLARIS_SECRET_NAME"] == values["polaris_secret_name"]
     assert bound["metadata"]["dependencies"]["environment"]["workspaceId"] == values["workspace_id"]
     assert bind_notebook.main([*args, "--bucket", "different-bucket", "--output", str(output)]) == 1
     assert output.read_bytes() == original

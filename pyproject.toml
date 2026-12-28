@@ -4,12 +4,13 @@ version = "0.1.0"
 description = "Fabric shortcut reads and private S3 Delta writeback demo"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["boto3>=1.35", "cryptography>=42"]
+dependencies = ["boto3>=1.35", "cryptography>=42", "pyiceberg[pyarrow]==0.12.0"]
 
 [dependency-groups]
 dev = [
     "deltalake==1.6.3",
     "pyarrow>=19,<26",
+    "pyiceberg[sql-sqlite]==0.12.0",
     "pylint>=4.0",
     "pytest>=8.0",
     "ruff>=0.15",

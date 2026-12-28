@@ -13,7 +13,7 @@ import pytest
 BOOTSTRAP = Path(__file__).resolve().parents[1] / "infra" / "minio-cloud-init.yaml"
 STARTUP = BOOTSTRAP.parent / "minio_start.py"
 MOCKS = r"""
-dpkg-query() {
+dpkg_query() {
   printf 'package:%s\n' "$3" >&2
   if [ "$FAIL_STEP" = "package-status" ]; then
     printf 'deinstall ok config-files'
@@ -111,7 +111,9 @@ def _run(  # pylint: disable=too-many-arguments
         env.pop(key, None)
     env.update(PATH="", FAIL_STEP=fail_step, TEST_PYTHON=sys.executable, TEST_STARTUP=str(startup))
     shell = _shell()
-    command = [shell, flags or original_flags, MOCKS + (script if script is not None else original_script)]
+    # Ubuntu's /bin/sh rejects hyphens in function names. Map just the mocked command.
+    body = (script if script is not None else original_script).replace("$(dpkg-query ", "$(dpkg_query ")
+    command = [shell, flags or original_flags, MOCKS + body]
     if wrapped:
         # Cloud-init's generated runcmd script runs entries without setting errexit.
         wrapper = MOCKS + '\n"$1" "$2" "$3"\n'

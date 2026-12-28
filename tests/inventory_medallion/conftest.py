@@ -40,3 +40,5 @@ def run_factory_fixture(scratch: Path):
     yield create
     for namespace in runs:
         namespace["spark"].connection.close()
+        for catalog in namespace["local_catalogs"]:
+            catalog.engine.dispose()

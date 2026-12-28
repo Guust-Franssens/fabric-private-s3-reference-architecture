@@ -1,31 +1,59 @@
 # Architecture
 
-## What was rehearsed
+## Rehearsed v1 baseline
 
-The original rehearsal used **one Azure VM** for both the on-premises data gateway and MinIO. Its notebook wrote to
-that VM through a Fabric managed private endpoint, Azure Private Link Service and an internal load balancer. The
-VM was the S3 server, not a forwarder to another machine. That earlier setup demonstrated private S3 write/readback
-in Azure, not writeback to a physical on-premises server.
+The tagged `v1.0.0` rehearsal used two Azure VMs: a Windows VM for the on-premises data gateway and TCP forwarder,
+and a Linux VM running MinIO. The notebook wrote Delta tables to MinIO through a Fabric managed private endpoint,
+Azure Private Link Service and an internal load balancer. The lab was manually configured and recovered. This
+demonstrates a private S3 path in Azure, not writeback to a physical on-premises server.
 
 The editable [logo-based SVG](architecture.svg), also available as a [high-resolution PNG](architecture.png)
-and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **two-VM lab**:
+and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2 design**:
 
 - **VM 1:** Windows on-premises data gateway plus a separate TCP forwarder.
-- **VM 2:** MinIO serving an S3-compatible bucket. It represents the private data source, but is still in Azure.
-- **Fabric:** a schema-enabled Lakehouse, read-only S3 shortcuts and one Spark notebook.
-- **Azure networking:** a Standard Load Balancer and Private Link Service for the notebook's outbound connection.
+- **VM 2:** MinIO for Iceberg data, Polaris for the REST Catalog, and PostgreSQL on a private service network.
+- **Fabric:** a schema-enabled Lakehouse, read-only Iceberg table shortcuts and a Spark/PyIceberg notebook.
+- **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
+  same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
 
-The notebook ran in a dedicated two-VM Azure lab, was reset, and ran again. All five Delta tables were read
-independently through the gateway-backed schema shortcuts after each run. Setup and recovery involved manual steps;
-the experimental deployment helpers are not a verified hands-off recipe.
+V1 ran, reset and replayed in the dedicated two-VM Azure lab. Its five Delta tables were independently read through
+gateway-backed schema shortcuts after each run.
 
-## Read and write are different connections
+## V2: Iceberg and Polaris
 
-**Read:** the Lakehouse exposes `Files/staging` and the three layer schema shortcuts using an S3-compatible
+V2 changes the writer and catalog, not the existing synthetic data or Bronze/Silver/Gold business
+transformations. PyIceberg writes Iceberg data files to MinIO over the private S3 route and commits
+table metadata through the Polaris Iceberg REST Catalog. Polaris uses PostgreSQL for persistent catalog state;
+PostgreSQL must remain private to the Linux service network.
+
+The [disposable routing probe](polaris-v2-development-spec.md#disposable-connectivity-experiment) first verified
+private DNS and TLS to both hostnames through one managed private endpoint. A dedicated two-VM v2 lab then ran the
+notebook end to end over that route. The tagged Delta lab stays on the S3-only route.
+
+The v2 flows are:
+
+1. **Catalog and data writes:** Fabric reaches Polaris on TLS port `8181` and MinIO S3 on TLS port `9000` through
+   the managed private endpoint, Private Link Service, load balancer and TCP forwarder. Table IO uses only the
+   short-lived S3 credentials that Polaris vends through MinIO STS; the notebook refuses any static-key fallback.
+2. **OneLake reads:** individual Iceberg table shortcuts read the MinIO storage path independently of Polaris.
+   OneLake does not consult the catalog or inherit Polaris permissions. Do not describe this path as catalog
+   federation or authorization through Polaris. The notebook's final, non-fatal check records whether each table
+   shortcut shows the committed Polaris snapshot and row count.
+
+Keep v2 objects under the separate `iceberg/` prefix. Reset must not touch v1 Delta objects, staging files or
+unknown objects. In the dedicated Azure lab, a Fabric run committed all five tables; the notebook's independent
+Polaris readback confirmed contents and snapshots; OneLake table shortcuts and the SQL analytics endpoint returned
+the same rows (146, 1, 144, 6 and 7, with 373 proposed units); and reset, replay and a Polaris restart preserved
+the results. The SQL analytics endpoint listed the tables only after a metadata refresh. The Fabric deployment
+helper still requires the explicit `--polaris-route-verified` attestation for each new lab.
+
+## V1 Delta read and write paths
+
+**Read:** the v1 Lakehouse exposes `Files/staging` and the three layer schema shortcuts using an S3-compatible
 connection through the on-premises data gateway. The gateway must be able to reach MinIO over HTTPS. The shortcut
 connection uses a read-only identity.
 
-**Write:** the notebook processes the synthetic data with Spark and uses Delta-rs on the driver to write directly to
+**Write:** the v1 notebook processes the synthetic data with Spark and uses Delta-rs on the driver to write directly to
 the S3 endpoint. Fabric resolves the S3 hostname through its managed private endpoint, then traffic passes through
 Private Link Service, the load balancer and VM 1's TCP forwarder to VM 2. A separate S3 identity can write only
 the demo output prefixes. The gateway does not forward these notebook writes.
@@ -35,7 +63,14 @@ MinIO must match the hostname used by both clients. Install the public CA in the
 it to the notebook; never copy a private key into the notebook. DNS, private endpoint approval, routing, firewall
 rules and load-balancer health probes must all be checked in the actual deployment.
 
-Moving VM 2 to real on-premises infrastructure would also require a private route such as site-to-site VPN or
+## From the Azure lab to on-premises infrastructure
+
+The diagram groups services by who runs them. In the lab, two Azure VMs stand in for customer-managed servers.
+An organization can host the data gateway, S3-compatible storage, Polaris and PostgreSQL on premises. In this
+pattern, Private Link Service, the internal load balancer and its TCP forwarder stay in Azure. The forwarder
+shares VM 1 with the gateway only in the lab.
+
+To reach on-premises S3 and Polaris, the forwarder needs a private route such as a site-to-site VPN or
 ExpressRoute, plus working DNS, firewalls, return routing and TLS. **That scenario has not been tested here.**
 [Microsoft's Fabric networking guidance](https://learn.microsoft.com/en-us/fabric/security/connect-to-on-premise-sources-using-managed-private-endpoints)
 describes the Private Link pattern for on-premises sources.

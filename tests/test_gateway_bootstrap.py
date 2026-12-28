@@ -9,9 +9,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from scripts import deploy_lab
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "infra" / "configure_gateway.ps1"
@@ -88,12 +91,13 @@ function netsh {
     }
     if ($operation -eq 'interface portproxy delete v4tov4') {
         $global:events.Add('delete-proxy')
-        if (($args[4..($args.Count - 1)] -join ' ') -ne 'listenaddress=0.0.0.0 listenport=9000') {
+        if (($args[4..($args.Count - 1)] -join ' ') -notmatch '^listenaddress=0\.0\.0\.0 listenport=(9000|8181)$') {
             throw 'Unexpected proxy deletion'
         }
+        $port = $Matches[1]
         if ($config.delete_without_effect) { return }
         for ($i = $global:proxies.Count - 1; $i -ge 0; $i--) {
-            if ($global:proxies[$i] -match '^\s*0\.0\.0\.0\s+9000\s+') { $global:proxies.RemoveAt($i) }
+            if ($global:proxies[$i] -match "^\s*0\.0\.0\.0\s+$port\s+") { $global:proxies.RemoveAt($i) }
         }
         return
     }
@@ -158,7 +162,10 @@ function Get-NetTCPConnection {
     if ($config.no_listener -or $global:listenerGone) { return @() }
     $owner = if ($config.wrong_owner) { 43 } else { 42 }
     $address = if ($config.specific_listener) { '127.0.0.1' } else { '0.0.0.0' }
-    return [pscustomobject]@{ LocalAddress = $address; LocalPort = 9000; State = 'Listen'; OwningProcess = $owner }
+    [pscustomobject]@{ LocalAddress = $address; LocalPort = 9000; State = 'Listen'; OwningProcess = $owner }
+    if ($config.polaris -and -not $config.polaris_listener_missing) {
+        [pscustomobject]@{ LocalAddress = $address; LocalPort = 8181; State = 'Listen'; OwningProcess = $owner }
+    }
 }
 function Start-Sleep { param($Seconds) }
 function New-NetFirewallRule {
@@ -235,7 +242,9 @@ foreach ($name in $expectedMocks.PSObject.Properties.Name) {
     }
 }
 $results = [System.Collections.Generic.List[object]]::new()
-$encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($env:GATEWAY_TEST_SCRIPT))
+$encoded = if ($config.polaris) { $env:GATEWAY_POLARIS_SCRIPT } else {
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes($env:GATEWAY_TEST_SCRIPT))
+}
 $content = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
 $bootstrap = [ScriptBlock]::Create($content)
 for ($i = 0; $i -lt $config.attempts; $i++) {
@@ -263,7 +272,7 @@ MOCK_FINGERPRINTS = {
     "Set-Service": "D2333F5F34320BD2B5AD95FB2831138B6F915AB20C4E2D130806C21C6C251A34",
     "Start-Service": "E7C571243A422323DC26453597E21667EBD37AEDA4C7C0892369503FDEDD2F39",
     "Stop-Service": "43E8A80D99386C1726F3601FF15EAEA87B37ED539B0A72E519EEC74BEF648B04",
-    "netsh": "9590E668539C4A962D34F6CA8A8FD2D4B3F8ADF560AD8D6696435B9BED3E18C3",
+    "netsh": "9CD3DD147F776AE2072617F6FF295DB0CF4A43EFEA868BA03ECFD53BDA43538A",
     "Get-NetFirewallRule": "F50D267F8AB0B634007190CF3458BE0BD6F94B8762523E4DF55DA125F9876C30",
     "Get-NetFirewallProfile": "E0BB6D3ED3A4402EB433188F3F4326C0AA79EF1B487E9FCFF58D0F95E9575C0A",
     "Get-NetFirewallPortFilter": "8EAE958174D9C5AC9A93BFD1D7FF044D81AEF533FA70077AE65DEEF3B9DBC4E5",
@@ -274,7 +283,7 @@ MOCK_FINGERPRINTS = {
     "Get-NetFirewallInterfaceTypeFilter": "B8383A38AB7E1709C9394F1398943184F5CC3F7537F9592F641AB889B672100E",
     "Get-NetFirewallSecurityFilter": "A42A1D1D231478335E0EE18BE717F672EA58612FFB0E4D650D83FDB97053118B",
     "Get-CimInstance": "F0A832A07EB5B4E542206BA6C1EEB912B7423988A9695E35CAED593CBF8E729E",
-    "Get-NetTCPConnection": "81D506A8A55586F15124B33A9F10722B4D6C5E405FB4D273F67CC7CCD372C7A6",
+    "Get-NetTCPConnection": "0EF7A35F6CC17D147FE73C6317594C5A60CC1A77E7A7FA647BF30FF8BBBA9BE0",
     "Start-Sleep": "73C34F8FD0F39F507C1D6FC61C36881DE0A7079691133A9E3FCC49697ED84A80",
     "New-NetFirewallRule": "A21DC7456D9FF6A7342D8F1FD2B930826804CC91FD0BE398FFBF43BEA3079842",
     "Remove-NetFirewallRule": "E1DCD14249FCF1AD611D3F7128516FE94F38258A822B30063D8377F0C5E7D77B",
@@ -353,6 +362,10 @@ def _invoke(powershell: str, script: str, scenario: dict[str, Any]) -> subproces
         "GATEWAY_TEST_SCENARIO": json.dumps({"profiles": profiles, **scenario}),
         "GATEWAY_EXPECTED_MOCKS": _EXPECTED_MOCKS,
     }
+    if scenario.get("polaris"):
+        lab = SimpleNamespace(polaris_fqdn="polaris.example.test")
+        source = deploy_lab._forwarder_source(lab)  # pylint: disable=protected-access
+        environment["GATEWAY_POLARIS_SCRIPT"] = base64.b64encode(source.encode()).decode("ascii")
     command = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     return subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
@@ -422,6 +435,28 @@ def test_creation_and_rerun_preserve_unrelated_rules(powershell: str) -> None:
     assert result["local_rules"][0] == unrelated_rule
     assert "install and register" in result["attempts"][1]["output"]
     assert "end-to-end connectivity is not verified" in result["attempts"][1]["output"].lower()
+
+
+def test_polaris_forwarder_adds_a_separate_scoped_listener(powershell: str) -> None:
+    """Only the opted-in v2 script adds a second, independently scoped forwarding rule."""
+    result = _run(powershell, polaris=True, attempts=2)
+    assert [attempt["ok"] for attempt in result["attempts"]] == [True, True], result["attempts"]
+    assert result["proxies"] == ["0.0.0.0 9000 10.76.1.5 9000", "0.0.0.0 8181 10.76.1.5 8181"]
+    assert result["events"].count("add-proxy") == 2
+    assert [(rule["Name"], rule["Port"]["LocalPort"]) for rule in result["local_rules"]] == [
+        ("inventory-private-s3-forwarder", 9000),
+        ("inventory-private-polaris-forwarder", 8181),
+    ]
+    assert all(rule["Address"]["RemoteAddress"] == ["10.76.2.0/24", "168.63.129.16"] for rule in result["local_rules"])
+
+
+def test_missing_polaris_listener_preserves_the_s3_mapping(powershell: str) -> None:
+    """A missing live 8181 listener must fail and roll back just the 8181 mapping."""
+    result = _run(powershell, polaris=True, polaris_listener_missing=True)
+    assert not result["attempts"][0]["ok"]
+    assert "no verified wildcard TCP listener on port 8181" in result["attempts"][0]["error"]
+    assert result["proxies"] == ["0.0.0.0 9000 10.76.1.5 9000"]
+    assert [rule["Name"] for rule in result["local_rules"]] == ["inventory-private-s3-forwarder"]
 
 
 def test_matching_existing_rules_are_reused(powershell: str) -> None:
@@ -920,7 +955,11 @@ def test_unhandled_missing_listener_fails_the_process(powershell: str) -> None:
         "active_rules": [rule],
         "no_listener": True,
     }
-    script = MOCKS.split("$results = ", 1)[0] + "\n& $env:GATEWAY_TEST_SCRIPT -DestinationIp '10.76.1.5'\n"
+    # ConciseView inserts terminal-width line breaks and ANSI markup inside the error message.
+    script = (
+        MOCKS.split("$results = ", 1)[0]
+        + "\n$ErrorView = 'NormalView'\n& $env:GATEWAY_TEST_SCRIPT -DestinationIp '10.76.1.5'\n"
+    )
     result = _invoke(powershell, script, scenario)
     assert result.returncode != 0
     assert "no verified wildcard tcp listener" in result.stderr.lower()

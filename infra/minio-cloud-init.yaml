@@ -3,6 +3,8 @@ package_update: true
 packages:
   - ca-certificates
   - golang-go
+  - docker.io
+  - docker-compose-v2
 
 write_files:
   - path: /usr/local/bin/inventory-minio-start.py
@@ -28,6 +30,40 @@ write_files:
       Restart=on-failure
       RestartSec=30
       NoNewPrivileges=true
+
+      [Install]
+      WantedBy=multi-user.target
+  # Polaris is installed but not enabled; setup_minio --polaris enables it after its secrets exist.
+  - path: /usr/local/bin/inventory-polaris-start.py
+    permissions: '0700'
+    content: |
+      __POLARIS_START_SCRIPT__
+  - path: /etc/inventory-polaris/compose.json
+    permissions: '0644'
+    content: |
+      __POLARIS_COMPOSE__
+  - path: /etc/systemd/system/inventory-polaris.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Inventory demo Apache Polaris catalog
+      After=network-online.target docker.service inventory-minio.service
+      Wants=network-online.target
+      Requires=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      Environment=POLARIS_VAULT_URL=__VAULT_URI__
+      Environment=POLARIS_FQDN=__POLARIS_FQDN__
+      Environment=S3_FQDN=__S3_FQDN__
+      Environment=MINIO_HOST_IP=__MINIO_IP__
+      RuntimeDirectory=inventory-polaris
+      RuntimeDirectoryMode=0700
+      StateDirectory=inventory-polaris
+      ExecStart=/usr/bin/python3 /usr/local/bin/inventory-polaris-start.py
+      ExecStop=/usr/bin/docker compose --project-name inventory-polaris --file /etc/inventory-polaris/compose.json stop
+      TimeoutStartSec=2400
 
       [Install]
       WantedBy=multi-user.target
