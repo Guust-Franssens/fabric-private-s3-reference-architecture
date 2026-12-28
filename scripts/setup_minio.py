@@ -4,6 +4,8 @@ usage:   python -m scripts.setup_minio --config <path> --ca-bundle <path> --seed
          [--confirm --exclusive-lab --vault-tunnel-port <port>]
          python -m scripts.setup_minio --config <path> --ca-bundle <path> --polaris
          [--confirm --exclusive-lab --vault-tunnel-port <port>]
+         python -m scripts.setup_minio --config <path> --ca-bundle <path> --upgrade-reader
+         [--confirm --exclusive-lab --vault-tunnel-port <port>]
 Seeds must be the exact exports generated from data/inventory/source_snapshot.json.
 Confirmed setup requires a user-opened loopback SSH tunnel to the lab vault.
 """
@@ -22,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.bind_notebook import ROOT, _safe_output, public_ca
 from scripts.build_inventory_raw_dumps import RAW_FIELDS, raw_rows
@@ -43,8 +45,10 @@ from scripts.provision_minio import (
     _vault_request as _raw_vault_request,
 )
 
-ROLES = ("reader", "writer", "reset")
-ROLE_SECRETS = {role: f"inventory-s3-{role}" for role in ROLES}
+READER_ID = "inventory-reader"
+READER_SECRET = "inventory-s3-reader-secret-key"
+ROLE_SECRETS = {"reader": READER_SECRET, "writer": "inventory-s3-writer", "reset": "inventory-s3-reset"}
+ROLES = tuple(ROLE_SECRETS)
 MARKER = "__INVENTORY_DEMO_COMPLETED__"
 POLARIS_CLIENT_PREFIX = "POLARIS_FABRIC_CLIENT_ID="
 POLARIS_PRINCIPAL_SECRET = "polaris-fabric-principal"
@@ -277,7 +281,9 @@ printf '%s\\n' '{MARKER}'
 
 
 def _setup_script(vault: str, public: dict[str, Any], sources: dict[str, str]) -> str:
-    data = _encoded({"vault": vault, "public": public, "sources": sources, "secrets": ROLE_SECRETS})
+    data = _encoded(
+        {"vault": vault, "public": public, "sources": sources, "secrets": ROLE_SECRETS, "reader": READER_ID}
+    )
     return f"""#!/bin/sh
 set -eu
 umask 077
@@ -313,6 +319,9 @@ def secret(name):
     return value
 users = {{}}
 for role, name in data["secrets"].items():
+    if role == "reader":
+        users[role] = {{"access_key": data["reader"], "secret_key": secret(name)}}
+        continue
     value = json.loads(secret(name))
     expected = {{"access_key", "secret_key", "region", "endpoint_url"}} if role == "writer" else {{"access_key", "secret_key"}}
     if set(value) != expected:
@@ -341,17 +350,34 @@ printf '%s\\n' '{MARKER}'
 """
 
 
-def _clean_vault(
-    vault: str,
-    token: str,
-    tunnel_port: int,
-    *,
-    identities_expected: bool = False,
-    polaris_expected: bool = False,
-) -> None:
+def _check_deleted_secrets(vault: str, token: str, tunnel_port: int) -> None:
+    # Key Vault can return an empty page with a continuation even when no secrets are deleted.
+    path = "deletedsecrets"
+    for _ in range(10):
+        page = _vault_request(vault, token, "GET", path, tunnel_port=tunnel_port)
+        if not isinstance(page, dict) or page.get("value") != []:
+            raise ValueError("The dedicated vault contains deleted secrets or an invalid inventory.")
+        if page.get("nextLink") is None:
+            return
+        link = urlsplit(page["nextLink"])
+        if (
+            link.scheme != "https"
+            or link.netloc not in {f"{vault}.vault.azure.net", f"{vault}.vault.azure.net:443"}
+            or link.path != "/deletedsecrets"
+            or link.fragment
+        ):
+            raise ValueError("Invalid Key Vault deleted-secret continuation.")
+        query = parse_qs(link.query, strict_parsing=True, keep_blank_values=True)
+        cursor = query.pop("$skiptoken", [])
+        if query != {"api-version": ["7.4"]} or len(cursor) != 1 or not cursor[0]:
+            raise ValueError("Invalid Key Vault deleted-secret cursor.")
+        path = "deletedsecrets?" + urlencode({"$skiptoken": cursor[0]}, safe="$")
+    raise ValueError("Incomplete Key Vault deleted-secret inventory.")
+
+
+def _vault_names(vault: str, token: str, tunnel_port: int) -> set[str]:
     live = _vault_request(vault, token, "GET", "secrets", tunnel_port=tunnel_port)
-    deleted = _vault_request(vault, token, "GET", "deletedsecrets", tunnel_port=tunnel_port)
-    if not isinstance(live, dict) or not isinstance(deleted, dict):
+    if not isinstance(live, dict):
         raise RuntimeError("Key Vault returned an invalid secret inventory.")
     rows = live.get("value")
     if not isinstance(rows, list) or live.get("nextLink") is not None:
@@ -366,12 +392,19 @@ def _clean_vault(
         if parts[0] != "secrets" or parts[1] in names:
             raise RuntimeError("Key Vault returned an invalid secret inventory.")
         names.add(parts[1])
+    _check_deleted_secrets(vault, token, tunnel_port)
+    return names
+
+
+def _clean_vault(
+    vault: str, token: str, tunnel_port: int, *, identities_expected: bool = False, polaris_expected: bool = False
+) -> None:
     expected_names = set(SECRET_NAMES)
     if identities_expected:
         expected_names.update(ROLE_SECRETS.values())
     if polaris_expected:
         expected_names.update(POLARIS_SECRET_NAMES)
-    if names != expected_names or deleted.get("value") != [] or deleted.get("nextLink") is not None:
+    if _vault_names(vault, token, tunnel_port) != expected_names:
         raise ValueError("The dedicated vault contains unexpected live or deleted secrets.")
 
 
@@ -387,9 +420,10 @@ def _clean_vault_for_state(
 
 
 def _identity_values(endpoint: str) -> dict[str, str]:
-    identities: dict[str, str] = {}
-    access_keys = set()
-    for role in ROLES:
+    # Fabric supplies the access key ID separately and resolves the entire vault value as the password.
+    identities = {READER_SECRET: secrets.token_urlsafe(30)}
+    access_keys = {READER_ID}
+    for role in ("writer", "reset"):
         access = secrets.token_hex(10)
         if access in access_keys:
             raise RuntimeError("Generated access keys unexpectedly collided.")
@@ -399,6 +433,91 @@ def _identity_values(endpoint: str) -> dict[str, str]:
             value.update(region="us-east-1", endpoint_url=f"https://{endpoint}")
         identities[ROLE_SECRETS[role]] = json.dumps(value, separators=(",", ":"))
     return identities
+
+
+def _reader_script(lab: Lab, vault: str, ca: str) -> str:
+    """Use the installed MinIO client and VM identity; no secrets travel in Run Command."""
+    policy = json.loads((ROOT / "infra" / "minio" / "reader-policy.json").read_text(encoding="utf-8"))
+    data = _encoded({"host": lab.s3_fqdn, "vault": vault, "ca": ca, "policy": policy})
+    return f"""#!/bin/sh
+set -eu
+umask 077
+python3 - <<'PY' >/dev/null 2>&1
+import base64, json, runpy, subprocess, tempfile
+from pathlib import Path
+from urllib.parse import quote
+data = json.loads(base64.b64decode("{data}"))
+startup = runpy.run_path("/usr/local/bin/inventory-minio-start.py")
+headers = {{"Authorization": "Bearer " + startup["_token"]()}}
+def secret(name):
+    url = "https://" + data["vault"] + ".vault.azure.net/secrets/" + name + "?api-version=7.4"
+    return startup["_read_json"](url, headers)["value"]
+def host(user, password):
+    return "https://" + quote(user, safe="") + ":" + quote(password, safe="") + "@" + data["host"] + ":9000"
+with tempfile.TemporaryDirectory(dir="/run") as directory:
+    ca = Path(directory) / "certs" / "CAs" / "ca.pem"
+    ca.parent.mkdir(parents=True)
+    ca.write_text(data["ca"], encoding="ascii")
+    env = {{"HOME": directory, "SSL_CERT_FILE": str(ca),
+           "MC_HOST_inventory": host(secret("minio-root-user"), secret("minio-root-password"))}}
+    def mc(*args, stdin=None):
+        return subprocess.run(["/usr/local/bin/mc", "--config-dir", directory, "--json", *args],
+            input=stdin, text=True, env=env, capture_output=True, check=True, timeout=30).stdout
+    users = [json.loads(line)["accessKey"] for line in mc("admin", "user", "list", "inventory").splitlines()]
+    if "{READER_ID}" in users or json.loads(secret("inventory-s3-reader"))["access_key"] not in users:
+        raise ValueError("Unexpected reader inventory")
+    path = Path(directory) / "policy.json"
+    mc("admin", "policy", "info", "inventory", "inventory-lab-reader", "--policy-file", str(path))
+    def normalize(policy):
+        for statement in policy["Statement"]:
+            for key in ("Action", "Resource"):
+                values = statement[key]
+                statement[key] = sorted(values) if isinstance(values, list) else [values]
+        return policy
+    if normalize(json.loads(path.read_text())) != normalize(data["policy"]):
+        raise ValueError("Unexpected reader policy")
+    password = secret("{READER_SECRET}")
+    mc("admin", "user", "add", "inventory", "{READER_ID}", stdin=password + "\\n")
+    mc("admin", "policy", "attach", "inventory", "inventory-lab-reader", "--user", "{READER_ID}")
+    env["MC_HOST_inventory"] = host("{READER_ID}", password)
+    if not mc("ls", "inventory/fabric-inventory-demo/staging/").strip():
+        raise ValueError("No staging files")
+PY
+printf '%s\\n' '{MARKER}'
+"""
+
+
+def upgrade_reader(lab: Lab, ca: str, tunnel_port: int) -> None:
+    """Add a reference-ready reader to an existing v2 lab without touching its rollback identity."""
+    _validate_tunnel_port(tunnel_port)
+    with _state_lock(lab):
+        state = _read_state(lab)
+        if not (state.get("minio_setup_complete") is True and state.get("polaris_setup_complete") is True):
+            raise ValueError("Reader upgrade requires a completed Polaris lab.")
+        if "reader_upgrade_attempted" in state:
+            raise ValueError("Inspect the previous reader upgrade before making further changes.")
+        vault = _lab_vault(lab, state)
+        name = _owned_vm(lab, state)
+        token = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")["accessToken"]
+        expected = {
+            *SECRET_NAMES,
+            *POLARIS_SECRET_NAMES,
+            POLARIS_PRINCIPAL_SECRET,
+            "inventory-s3-reader",
+            ROLE_SECRETS["writer"],
+            ROLE_SECRETS["reset"],
+        }
+        if _vault_names(vault, token, tunnel_port) != expected:
+            raise ValueError("Expected the original v2.0 vault without a new reader secret.")
+        script = _reader_script(lab, vault, ca)
+        state["reader_upgrade_attempted"] = True
+        _write_state(_safe_output(lab.state_path), state)
+        _vault_request(
+            vault, token, "PUT", f"secrets/{READER_SECRET}", secrets.token_urlsafe(30), tunnel_port=tunnel_port
+        )
+        _run_vm(lab, name, script)
+        state["reader_upgrade_complete"] = True
+        _write_state(_safe_output(lab.state_path), state)
 
 
 def apply(
@@ -558,8 +677,9 @@ def apply_polaris(lab: Lab, ca: str, tunnel_port: int) -> None:
 def _worker_entry(payload: dict[str, Any]) -> None:
     tunnel_port = _validate_tunnel_port(payload.get("vault_tunnel_port"))
     lab = load_lab(_safe_output(Path(payload["config"])))
-    if payload.get("polaris") is True:
-        apply_polaris(lab, public_ca(Path(payload["ca"]).read_text(encoding="ascii")), tunnel_port)
+    if payload.get("polaris") is True or payload.get("upgrade_reader") is True:
+        operation = upgrade_reader if payload.get("upgrade_reader") is True else apply_polaris
+        operation(lab, public_ca(Path(payload["ca"]).read_text(encoding="ascii")), tunnel_port)
         return
     public, sources = _public_inputs(lab, Path(payload["ca"]), Path(payload["seeds"]))
     if payload.get("retry_inspected_setup") is True:
@@ -600,9 +720,9 @@ def _run_worker(payload: dict[str, Any]) -> bool:
 
 def _validate_mode(args: argparse.Namespace, lab: Lab) -> None:
     """Validate local inputs for the selected setup mode before any Azure call."""
-    if args.polaris:
+    if args.polaris or args.upgrade_reader:
         if args.seeds is not None or args.retry_inspected_setup or lab.polaris_fqdn is None:
-            raise ValueError("Polaris setup takes no seeds or retry option and needs polaris_fqdn.")
+            raise ValueError("This mode takes no seeds or retry option and needs polaris_fqdn.")
         public_ca(args.ca_bundle.read_text(encoding="ascii"))
         return
     if args.seeds is None:
@@ -611,6 +731,8 @@ def _validate_mode(args: argparse.Namespace, lab: Lab) -> None:
 
 
 def _plan_message(args: argparse.Namespace) -> str:
+    if args.upgrade_reader:
+        return f"Plan only: add {READER_ID} and {READER_SECRET}; retain the old reader. No Azure or Fabric calls."
     if args.polaris:
         return "Plan only: start Polaris and publish its Fabric principal secret; no Azure calls."
     if args.retry_inspected_setup:
@@ -624,7 +746,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--ca-bundle", type=Path, required=True)
     parser.add_argument("--seeds", type=Path)
-    parser.add_argument("--polaris", action="store_true", help="Start Polaris and publish its Fabric principal.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--polaris", action="store_true", help="Start Polaris and publish its Fabric principal.")
+    modes.add_argument("--upgrade-reader", action="store_true", help="Add the v2.1 gateway reader to a v2.0 lab.")
     parser.add_argument("--vault-tunnel-port", type=int)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--exclusive-lab", action="store_true")
@@ -657,15 +781,16 @@ def main(argv: list[str] | None = None) -> int:
             "seeds": str(args.seeds),
             "vault_tunnel_port": args.vault_tunnel_port,
         }
-        if args.polaris:
-            payload["polaris"] = True
-        if args.retry_inspected_setup:
-            payload["retry_inspected_setup"] = True
+        for option in ("polaris", "upgrade_reader", "retry_inspected_setup"):
+            if getattr(args, option):
+                payload[option] = True
         if not _run_worker(payload):
             raise SafeOperationError("Worker failed")
         stage = "Setup completed; local reporting"
         if args.polaris:
             print("Polaris started; the Fabric principal secret was published to the lab vault.")
+        elif args.upgrade_reader:
+            print(f"Added {READER_ID}. Configure the Fabric password reference to {READER_SECRET} separately.")
         else:
             print("Dedicated MinIO identities, synthetic seed and access checks completed.")
         return 0

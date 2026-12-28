@@ -62,6 +62,10 @@ duplicate, six site summaries and seven proposals totaling 373 units.
 V2 keeps its Iceberg objects under the separate `iceberg/` prefix and retains the same five table names and business
 results. The v1 Delta prefixes are not a v2 reset target.
 
+**v2.1 reader setup:** use a stable `inventory-reader` access key ID and a password-only Key Vault secret for
+the shared gateway connection. Follow the [upgrade and Fabric verification steps](docs/setup.md#v21-key-vault-backed-gateway-reader).
+This does not change Polaris credentials or the notebook. The live reference check is separate from v2.0 acceptance.
+
 ## Getting started
 
 This is not a one-click deployment. Helpers default to plan-only; billable deployment requires explicit confirmation

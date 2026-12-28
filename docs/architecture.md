@@ -40,6 +40,11 @@ The v2 flows are:
    federation or authorization through Polaris. The notebook's final, non-fatal check records whether each table
    shortcut shows the committed Polaris snapshot and row count.
 
+In **v2.1**, `Files/staging` and the five Iceberg shortcuts share one gateway connection. Its S3 access key
+ID is `inventory-reader`. Fabric uses a [Key Vault reference](setup.md#v21-key-vault-backed-gateway-reader)
+for the secret access key. The reference uses delegated OAuth, so the authorizing identity must retain vault
+access. This is separate from the notebook's Polaris client credentials and the temporary keys Polaris issues.
+
 Keep v2 objects under the separate `iceberg/` prefix. Reset must not touch v1 Delta objects, staging files or
 unknown objects. In the dedicated Azure lab, a Fabric run committed all five tables; the notebook's independent
 Polaris readback confirmed contents and snapshots; OneLake table shortcuts and the SQL analytics endpoint returned

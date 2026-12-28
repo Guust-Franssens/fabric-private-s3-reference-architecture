@@ -11,6 +11,55 @@ in a new v2 lab to enable a second private listener on `8181`. The lab certifica
 The v2 deployment, provisioning, setup and reset commands require full option names. Omitting `--confirm`
 shows a plan; abbreviations such as `--confir` are rejected before any service calls.
 
+## v2.1: Key Vault-backed gateway reader
+
+Keep MinIO, the Polaris writer and the existing shortcuts. The shared `AmazonS3Compatible` gateway connection
+still uses **Basic** authentication. Its username is the fixed S3 access key ID `inventory-reader`. The password
+is a reference to `inventory-s3-reader-secret-key`, a random **secret key only**, not a JSON credential pair.
+Generate a different secret for each lab. A vault reference does not provision the account on the storage server.
+
+**New labs:** the normal `scripts.setup_minio --seeds` step provisions this reader. Skip the upgrade below.
+
+**Interrupted v2.0 setup:** finish recovery with the `v2.0.0` checkout and its original configuration and
+ownership record. Its `--retry-inspected-setup` expects a JSON reader secret, whereas v2.1 expects a raw
+password. Inspect any partial writes first. Do not rename secrets or clear state flags to force a retry.
+Only upgrade after MinIO and Polaris setup are both complete.
+
+**Existing v2.0 Polaris labs:** keep the old reader and its `inventory-s3-reader` JSON secret for rollback.
+Do not repeat initial setup, reset the bucket or recreate the gateway. Use the existing lab configuration,
+public CA and [private vault tunnel](#experimental-dedicated-lab). The Linux VM must have the `mc` client
+installed by Polaris setup. Start with a local plan:
+
+```powershell
+uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --upgrade-reader
+# Only after checking the plan, starting the lab and opening the private vault tunnel:
+uv run python -m scripts.setup_minio --config .cache\lab.json --ca-bundle .cache\ca.crt --upgrade-reader --vault-tunnel-port 18443 --confirm --exclusive-lab
+```
+
+The upgrade adds a new secret and user, verifies the existing read-only policy before attaching it and checks
+the staging listing. It does not edit Fabric. If it stops after a write, inspect the vault, user and deployment
+record before retrying. Do not clear the attempt marker or overwrite an existing key.
+
+**One-time Fabric setup** in **Manage connections and gateways**:
+
+1. Create or select an [Azure Key Vault reference](https://learn.microsoft.com/en-us/fabric/data-factory/azure-key-vault-reference-configure)
+   for the lab vault, enable gateway use and complete OAuth sign-in. The gateway needs private DNS and HTTPS
+   access to the vault. The reference identity needs the documented vault permissions. Do not enable public access.
+2. Edit the existing S3-compatible connection in place. Keep the gateway and HTTPS URL. Select **Basic**, enter
+   `inventory-reader` for **Username**, select the vault icon beside **Password**, choose the reference and
+   enter `inventory-s3-reader-secret-key` as the secret **name**. Apply and save. Never paste the secret value.
+3. Reopen the settings and check the username. The picker can reopen empty and the connection API reports
+   `Basic`, not the saved secret name. Confirm `Files/staging` and all five table shortcuts retain the same
+   connection ID. Read the source files through OneLake and check vault access during the reads. If the
+   connection fails, check the username before reapplying the reference. Keep connection testing enabled.
+   Restore the previous reader on the same connection if needed.
+
+**Lab result:** the saved connection showed `inventory-reader`. Both staging CSVs matched the originals and
+the five shortcuts returned the expected Parquet rows, including seven proposals totaling 373 units. Successful
+vault reads coincided with the check, but aggregate metrics do not identify a specific secret or prove that
+every read bypassed cache. The last Iceberg conversion logs still showed earlier failures from before the
+connection change. This was a read check, not a new Iceberg commit or a test of secret rotation.
+
 ## Install through a trusted package mirror
 
 The public lockfile records PyPI download URLs. If your network requires a mirror, changing the index alone does
