@@ -47,7 +47,7 @@ from scripts import local_secrets
 from scripts.bind_notebook import ROOT, _safe_output, canonical_id
 
 if os.name == "nt":
-    import msvcrt
+    import msvcrt  # pylint: disable=import-error
 else:
     import fcntl  # pylint: disable=import-error
 
@@ -370,7 +370,7 @@ def _write_state(path: Path, state: dict[str, Any], *, create: bool = False) -> 
                 os.replace(temporary_path, path)
                 break
             except PermissionError as error:
-                if os.name != "nt" or error.winerror not in {5, 32}:
+                if os.name != "nt" or getattr(error, "winerror", None) not in {5, 32}:
                     raise
                 time.sleep(delay)
         else:
