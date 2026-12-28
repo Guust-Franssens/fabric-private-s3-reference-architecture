@@ -12,7 +12,16 @@
       "Resource": ["arn:aws:s3:::fabric-inventory-demo"],
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["bronze", "bronze/*", "silver", "silver/*", "gold", "gold/*"]
+          "s3:prefix": [
+            "bronze",
+            "bronze/*",
+            "silver",
+            "silver/*",
+            "gold",
+            "gold/*",
+            "iceberg",
+            "iceberg/*"
+          ]
         }
       }
     },

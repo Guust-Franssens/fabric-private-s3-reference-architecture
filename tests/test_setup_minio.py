@@ -1,6 +1,6 @@
 """Offline regression tests for the one-shot MinIO VM caller."""
 
-# pylint: disable=protected-access, missing-function-docstring, redefined-outer-name, too-many-lines
+# pylint: disable=duplicate-code, protected-access, missing-function-docstring, redefined-outer-name, too-many-lines
 
 import contextlib
 import copy
@@ -29,6 +29,7 @@ CALLER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CALLER)
 LAB = types.SimpleNamespace(
     s3_fqdn="minio.example.invalid",
+    polaris_fqdn="polaris.example.invalid",
     resource_group="rg-synthetic",
     subscription_id="synthetic-subscription",
     lab_id="synthetic-lab",
@@ -302,6 +303,7 @@ def test_plan_and_confirmation_are_explicit(monkeypatch):
     vault.assert_not_called()
     assert CALLER.main(args + ["--confirm"]) == 1
     assert CALLER.main(args + ["--confirm", "--vault-tunnel-port", str(PORT)]) == 1
+    assert CALLER.main(args + ["--confir", "--exclusive-lab", "--vault-tunnel-port", str(PORT)]) == 1
     worker.assert_not_called()
     assert CALLER.main(args + ["--confirm", "--exclusive-lab", "--vault-tunnel-port", str(PORT)]) == 0
     worker.assert_called_once_with({"config": "config", "ca": "ca", "seeds": "seeds", "vault_tunnel_port": PORT})
@@ -372,14 +374,19 @@ def test_worker_entry_forwards_port_to_apply(monkeypatch):
     apply.assert_called_once_with(LAB, {"public": 1}, {"source": "synthetic"}, PORT)
 
 
-def test_apply_forwards_tunnel_to_all_vault_requests(monkeypatch):
+@pytest.mark.parametrize("polaris_provisioned", [False, True])
+def test_apply_forwards_tunnel_to_all_vault_requests(polaris_provisioned, monkeypatch):
     stored = {"minio_service_ready": True}
+    vault_names = list(CALLER.SECRET_NAMES)
+    if polaris_provisioned:
+        stored.update(polaris_secrets_attempted=True, polaris_secrets_provisioned=True)
+        vault_names.extend(CALLER.POLARIS_SECRET_NAMES)
     calls = []
 
     def vault(_vault, _token, method, path, value=None, *, tunnel_port):
         calls.append((method, path, value, tunnel_port))
         if path == "secrets":
-            return {"value": [{"id": f"https://vault.vault.azure.net/secrets/{name}"} for name in CALLER.SECRET_NAMES]}
+            return {"value": [{"id": f"https://vault.vault.azure.net/secrets/{name}"} for name in vault_names]}
         if path == "deletedsecrets":
             return {"value": []}
         return None
@@ -405,6 +412,16 @@ def test_apply_forwards_tunnel_to_all_vault_requests(monkeypatch):
     ]
     assert all(port == PORT for _, _, _, port in calls)
     assert stored["minio_setup_complete"] is True
+
+
+def test_apply_blocks_incomplete_polaris_secret_attempt(monkeypatch):
+    stored = {"polaris_secrets_attempted": True}
+    monkeypatch.setattr(CALLER, "_state_lock", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(CALLER, "_read_state", lambda _: copy.deepcopy(stored))
+    monkeypatch.setattr(CALLER, "_lab_vault", lambda *_: pytest.fail("vault was accessed"))
+
+    with pytest.raises(ValueError, match="Polaris secret attempt is incomplete"):
+        CALLER.apply(LAB, {}, {}, PORT)
 
 
 @pytest.mark.parametrize("bad_setting", ["missing", "public", "bypass", "default"])
@@ -1380,6 +1397,7 @@ def test_remote_helper_failure_does_not_emit_stderr(tmp_path):
         "minio-root-password": "synthetic-secret",
         "inventory-s3-reader": json.dumps({"access_key": "reader", "secret_key": "synthetic-secret"}),
         "inventory-s3-reset": json.dumps({"access_key": "reset", "secret_key": "synthetic-secret"}),
+        "inventory-s3-polaris": json.dumps({"access_key": "polaris", "secret_key": "synthetic-secret"}),
         "inventory-s3-writer": json.dumps(
             {
                 "access_key": "writer",

@@ -1,6 +1,6 @@
 """Exercise the Azure lab's cost gate, ownership checks and recovery state."""
 
-# pylint: disable=too-many-lines,duplicate-code
+# pylint: disable=too-many-lines,duplicate-code,protected-access
 from copy import deepcopy
 import base64
 from dataclasses import replace
@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 import pytest
 
-from scripts import deploy_lab
+from scripts import deploy_lab, local_secrets
 from tests.support import isolated_lab, write_lab_record
 
 
@@ -414,6 +414,7 @@ def _base_result(lab: deploy_lab.Lab, correlation: str) -> dict[str, Any]:
         "provisioningState": "Succeeded",
         "outputs": {
             "keyVaultName": {"value": "kv-abcdefghijklm"},
+            "polarisHostname": {"value": lab.polaris_fqdn},
             "privateLinkServiceId": {
                 "value": f"{_group(lab)['id']}/providers/Microsoft.Network/privateLinkServices/inventory-private-link"
             },
@@ -462,6 +463,8 @@ def _write_staged_record(
         "base_deployment_correlation_id": base["correlationId"],
         "outputs": deepcopy(base["outputs"]),
     }
+    if lab.polaris_fqdn is not None:
+        state["polaris_fqdn"] = lab.polaris_fqdn
     if fingerprint is not None:
         state["governance_key_sha256"] = fingerprint
     lab.state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -673,6 +676,32 @@ def _boundary_evidence(lab: deploy_lab.Lab) -> dict[str, Any]:
     }
     _seed_network_manager_trust(lab, evidence)
     return evidence
+
+
+def test_effective_gateway_nsg_requires_both_scoped_polaris_rules(lab_config: tuple[deploy_lab.Lab, Path]) -> None:
+    """Only an opted-in lab accepts 8181, and only from Private Link and Azure health probes."""
+    lab, _ = lab_config
+    polaris = replace(lab, polaris_fqdn="polaris.example.test")
+    response = _boundary_evidence(lab)["nsg"]
+    rules = response["value"][0]["effectiveSecurityRules"]
+    check = deploy_lab._check_effective_nsg  # pylint: disable=protected-access
+    with pytest.raises(RuntimeError, match="6 approved"):
+        check(polaris, response, current_network_review=True)
+
+    allow = _effective_rule(
+        "allow-private-link-polaris", 130, "Allow", "Tcp", ["10.76.2.0/24"], ["0.0.0.0/0"], "8181-8181"
+    )
+    probe = _effective_rule(
+        "allow-polaris-probe", 140, "Allow", "Tcp", ["AzureLoadBalancer"], ["0.0.0.0/0", "::/0"], "8181-8181"
+    )
+    rules.extend((allow, probe))
+    check(polaris, response, current_network_review=True)
+    with pytest.raises(RuntimeError, match="4 approved"):
+        check(lab, response, current_network_review=True)
+
+    allow.update(sourceAddressPrefix="0.0.0.0/0", sourceAddressPrefixes=["0.0.0.0/0"])
+    with pytest.raises(RuntimeError, match="inbound NSG policy"):
+        check(polaris, response, current_network_review=True)
 
 
 def _observed_shape(lab: deploy_lab.Lab, evidence: dict[str, Any]) -> None:
@@ -1499,7 +1528,6 @@ def test_bounded_provenance_gates_forwarder(  # pylint: disable=too-many-branche
     monkeypatch.setattr(deploy_lab, "_deploy_forwarder", lambda *_args: writes.append("forwarder"))
     monkeypatch.setattr(deploy_lab, "_check_gateway_forwarder", lambda *_args: "synthetic")
     if flow == "deploy":
-        monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: True)
         monkeypatch.setattr(deploy_lab, "_create_group", lambda _lab, path, state: path.write_text(json.dumps(state)))
         monkeypatch.setattr(
             deploy_lab,
@@ -3301,7 +3329,9 @@ def test_base_only_confirmed_deployment_records_outputs_without_gateway_write(
         assert state["phase"] == "azure-deploying"
         assert deployment_name == f"inventory-lab-{lab.lab_id}"
         assert state["base_deployment_id"] == base["id"]
-        assert "gatewayAdminPassword" not in json.loads(path.read_text(encoding="utf-8"))["parameters"]
+        assert json.loads(path.read_text(encoding="utf-8"))["parameters"]["gatewayAdminPassword"] == {
+            "value": deploy_lab._gateway_password(lab, create=False)
+        }
         return base
 
     monkeypatch.setattr(deploy_lab, "_az", fake_az)
@@ -3372,7 +3402,6 @@ def test_resume_plan_is_offline_and_needs_no_terminal_or_ssh_key(
     """Planning a continuation neither calls Azure nor needs initial-deployment credentials."""
     lab, config = lab_config
     lab.minio_ssh_public_key_file.unlink()
-    monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: False)
     monkeypatch.setattr(deploy_lab, "_az", lambda *_args: pytest.fail("plan called Azure"))
     assert deploy_lab.main(["resume", "--config", str(config), *flags]) == 0
     assert not lab.state_path.exists()
@@ -3837,7 +3866,6 @@ def test_base_only_can_resume_once_without_subnet_nsg(
     infra.mkdir()
     (infra / "configure_gateway.ps1").write_text("synthetic script", encoding="utf-8")
     lab.minio_ssh_public_key_file.unlink()
-    monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: False)
     calls: list[tuple[str, ...]] = []
     overrides = _successful_resume_overrides(lab, base, evidence)
     monkeypatch.setattr(deploy_lab, "_az", lambda _lab, *args: _resume_az(lab, evidence, base, calls, overrides, *args))
@@ -4246,6 +4274,7 @@ def test_gateway_two_phase_write_is_gated_and_never_automatically_retried(  # py
             "provisioningState": "Succeeded",
             "outputs": {
                 "keyVaultName": {"value": "kv-abcdefghijklm"},
+                "polarisHostname": {"value": lab.polaris_fqdn},
                 "privateLinkServiceId": {
                     "value": (
                         f"{_group(lab)['id']}/providers/Microsoft.Network/privateLinkServices/inventory-private-link"
@@ -4300,6 +4329,9 @@ def test_default_plan_never_calls_azure(
     monkeypatch.setattr(deploy_lab, "_az", forbidden)
     assert deploy_lab.main([action, "--config", str(config_path)]) == 0
     assert "Plan only" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as error:
+        deploy_lab.main([action, "--config", str(config_path), "--confir"])
+    assert error.value.code == 2
     assert not lab.state_path.exists()
 
 
@@ -4349,11 +4381,14 @@ def test_confirmed_first_deployment_creates_and_records_lab(
 
     def fake_template(_lab: deploy_lab.Lab, path: Path) -> dict[str, Any]:
         assert json.loads(lab.state_path.read_text(encoding="utf-8"))["phase"] == "azure-deploying"
-        assert "gatewayAdminPassword" not in json.loads(path.read_text(encoding="utf-8"))["parameters"]
+        assert json.loads(path.read_text(encoding="utf-8"))["parameters"]["gatewayAdminPassword"] == {
+            "value": deploy_lab._gateway_password(lab, create=False)
+        }
         return {
             "provisioningState": "Succeeded",
             "outputs": {
                 "keyVaultName": {"value": "kv-abcdefghijklm"},
+                "polarisHostname": {"value": lab.polaris_fqdn},
                 "privateLinkServiceId": {
                     "value": (
                         f"{_group(lab)['id']}/providers/Microsoft.Network/privateLinkServices/inventory-private-link"
@@ -4525,6 +4560,7 @@ def test_failed_or_ambiguous_creation_retains_nonretryable_state(
                 "provisioningState": "Succeeded",
                 "outputs": {
                     "keyVaultName": {"value": "kv-abcdefghijklm"},
+                    "polarisHostname": {"value": lab.polaris_fqdn},
                     "privateLinkServiceId": {
                         "value": (
                             f"{_group(lab)['id']}/providers/Microsoft.Network"
@@ -4615,7 +4651,6 @@ def test_partial_deployment_inspection_needs_no_terminal_or_ssh_key(
     write_lab_record(lab)
     original = lab.state_path.read_bytes()
     lab.minio_ssh_public_key_file.unlink()
-    monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: False)
     calls = []
 
     def fake_az(_lab: deploy_lab.Lab, *args: str) -> Any:
@@ -4733,22 +4768,100 @@ def test_invalid_subscription_and_private_ssh_key_fail_locally(
     assert deploy_lab.main(["deploy", "--config", str(config_path), "--confirm", "--exclusive-lab"]) == 1
 
 
-def test_deployment_refuses_noninteractive_password_prompt(
+def _deploy_paused_lab(
+    lab: deploy_lab.Lab, config: Path, monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]
+) -> int:
+    base = _base_result(lab, str(uuid4()))
+
+    def fake_az(_lab: deploy_lab.Lab, *args: str) -> Any:
+        return {
+            ("account", "show"): {"id": lab.subscription_id},
+            ("group", "exists"): False,
+            ("group", "create"): _group(lab),
+            ("resource", "list"): [],
+        }[args[:2]]
+
+    def fake_template(_lab: deploy_lab.Lab, parameter_path: Path, **_kwargs: Any) -> Any:
+        captured["path"] = parameter_path
+        captured["parameters"] = json.loads(parameter_path.read_text(encoding="utf-8"))["parameters"]
+        return base
+
+    monkeypatch.setattr(deploy_lab, "_az", fake_az)
+    monkeypatch.setattr(deploy_lab, "_deploy_template", fake_template)
+    args = ["deploy", "--config", str(config), "--base-only", "--current-network-review", "--confirm"]
+    return deploy_lab.main([*args, "--exclusive-lab"])
+
+
+@pytest.mark.usefixtures("offline_guard")
+def test_deploy_generates_stored_password_and_passes_it_only_through_a_deleted_file(
     lab_config: tuple[deploy_lab.Lab, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No resource group is created if the secure prompt cannot be shown."""
+    """No prompt is needed; the secret reaches ARM via a temporary file and is stored only encrypted."""
+    lab, config = lab_config
+    captured: dict[str, Any] = {}
+    assert _deploy_paused_lab(lab, config, monkeypatch, captured) == 0
+    secret_file = deploy_lab._password_path(lab)
+    password = local_secrets.read_secret(secret_file)
+    assert password and captured["parameters"]["gatewayAdminPassword"] == {"value": password}
+    assert password.encode("utf-8") not in secret_file.read_bytes()
+    assert len(password) >= 24
+    assert any(c.islower() for c in password) and any(c.isupper() for c in password)
+    assert any(c.isdigit() for c in password) and any(c in deploy_lab._PASSWORD_SYMBOLS for c in password)
+    assert not captured["path"].exists()
+    assert password not in lab.state_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.usefixtures("offline_guard")
+def test_deploy_reuses_the_stored_password_for_a_retry(
+    lab_config: tuple[deploy_lab.Lab, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retried deployment keeps the password the operator may already have used."""
+    lab, config = lab_config
+    local_secrets.write_secret(deploy_lab._password_path(lab), "Existing-Passw0rd!")
+    captured: dict[str, Any] = {}
+    assert _deploy_paused_lab(lab, config, monkeypatch, captured) == 0
+    assert captured["parameters"]["gatewayAdminPassword"] == {"value": "Existing-Passw0rd!"}
+    assert local_secrets.read_secret(deploy_lab._password_path(lab)) == "Existing-Passw0rd!"
+
+
+@pytest.mark.parametrize("absent", [True, False], ids=["absent", "present"])
+def test_teardown_removes_the_stored_password_only_after_the_group_is_gone(
+    lab_config: tuple[deploy_lab.Lab, Path], monkeypatch: pytest.MonkeyPatch, absent: bool
+) -> None:
+    """The password stays available while the VM could still exist."""
     lab, _ = lab_config
-    monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: False)
+    write_lab_record(lab)
+    secret_file = deploy_lab._password_path(lab)
+    local_secrets.write_secret(secret_file, "Existing-Passw0rd!")
+    monkeypatch.setattr(deploy_lab, "_az", lambda *_args: not absent)
+    if absent:
+        deploy_lab.teardown(lab)
+    else:
+        with pytest.raises(RuntimeError, match="disabled"):
+            deploy_lab.teardown(lab)
+    assert secret_file.exists() is not absent
 
-    def forbidden(*_args: object) -> None:
-        raise AssertionError("Azure must not be called without a secure prompt.")
 
-    monkeypatch.setattr(deploy_lab, "_az", forbidden)
-    with pytest.raises(RuntimeError, match="interactive terminal"):
-        deploy_lab.deploy(
-            lab, lab.minio_ssh_public_key_file.read_text(encoding="ascii"), governance_pin=_test_governance_pin(lab)
-        )
-    assert not lab.state_path.exists()
+def test_gateway_password_action_copies_only_an_existing_password(
+    lab_config: tuple[deploy_lab.Lab, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The clipboard helper never creates a password and never prints it."""
+    lab, config = lab_config
+    clipboard: list[str] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert command == ["clip"]
+        clipboard.append(kwargs["input"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(deploy_lab.sys, "platform", "win32")
+    monkeypatch.setattr(deploy_lab.subprocess, "run", fake_run)
+    assert deploy_lab.main(["gateway-password", "--config", str(config)]) == 1
+    assert not clipboard and not deploy_lab._password_path(lab).exists()
+    local_secrets.write_secret(deploy_lab._password_path(lab), "Existing-Passw0rd!")
+    assert deploy_lab.main(["gateway-password", "--config", str(config)]) == 0
+    assert clipboard == ["Existing-Passw0rd!"]
+    assert "Existing-Passw0rd!" not in capsys.readouterr().out
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Exercises Windows file-sharing behavior.")
@@ -5031,7 +5144,6 @@ def test_current_network_review_starts_only_a_new_paused_lab(
         }[args[:2]]
 
     monkeypatch.setattr(deploy_lab, "_az", fake_az)
-    monkeypatch.setattr(deploy_lab, "_terminal_ready", lambda: True)
     monkeypatch.setattr(deploy_lab, "_deploy_template", lambda *_args, **_kwargs: base)
     monkeypatch.setattr(deploy_lab, "_deploy_forwarder", lambda *_args: pytest.fail("forwarder started"))
     args = ["deploy", "--config", str(config), "--base-only", "--current-network-review"]
@@ -5170,6 +5282,33 @@ def test_retry_known_forwarder_failure(  # pylint: disable=too-many-locals
         assert result == 1
         assert not writes
         assert json.loads(lab.state_path.read_text(encoding="utf-8"))["phase"] == "forwarder-deploying"
+
+
+@pytest.mark.usefixtures("offline_guard")
+def test_retry_known_v2_forwarder_failure_requires_exact_current_script(
+    lab_config: tuple[deploy_lab.Lab, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The v2 retry accepts only the checked-in dual-port script and the known firewall failure."""
+    lab, _ = lab_config
+    lab = replace(lab, polaris_fqdn="polaris.example.test")
+    infra = deploy_lab.ROOT / "infra"
+    infra.mkdir()
+    (infra / "configure_gateway.ps1").write_text("synthetic gateway source", encoding="utf-8")
+    failure = {
+        "id": _forwarder_id(lab),
+        "provisioningState": "Failed",
+        "parameters": [{"name": "DestinationIp", "value": "10.76.1.5"}],
+        "asyncExecution": False,
+        "treatFailureAsDeploymentFailure": True,
+        "source": {"script": deploy_lab._forwarder_source(lab)},
+        "instanceView": {"executionState": "Failed", "exitCode": 1, "error": deploy_lab.KNOWN_INBOUND_FAILURE},
+    }
+    monkeypatch.setattr(deploy_lab, "_az", lambda *_args: failure)
+    deploy_lab._check_known_failed_forwarder(lab)
+
+    failure["source"]["script"] += "\nWrite-Output 'unexpected'"
+    with pytest.raises(RuntimeError, match="known, failed inbound-rule check"):
+        deploy_lab._check_known_failed_forwarder(lab)
 
 
 @pytest.mark.usefixtures("offline_guard")

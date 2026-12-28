@@ -1,6 +1,7 @@
 """
 purpose: Plan or deploy an exclusive Azure lab, and inspect prior deployments without deleting resources.
 usage:   python -m scripts.deploy_lab deploy|resume|teardown --config .cache\\lab.json [--confirm --exclusive-lab]
+         python -m scripts.deploy_lab gateway-password --config .cache\\lab.json  (copy the VM password)
          Use deploy --base-only to pause before gateway verification; resume separately after policy review.
 
 For a new disposable lab, --current-network-review opts into current-state checks instead of signed
@@ -25,7 +26,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -40,6 +43,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from scripts import local_secrets
 from scripts.bind_notebook import ROOT, _safe_output, canonical_id
 
 if os.name == "nt":
@@ -82,6 +86,7 @@ class Lab:  # pylint: disable=too-many-instance-attributes
     s3_fqdn: str
     gateway_vm_size: str
     minio_vm_size: str
+    polaris_fqdn: str | None = None
 
     @property
     def resource_group(self) -> str:
@@ -164,25 +169,36 @@ def _text(data: dict[str, Any], key: str, pattern: str) -> str:
     return value
 
 
+def _hostname(data: dict[str, Any], key: str) -> str:
+    fqdn = _text(data, key, r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+    labels = fqdn.split(".")
+    if len(labels) < 2 or any(
+        len(label) > 63 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in labels
+    ):
+        raise ValueError(f"{key} must be a lowercase DNS hostname with at least two valid labels.")
+    return fqdn
+
+
 def load_lab(path: Path) -> Lab:
     """Reject ambiguous targets before planning or contacting Azure."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("The lab configuration must be a JSON object.")
     expected = {field.name for field in fields(Lab)}
-    if set(data) != expected:
-        raise ValueError(f"Lab configuration fields must be exactly: {', '.join(sorted(expected))}.")
+    required = expected - {"polaris_fqdn"}
+    if not required <= set(data) <= expected:
+        raise ValueError(
+            f"Lab configuration fields must be exactly: {', '.join(sorted(required))}, optionally polaris_fqdn."
+        )
     lab_id = _text(data, "lab_id", r"[0-9a-f]{32}")
     if lab_id == "0" * 32:
         raise ValueError("lab_id must be a randomly generated, nonzero 128-bit identifier.")
     subscription = canonical_id(data["subscription_id"])
     operator = canonical_id(data["operator_object_id"])
-    fqdn = _text(data, "s3_fqdn", r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-    labels = fqdn.split(".")
-    if len(labels) < 2 or any(
-        len(label) > 63 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in labels
-    ):
-        raise ValueError("s3_fqdn must be a lowercase DNS hostname with at least two valid labels.")
+    fqdn = _hostname(data, "s3_fqdn")
+    polaris = _hostname(data, "polaris_fqdn") if "polaris_fqdn" in data else None
+    if polaris is not None and (polaris == fqdn or polaris.endswith("." + fqdn) or fqdn.endswith("." + polaris)):
+        raise ValueError("polaris_fqdn must be distinct from and not nested with s3_fqdn.")
     gateway_user = _text(data, "gateway_admin_username", r"[A-Za-z][A-Za-z0-9._-]{0,19}")
     minio_user = _text(data, "minio_admin_username", r"[a-z_][a-z0-9_-]{0,31}")
     if gateway_user.lower() in {"admin", "administrator", "root"} or minio_user in {"admin", "root"}:
@@ -198,6 +214,7 @@ def load_lab(path: Path) -> Lab:
         s3_fqdn=fqdn,
         gateway_vm_size=_text(data, "gateway_vm_size", r"Standard_[A-Za-z0-9_]+"),
         minio_vm_size=_text(data, "minio_vm_size", r"Standard_[A-Za-z0-9_]+"),
+        polaris_fqdn=polaris,
     )
 
 
@@ -274,6 +291,8 @@ def _state(
         "forwarder_run_command_id": _forwarder_id(lab),
         "phase": "creating-group",
     }
+    if lab.polaris_fqdn is not None:
+        state["polaris_fqdn"] = lab.polaris_fqdn
     if base_only:
         state["deployment_mode"] = "base-only"
     if governance_pin is not None:
@@ -366,7 +385,8 @@ def _read_state(lab: Lab) -> dict[str, Any]:
     state = json.loads(path.read_text(encoding="utf-8"))
     expected = _state(lab, base_only=isinstance(state, dict) and state.get("deployment_mode") == "base-only")
     if not isinstance(state, dict) or any(
-        state.get(key) != expected[key] for key in ("version", "lab_id", "subscription_id", "resource_group", "s3_fqdn")
+        state.get(key) != expected.get(key)
+        for key in ("version", "lab_id", "subscription_id", "resource_group", "s3_fqdn", "polaris_fqdn")
     ):
         raise ValueError("The local ownership record does not match the selected lab.")
     correlation_keys = (
@@ -395,8 +415,48 @@ def _check_group(lab: Lab, group: Any) -> None:
         raise ValueError("The resource group does not have this lab's ownership tags.")
 
 
-def _terminal_ready() -> bool:
-    return sys.stdin.isatty()
+_PASSWORD_SYMBOLS = "-_.!@#%^*+="
+
+
+def _password_path(lab: Lab) -> Path:
+    return lab.state_path.with_name(f"gateway-password-{lab.lab_id}.dpapi")
+
+
+def _new_password(length: int = 32) -> str:
+    alphabet = string.ascii_letters + string.digits + _PASSWORD_SYMBOLS
+    classes = (string.ascii_lowercase, string.ascii_uppercase, string.digits, _PASSWORD_SYMBOLS)
+    while True:
+        candidate = "".join(secrets.choice(alphabet) for _ in range(length))
+        if all(any(character in group for character in candidate) for group in classes):
+            return candidate
+
+
+def _gateway_password(lab: Lab, *, create: bool) -> str:
+    """Return this lab's Windows administrator password from its DPAPI file, creating it if allowed."""
+    path = _safe_output(_password_path(lab))
+    password = local_secrets.read_secret(path)
+    if password:
+        return password
+    if not create:
+        raise RuntimeError(f"No gateway password is stored at {path}.")
+    local_secrets.write_secret(path, _new_password())
+    password = local_secrets.read_secret(path)
+    if not password:
+        raise RuntimeError("The newly stored gateway password could not be read back.")
+    print(f"Generated the gateway password and stored it DPAPI-encrypted for this Windows user at {path}.")
+    return password
+
+
+def _copy_gateway_password(lab: Lab) -> None:
+    password = _gateway_password(lab, create=False)
+    if sys.platform != "win32":
+        raise RuntimeError("Clipboard copy uses Windows clip.exe; run this helper on Windows.")
+    result = subprocess.run(["clip"], input=password, text=True, check=False)
+    if result.returncode:
+        raise RuntimeError("clip.exe could not copy the gateway password.")
+    print(f"Resource group: {lab.resource_group}")
+    print(f"VM username: {lab.gateway_admin_username}")
+    print("Gateway password copied to the clipboard. Paste it into the Bastion sign-in, then clear the clipboard.")
 
 
 def _parameters(lab: Lab, ssh_public_key: str) -> dict[str, Any]:
@@ -411,6 +471,8 @@ def _parameters(lab: Lab, ssh_public_key: str) -> dict[str, Any]:
         "gatewayVmSize": lab.gateway_vm_size,
         "minioVmSize": lab.minio_vm_size,
     }
+    if lab.polaris_fqdn is not None:
+        values["polarisFqdn"] = lab.polaris_fqdn
     return {
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
         "contentVersion": "1.0.0.0",
@@ -419,7 +481,6 @@ def _parameters(lab: Lab, ssh_public_key: str) -> dict[str, Any]:
 
 
 def _deploy_template(lab: Lab, parameter_path: Path, *, deployment_name: str = "inventory-lab") -> dict[str, Any]:
-    print("Azure CLI will securely prompt for the Windows administrator password.")
     command = _azure_command(
         "deployment",
         "group",
@@ -478,6 +539,17 @@ def _check_outputs(lab: Lab, result: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("Azure deployment outputs do not match the dedicated lab; inspect before proceeding.")
     if not isinstance(link_id, str) or link_id.lower() != expected_link.lower():
         raise RuntimeError("Azure deployment outputs do not match the dedicated lab; inspect before proceeding.")
+    polaris = outputs.get("polarisHostname")
+    polaris_host = polaris.get("value") if isinstance(polaris, dict) else None
+    if lab.polaris_fqdn is not None:
+        catalog = outputs.get("polarisCatalogUri")
+        catalog_uri = catalog.get("value") if isinstance(catalog, dict) else None
+        if polaris_host != lab.polaris_fqdn or catalog_uri != f"https://{lab.polaris_fqdn}:8181/api/catalog":
+            raise RuntimeError("Azure deployment outputs do not match the dedicated lab; inspect before proceeding.")
+    elif polaris_host not in (None, ""):
+        raise RuntimeError(
+            "Azure deployment enabled Polaris for a lab without polaris_fqdn; inspect before proceeding."
+        )
     return outputs
 
 
@@ -1861,13 +1933,15 @@ def _check_effective_nsg(  # pylint: disable=too-many-branches,too-many-boolean-
         and isinstance(rule.get("name"), str)
         and rule["name"].startswith("defaultSecurityRules/")
     ]
+    expected_custom = 6 if lab.polaris_fqdn else 4
     if (
-        len(nic_rules) != 10
-        or len(nic_defaults) != 6
-        or len(nic_rules) - len(nic_defaults) != 4
+        len(nic_defaults) != 6
+        or len(nic_rules) - len(nic_defaults) != expected_custom
         or not _stock_subnet_defaults(nic_defaults, effective=True, tag_map=nic_tag_map)
     ):
-        raise RuntimeError("Gateway NIC effective NSG must contain exactly the four approved and six stock rules.")
+        raise RuntimeError(
+            f"Gateway NIC effective NSG must contain exactly {expected_custom} approved and six stock rules."
+        )
     if subnet_seen != (subnet_nsg_id is not None):
         raise RuntimeError("Subnet effective NSG is missing.")
     inbound = []
@@ -1919,6 +1993,14 @@ def _check_effective_nsg(  # pylint: disable=too-many-branches,too-many-boolean-
             "port": "0-65535",
         },
     ]
+    if lab.polaris_fqdn:
+        expected.extend(
+            [
+                expected[1]
+                | {"name": "securityRules/allow-private-link-polaris", "priority": 130, "port": "8181-8181"},
+                expected[2] | {"name": "securityRules/allow-polaris-probe", "priority": 140, "port": "8181-8181"},
+            ]
+        )
     if len(inbound) != len(expected) or not all(
         any(_check_rule(rule, **shape) for rule in inbound) for shape in expected
     ):
@@ -1983,6 +2065,20 @@ def _verify_gateway_boundary(
     return subnet_nsg_id is not None
 
 
+def _forwarder_source(lab: Lab) -> str:
+    source = (ROOT / "infra" / "configure_gateway.ps1").read_text(encoding="utf-8")
+    if not lab.polaris_fqdn:
+        return source
+    return (
+        "param([string] $DestinationIp, [string] $InboundReview = 'strict')\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$configurePort = {{\n{source}\n}}\n"
+        "foreach ($port in 9000, 8181) {\n"
+        "    & $configurePort -DestinationIp $DestinationIp -InboundReview $InboundReview -ListenPort $port\n"
+        "}\n"
+    )
+
+
 def _deploy_forwarder(lab: Lab, state_path: Path, *, allow_existing_inbound_rules: bool = False) -> None:
     parameters = [{"name": "DestinationIp", "value": "10.76.1.5"}]
     if allow_existing_inbound_rules:
@@ -2000,7 +2096,7 @@ def _deploy_forwarder(lab: Lab, state_path: Path, *, allow_existing_inbound_rule
                     "asyncExecution": False,
                     "treatFailureAsDeploymentFailure": True,
                     "parameters": parameters,
-                    "source": {"script": (ROOT / "infra" / "configure_gateway.ps1").read_text(encoding="utf-8")},
+                    "source": {"script": _forwarder_source(lab)},
                 },
             }
         ],
@@ -2086,6 +2182,11 @@ def _check_known_failed_forwarder(lab: Lab) -> None:
     instance = view.get("instanceView") if isinstance(view, dict) else None
     source = view.get("source") if isinstance(view, dict) else None
     script = source.get("script") if isinstance(source, dict) else None
+    expected_script_hash = (
+        hashlib.sha256(_forwarder_source(lab).encode("utf-8")).hexdigest()
+        if lab.polaris_fqdn
+        else KNOWN_FORWARDER_SHA256
+    )
     if (  # pylint: disable=too-many-boolean-expressions
         not _same_id(view, _forwarder_id(lab))
         or view.get("provisioningState") != "Failed"
@@ -2093,7 +2194,7 @@ def _check_known_failed_forwarder(lab: Lab) -> None:
         or view.get("asyncExecution") is not False
         or view.get("treatFailureAsDeploymentFailure") is not True
         or not isinstance(script, str)
-        or hashlib.sha256(script.encode("utf-8")).hexdigest() != KNOWN_FORWARDER_SHA256
+        or hashlib.sha256(script.encode("utf-8")).hexdigest() != expected_script_hash
         or not isinstance(instance, dict)
         or instance.get("executionState") != "Failed"
         or type(instance.get("exitCode")) is not int  # pylint: disable=unidiomatic-typecheck
@@ -2253,14 +2354,11 @@ def deploy(  # pylint: disable=too-many-arguments,too-many-branches
         state_path = _safe_output(lab.state_path)
         if state_path.exists():
             _inspect_partial_deployment(lab, _read_state(lab))
-        if not _terminal_ready():
-            raise RuntimeError(
-                "An interactive terminal is required for the masked Windows administrator password prompt."
-            )
         if ssh_public_key is None:
             ssh_public_key = _public_key(lab.minio_ssh_public_key_file)
         if not ssh_public_key:
             raise ValueError("An SSH public key is required.")
+        admin_password = _gateway_password(lab, create=True)
         state = _state(
             lab, base_only=base_only, governance_pin=governance_pin, current_network_review=current_network_review
         )
@@ -2276,7 +2374,10 @@ def deploy(  # pylint: disable=too-many-arguments,too-many-branches
                 delete=False,
             ) as stream:
                 temporary_path = Path(stream.name)
-                json.dump(_parameters(lab, ssh_public_key), stream)
+                parameters = _parameters(lab, ssh_public_key)
+                # Short-lived file in the user-only .cache folder keeps the secret out of process arguments.
+                parameters["parameters"]["gatewayAdminPassword"] = {"value": admin_password}
+                json.dump(parameters, stream)
             state["phase"] = "azure-deploying"
             _write_state(state_path, state)
             if base_only:
@@ -2534,6 +2635,8 @@ def teardown(lab: Lab) -> None:
             state["phase"] = "azure-deleted"
             _write_state(_safe_output(lab.state_path), state)
             print("Azure reports the recorded resource group absent; the ownership record was retained.")
+            if local_secrets.delete_secret(_safe_output(_password_path(lab))):
+                print("Removed the lab's stored gateway password.")
             return
         if exists is not True:
             raise RuntimeError("Azure did not return a definite resource-group existence result; state was retained.")
@@ -2617,8 +2720,8 @@ def _teardown_action(lab: Lab, args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Show a local plan unless the operator explicitly confirms the requested action."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("deploy", "resume", "teardown"))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("action", choices=("deploy", "resume", "teardown", "gateway-password"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--exclusive-lab", action="store_true")
@@ -2679,6 +2782,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Confirmed operations require explicit --exclusive-lab acceptance.")
         args.governance_pin = _load_governance_pin(args.governance_public_key, args.governance_key_sha256)
         lab = load_lab(_safe_output(args.config))
+        if args.action == "gateway-password":
+            _copy_gateway_password(lab)
+            return 0
         {"deploy": _deploy_action, "resume": _resume_action, "teardown": _teardown_action}[args.action](lab, args)
         return 0
     except (ValueError, OSError, RuntimeError, json.JSONDecodeError) as error:

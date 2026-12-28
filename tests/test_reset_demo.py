@@ -1,24 +1,35 @@
-"""Exercise reset boundaries using a disposable in-memory S3 adapter."""
+"""Exercise scoped Polaris reset behavior with in-memory catalog and S3 adapters."""
 
-import copy
+import json
 
 import pytest
 
 from scripts import reset_demo
 
 BUCKET = "inventory-test-store"
-PART = "part-00000-00000000-0000-4000-8000-000000000001-c000.snappy.parquet"
-LOG = "_delta_log/00000000000000000000.json"
+POLARIS_URI = "https://polaris.example.invalid:8181/api/catalog"
+RESET_ARGS = [
+    "--bucket",
+    BUCKET,
+    "--endpoint",
+    "https://s3.example.invalid:9000",
+    "--polaris-uri",
+    POLARIS_URI,
+    "--vault-url",
+    "https://demo-vault.vault.azure.net",
+]
+TABLE_LOCATIONS = {
+    (namespace, table): f"s3://{BUCKET}/iceberg/{namespace}/{table}" for namespace, table in reset_demo.TABLES
+}
 
 
 class FakeS3:
-    """Only implement operations the real reset helper is allowed to perform."""
+    """Implement only the read-only S3 calls used to verify reset scope."""
 
     def __init__(self, objects: dict[str, int] | None = None, versioning: str | None = None) -> None:
         self.objects = dict(objects or {})
         self.versioning = versioning
-        self.listed = []
-        self.mutations = []
+        self.listed: list[str] = []
 
     def get_bucket_versioning(self, *, Bucket: str) -> dict:  # pylint: disable=invalid-name
         """Return the configured bucket versioning state."""
@@ -26,109 +37,216 @@ class FakeS3:
         return {"Status": self.versioning} if self.versioning else {}
 
     def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int) -> dict:  # pylint: disable=invalid-name
-        """Return a complete listing of precisely the requested layer."""
+        """Return a complete listing of precisely the requested table path."""
         assert Bucket == BUCKET and MaxKeys == reset_demo.MAX_KEYS
         self.listed.append(Prefix)
         rows = [{"Key": key, "Size": size} for key, size in self.objects.items() if key.startswith(Prefix)]
         return {"Name": Bucket, "Prefix": Prefix, "Contents": rows, "KeyCount": len(rows), "IsTruncated": False}
 
-    def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:  # pylint: disable=invalid-name
-        """Delete only the specifically enumerated objects."""
-        assert Bucket == BUCKET and Delete["Quiet"] is False
-        keys = [row["Key"] for row in Delete["Objects"]]
-        self.mutations.append(("delete", keys))
-        for key in keys:
-            del self.objects[key]
-        return {"ResponseMetadata": {"HTTPStatusCode": 200}, "Deleted": [{"Key": key} for key in keys]}
 
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str) -> None:  # pylint: disable=invalid-name
-        """Create only an absent marker conditionally."""
-        assert Bucket == BUCKET and Body == b"" and IfNoneMatch == "*" and Key not in self.objects
-        self.mutations.append(("marker", Key))
-        self.objects[Key] = 0
+class FakeCatalog:
+    """Track only catalog table lookups and their explicitly requested purge operations."""
+
+    def __init__(
+        self,
+        client: FakeS3,
+        locations: dict[tuple[str, str], str] | None = None,
+        managed_objects: set[str] | None = None,
+    ) -> None:
+        self.client = client
+        self.locations = dict(locations or TABLE_LOCATIONS)
+        self.managed_objects = set(client.objects if managed_objects is None else managed_objects)
+        self.looked_up: list[tuple[str, str]] = []
+        self.dropped: list[tuple[str, str]] = []
+
+    def table_location(self, namespace: str, table: str) -> str | None:
+        """Return the configured table location."""
+        self.looked_up.append((namespace, table))
+        return self.locations.get((namespace, table))
+
+    def drop_table(self, namespace: str, table: str) -> None:
+        """Simulate Polaris deleting the registered table and its Iceberg objects."""
+        self.dropped.append((namespace, table))
+        self.locations.pop((namespace, table), None)
+        prefix = reset_demo._table_prefix(namespace, table)  # pylint: disable=protected-access
+        for key in list(self.client.objects):
+            if key in self.managed_objects and key.startswith(prefix):
+                del self.client.objects[key]
 
 
-def test_plan_never_constructs_an_s3_client(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
-    """The default plan must not authenticate, access S3 or modify data."""
+def _client(objects: dict[str, int] | None = None, versioning: str | None = None) -> tuple[FakeS3, FakeCatalog]:
+    s3 = FakeS3(objects, versioning)
+    return s3, FakeCatalog(s3)
+
+
+def test_plan_never_contacts_polaris_key_vault_or_s3(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The default plan validates target syntax locally without authenticating or listing."""
     monkeypatch.setattr(reset_demo.boto3, "client", lambda *_args, **_kwargs: pytest.fail("unexpected S3 access"))
-    assert reset_demo.main(["--bucket", BUCKET, "--endpoint", "https://s3.example.invalid:9000"]) == 0
-    assert "PLAN ONLY" in capsys.readouterr().out
+    monkeypatch.setattr(reset_demo, "_managed_identity_token", lambda: pytest.fail("unexpected Key Vault access"))
+    assert reset_demo.main(RESET_ARGS) == 0
+    output = capsys.readouterr().out
+    assert "PLAN ONLY" in output and "No Polaris, Key Vault or S3 calls" in output
+    assert "bronze.br_inventory_stock" in output and "gold.gd_fct_replenishment" in output
 
 
-def test_reset_deletes_only_known_layers_and_keeps_staging() -> None:
-    """All layers are inspected before deletion; unrelated prefixes are never listed or changed."""
+@pytest.mark.parametrize("flag", ["--con", "--confir"])
+def test_reset_rejects_abbreviated_confirmation(flag: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partial confirmation must stop before authentication."""
+    monkeypatch.setattr(reset_demo, "_managed_identity_token", lambda: pytest.fail("unexpected Key Vault access"))
+    with pytest.raises(SystemExit) as error:
+        reset_demo.main([*RESET_ARGS, flag])
+    assert error.value.code == 2
+
+
+def test_reset_purges_only_fixed_tables_and_preserves_v1_and_unknown_paths() -> None:
+    """Catalog purge is scoped to the five v2 tables; no bucket-root or legacy path is listed."""
     objects = {
-        f"bronze/br_inventory_stock/{LOG}": 300,
-        f"bronze/br_inventory_stock/{PART}": 400,
-        f"silver/sl_inventory/{LOG}": 200,
-        "gold/": 0,
+        "iceberg/bronze/br_inventory_stock/metadata/v1.metadata.json": 120,
+        "iceberg/silver/sl_inventory/data/part.parquet": 240,
+        "iceberg/gold/gd_agg_inventory_site/data/part.parquet": 360,
+        "bronze/br_inventory_stock/_delta_log/00000000000000000000.json": 40,
         "staging/input.csv": 20,
-        "gold-other/important.csv": 30,
+        "iceberg/gold/unlisted_table/data/unknown.parquet": 30,
+        "iceberg/misc/keep.txt": 10,
     }
-    client = FakeS3(objects)
-    assert reset_demo.reset(client, BUCKET) == {"bronze/": 2, "silver/": 1, "gold/": 0}
+    client, catalog = _client(objects)
+    counts = reset_demo.reset(client, BUCKET, catalog)
+    assert counts == {
+        "bronze.br_inventory_stock": 1,
+        "silver.audit_inventory_rejected": 0,
+        "silver.sl_inventory": 1,
+        "gold.gd_agg_inventory_site": 1,
+        "gold.gd_fct_replenishment": 0,
+    }
+    assert catalog.dropped == [key for key in reset_demo.TABLES if key in TABLE_LOCATIONS]
     assert client.objects == {
-        "bronze/": 0,
-        "silver/": 0,
-        "gold/": 0,
+        "bronze/br_inventory_stock/_delta_log/00000000000000000000.json": 40,
         "staging/input.csv": 20,
-        "gold-other/important.csv": 30,
+        "iceberg/gold/unlisted_table/data/unknown.parquet": 30,
+        "iceberg/misc/keep.txt": 10,
     }
-    assert client.listed == ["bronze/", "silver/", "gold/"] * 2
+    prefixes = {reset_demo._table_prefix(*table) for table in reset_demo.TABLES}  # pylint: disable=protected-access
+    assert set(client.listed) == prefixes
+    assert len(client.listed) == 2 * len(reset_demo.TABLES)
 
 
-@pytest.mark.parametrize("unknown", ["gold/unexpected.txt", "silver/sl_inventory/another.parquet", "gold/"])
-def test_unknown_data_or_nonempty_marker_blocks_all_mutations(unknown: str) -> None:
-    """A problem in any layer blocks deletions and marker creation in every layer."""
-    objects = {f"bronze/br_inventory_stock/{LOG}": 1, unknown: 9, "staging/input.csv": 3}
-    client = FakeS3(objects)
-    with pytest.raises(ValueError, match="Unknown"):
-        reset_demo.reset(client, BUCKET)
-    assert client.objects == objects and not client.mutations
+def test_missing_catalog_table_with_objects_is_treated_as_orphan() -> None:
+    """Unregistered files in a fixed table path are preserved and block all catalog deletion."""
+    client, catalog = _client({"iceberg/bronze/br_inventory_stock/data/orphan.parquet": 1})
+    catalog.locations.pop(("bronze", "br_inventory_stock"))
+    with pytest.raises(ValueError, match="Orphan objects"):
+        reset_demo.reset(client, BUCKET, catalog)
+    assert client.objects == {"iceberg/bronze/br_inventory_stock/data/orphan.parquet": 1}
+    assert not catalog.dropped
+
+
+def test_catalog_location_mismatch_blocks_every_drop() -> None:
+    """A table whose registered location escaped its fixed namespace path is never purged."""
+    client, catalog = _client({"iceberg/bronze/br_inventory_stock/data/part.parquet": 1})
+    catalog.locations[("bronze", "br_inventory_stock")] = f"s3://{BUCKET}/iceberg/other/table"
+    with pytest.raises(ValueError, match="outside its fixed v2 table path"):
+        reset_demo.reset(client, BUCKET, catalog)
+    assert not catalog.dropped and client.objects
+
+
+def test_reset_blocks_replay_when_catalog_entry_remains(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty S3 paths alone do not establish that the catalog is ready for replay."""
+    client, catalog = _client()
+    monkeypatch.setattr(catalog, "drop_table", lambda *_args: None)
+    monkeypatch.setattr(reset_demo, "PURGE_TIMEOUT_SECONDS", 0)
+    with pytest.raises(RuntimeError, match=r"bronze\.br_inventory_stock:catalog"):
+        reset_demo.reset(client, BUCKET, catalog)
+
+
+def test_unmanaged_object_under_table_path_is_not_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Polaris purge leaves unreferenced objects alone, and reset reports the incomplete cleanup."""
+    unknown = "iceberg/bronze/br_inventory_stock/notes/unmanaged.txt"
+    client = FakeS3({unknown: 1})
+    catalog = FakeCatalog(client, managed_objects=set())
+    monkeypatch.setattr(reset_demo, "PURGE_TIMEOUT_SECONDS", 0)
+    with pytest.raises(RuntimeError, match="did not clear"):
+        reset_demo.reset(client, BUCKET, catalog)
+    assert unknown in client.objects
 
 
 @pytest.mark.parametrize("status", ["Enabled", "Suspended"])
 def test_versioned_bucket_is_never_reset(status: str) -> None:
-    """Deleting current versions is not equivalent to clearing a versioned bucket."""
-    client = FakeS3({f"bronze/br_inventory_stock/{LOG}": 1}, versioning=status)
+    """A versioned bucket fails before any Polaris or object-listing calls."""
+    client, catalog = _client(versioning=status)
     with pytest.raises(ValueError, match="versioning"):
-        reset_demo.reset(client, BUCKET)
-    assert not client.listed and not client.mutations
+        reset_demo.reset(client, BUCKET, catalog)
+    assert not client.listed and not catalog.looked_up and not catalog.dropped
 
 
-def test_incomplete_listing_blocks_all_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A malformed or incomplete page is not treated as an empty layer."""
-    client = FakeS3({f"bronze/br_inventory_stock/{LOG}": 1})
+def test_incomplete_listing_blocks_all_catalog_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truncated or malformed object listing cannot be treated as an empty table path."""
+    client, catalog = _client({"iceberg/bronze/br_inventory_stock/data/part.parquet": 1})
     original = client.list_objects_v2
 
     def incomplete(**kwargs: object) -> dict:
         result = original(**kwargs)
-        if kwargs["Prefix"] == "gold/":
+        if kwargs["Prefix"] == "iceberg/gold/gd_fct_replenishment/":
             result["IsTruncated"] = True
         return result
 
     monkeypatch.setattr(client, "list_objects_v2", incomplete)
-    before = copy.deepcopy(client.objects)
     with pytest.raises(ValueError, match="continuation"):
-        reset_demo.reset(client, BUCKET)
-    assert client.objects == before and not client.mutations
+        reset_demo.reset(client, BUCKET, catalog)
+    assert not catalog.dropped
 
 
-def test_s3_partial_delete_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HTTP 200 with S3 Errors still fails and prevents marker creation."""
-    client = FakeS3({f"bronze/br_inventory_stock/{LOG}": 1})
-    monkeypatch.setattr(
-        client,
-        "delete_objects",
-        lambda **_kwargs: {
-            "ResponseMetadata": {"HTTPStatusCode": 200},
-            "Deleted": [],
-            "Errors": [{"Code": "AccessDenied"}],
-        },
+def test_polaris_drop_requests_purge_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reset sends the explicit REST purge flag and required realm header."""
+    requests: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+    def fake_request(
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        body: bytes | None = None,
+        **_kwargs: object,
+    ) -> tuple[int, bytes]:
+        requests.append((url, method, headers, body))
+        if method == "POST":
+            return 200, b'{"access_token":"opaque-token"}'
+        return 204, b""
+
+    monkeypatch.setattr(reset_demo, "_json_request", fake_request)
+    client = reset_demo.PolarisResetClient(
+        POLARIS_URI,
+        {"realm": "INVENTORY", "client_id": "root-client", "client_secret": "secret"},
+        None,
     )
-    with pytest.raises(RuntimeError, match="acknowledge"):
-        reset_demo.reset(client, BUCKET)
-    assert not client.mutations
+    client.drop_table("bronze", "br_inventory_stock")
+    oauth_url, oauth_method, oauth_headers, oauth_body = requests[0]
+    drop_url, drop_method, drop_headers, _ = requests[1]
+    assert oauth_url.endswith("/v1/oauth/tokens") and oauth_method == "POST"
+    assert oauth_headers["Polaris-Realm"] == "INVENTORY"
+    assert oauth_headers["Authorization"].startswith("Basic ")
+    assert b"PRINCIPAL_ROLE%3AALL" in (oauth_body or b"")
+    assert drop_url.endswith("/v1/inventory_v2/namespaces/bronze/tables/br_inventory_stock?purgeRequested=true")
+    assert drop_method == "DELETE"
+    assert drop_headers["Polaris-Realm"] == "INVENTORY"
+    assert drop_headers["Authorization"] == "Bearer opaque-token"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "http://polaris.example.invalid:8181/api/catalog",
+        "https://Polaris.example.invalid:8181/api/catalog",
+        "https://user:pass@polaris.example.invalid:8181/api/catalog",
+        "https://polaris.example.invalid:8181/api/catalog/",
+        "https://polaris.example.invalid:8181/api/catalog?token=x",
+        "https://polaris.example.invalid:9999/api/catalog",
+    ],
+)
+def test_rejects_unsafe_polaris_uri(uri: str) -> None:
+    """Only the fixed private HTTPS catalog endpoint is accepted."""
+    with pytest.raises(ValueError):
+        reset_demo.validate_polaris_uri(uri)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +259,65 @@ def test_s3_partial_delete_is_not_success(monkeypatch: pytest.MonkeyPatch) -> No
         "https://s3.example.invalid:99999",
     ],
 )
-def test_rejects_unsafe_endpoint_without_access(endpoint: str) -> None:
+def test_rejects_unsafe_s3_endpoint_without_access(endpoint: str) -> None:
     """Only unambiguous HTTPS hostnames with no URL credentials or paths are accepted."""
     with pytest.raises(ValueError):
         reset_demo.validate_target(BUCKET, endpoint, "us-east-1")
+
+
+def test_root_secret_shape_rejects_extra_or_missing_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The root identity is accepted only in the documented, exact JSON shape."""
+    monkeypatch.setattr(
+        reset_demo,
+        "_vault_secret",
+        lambda *_args: json.dumps({"realm": "INVENTORY", "client_id": "id", "client_secret": "secret", "extra": "x"}),
+    )
+    monkeypatch.setattr(reset_demo, "_managed_identity_token", lambda: "token")
+    with pytest.raises(ValueError, match="unexpected shape"):
+        reset_demo._root_credentials("https://demo-vault.vault.azure.net")  # pylint: disable=protected-access
+
+
+def test_reset_credentials_shape_rejects_extra_or_missing_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The S3 reset identity is accepted only in the documented, exact JSON shape."""
+    monkeypatch.setattr(
+        reset_demo,
+        "_vault_secret",
+        lambda *_args: json.dumps({"access_key": "id", "secret_key": "secret", "extra": "x"}),
+    )
+    monkeypatch.setattr(reset_demo, "_managed_identity_token", lambda: "token")
+    with pytest.raises(ValueError, match="unexpected shape"):
+        reset_demo._reset_credentials("https://demo-vault.vault.azure.net")  # pylint: disable=protected-access
+
+
+def test_confirmed_reset_uses_vault_reset_identity(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A confirmed reset passes the provisioned S3 identity to Boto3 without printing it."""
+    root_secret = json.dumps({"realm": "INVENTORY", "client_id": "root-id", "client_secret": "root-secret"})
+    reset_secret = json.dumps({"access_key": "reset-id", "secret_key": "reset-secret"})
+    secrets = {
+        reset_demo.POLARIS_ROOT_SECRET: root_secret,
+        reset_demo.S3_RESET_SECRET: reset_secret,
+    }
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    monkeypatch.setattr(reset_demo, "_managed_identity_token", lambda: "vault-token")
+    monkeypatch.setattr(reset_demo, "_vault_secret", lambda _url, name, _token: secrets[name])
+    monkeypatch.setattr(reset_demo, "PolarisResetClient", lambda *_args: object())
+
+    def fake_s3_client(service_name: str, **kwargs: object) -> object:
+        calls.append((service_name, kwargs))
+        return object()
+
+    monkeypatch.setattr(reset_demo.boto3, "client", fake_s3_client)
+    monkeypatch.setattr(reset_demo, "reset", lambda *_args: {"bronze.br_inventory_stock": 0})
+
+    assert reset_demo.main([*RESET_ARGS, "--confirm"]) == 0
+
+    assert len(calls) == 1
+    service_name, kwargs = calls[0]
+    assert service_name == "s3"
+    assert kwargs["aws_access_key_id"] == "reset-id"
+    assert kwargs["aws_secret_access_key"] == "reset-secret"
+    output = capsys.readouterr().out
+    assert "reset-id" not in output and "reset-secret" not in output

@@ -1,4 +1,4 @@
-"""Real notebook cells + actual local Delta-rs; SQLite/CSV adapters are NOT Spark or S3 evidence."""
+"""Real notebook cells + real local PyIceberg; SQLite/CSV/SqlCatalog adapters are NOT Spark, Polaris or S3 evidence."""
 
 # Independent physical-schema assertions intentionally repeat public contract fields.
 # pylint: disable=duplicate-code
@@ -6,16 +6,14 @@
 from collections import Counter
 from datetime import date, datetime
 import json
-from types import SimpleNamespace
 from uuid import uuid4
 
-from deltalake import DeltaTable
-from deltalake.exceptions import DeltaError
 import pyarrow as pa
+from pyiceberg.exceptions import CommitFailedException, TableAlreadyExistsError
 import pytest
 
 from . import support
-from .support import RECORDING, Frame, execute
+from .support import RECORDING, Frame, execute, run_setup
 
 
 def _pristine(exports: dict[str, list[dict]]) -> None:
@@ -23,12 +21,16 @@ def _pristine(exports: dict[str, list[dict]]) -> None:
         rows.pop()  # Remove only the deliberately appended duplicate or malformed row.
 
 
-def _physical_tables(namespace: dict) -> dict[str, DeltaTable]:
-    return {name: DeltaTable(namespace["local_output"].joinpath(*name.split("/"))) for name in namespace["STAGES"]}
+def _physical_tables(namespace: dict) -> dict:
+    return {name: namespace["local_catalog"].load_table(tuple(name.split("/"))) for name in namespace["STAGES"]}
 
 
-def test_fixed_outcome_and_real_retention(make_run) -> None:
-    """Independent expected counts/rule plus real five-table persistence and unchanged source bytes."""
+def _rows(table) -> pa.Table:
+    return table.scan().to_arrow()
+
+
+def test_fixed_outcome_and_real_retention(make_run) -> None:  # pylint: disable=too-many-locals,too-many-statements
+    """Independent expected counts/rule plus two real Iceberg commits per table and unchanged source bytes."""
     namespace = make_run()
     source_before = {path.name: path.read_bytes() for path in namespace["raw_folder"].iterdir()}
     execute(namespace, *RECORDING)
@@ -44,17 +46,25 @@ def test_fixed_outcome_and_real_retention(make_run) -> None:
     assert json.loads(namespace["exits"][0]) == receipt and len(namespace["exits"]) == 1
     assert receipt["platform_job_id"] is None and receipt["execution_id"] == namespace["EXECUTION_ID"]
     assert receipt["run_uri"] == "s3://inventory-test-store"
+    assert receipt["catalog"] == {
+        "uri": "https://polaris.local.test:8181/api/catalog",
+        "warehouse": "inventory_v2",
+        "iceberg_root": namespace["local_iceberg_root"],
+    }
+    assert receipt["catalog_tables_before"] == 0
+    assert receipt["catalog_tables_after"] == sorted(name.replace("/", ".") for name in namespace["STAGES"])
     assert receipt["source_uri"] == (
         f"abfss://{namespace['WORKSPACE_ID']}@onelake.dfs.fabric.microsoft.com/"
         f"{namespace['LAKEHOUSE_ID']}/Files/staging"
     )
     assert receipt["verified_final_output"]["proposed_units"] == 373
+    assert receipt["verified_final_output"]["identifier"] == "gold.gd_fct_replenishment"
     assert len(receipt["source_files"]) == 2 and [file["rows"] for file in receipt["source_files"]] == [73, 73]
     assert {file["uri"] for file in receipt["source_files"]} == {
         f"{receipt['source_uri']}/inventory_stock_20260901_000000_{index:03d}.csv" for index in (1, 2)
     }
     actual = _physical_tables(namespace)
-    bronze = actual["bronze/br_inventory_stock"].to_pyarrow_table()
+    bronze = _rows(actual["bronze/br_inventory_stock"])
     raw_names = namespace["RAW_SCHEMA"].names
     assert Counter(tuple(row[name] for name in raw_names) for row in bronze.to_pylist()) == Counter(
         tuple(row[name] for name in raw_names) for row in namespace["raw_data"].to_pylist()
@@ -63,10 +73,10 @@ def test_fixed_outcome_and_real_retention(make_run) -> None:
         row["_source_system"] == "inventory" and row["_execution_id"] == receipt["execution_id"]
         for row in bronze.to_pylist()
     )
-    rejected = actual["silver/audit_inventory_rejected"].to_pyarrow_table().to_pylist()
+    rejected = _rows(actual["silver/audit_inventory_rejected"]).to_pylist()
     assert len(rejected) == 1 and rejected[0]["on_hand_units"] == "not-a-quantity"
     assert rejected[0]["rejection_reason"] == "invalid_quantity"
-    proposals = actual["gold/gd_fct_replenishment"].to_pyarrow_table().to_pylist()
+    proposals = _rows(actual["gold/gd_fct_replenishment"]).to_pylist()
     assert sum(row["suggested_units"] for row in proposals) == 373
     hand_check = next(row for row in proposals if (row["site_id"], row["product_id"]) == (1, 1))
     assert (
@@ -76,28 +86,48 @@ def test_fixed_outcome_and_real_retention(make_run) -> None:
         hand_check["suggested_units"],
     ) == (10, 20, 50, 40)
     assert source_before == {path.name: path.read_bytes() for path in namespace["raw_folder"].iterdir()}
+    root = namespace["local_iceberg_root"]
+    assert namespace["iceberg_catalog"].catalog is not namespace["verification_catalog"].catalog
     for name, table in actual.items():
-        assert table.version() == receipt["stages"][name]["version"] == 0
-        assert table.to_pyarrow_table().schema.equals(namespace["STAGES"][name][0])
-        commit = table.history(1)[0]
         facts = receipt["stages"][name]
-        assert facts["uri"] == f"s3://inventory-test-store/{name}"
-        assert commit["parent_uri"] == (
-            f"s3://inventory-test-store/{namespace['STAGES'][name][2]}"
-            if namespace["STAGES"][name][2]
-            else receipt["source_uri"]
-        )
+        snapshot = table.current_snapshot()
+        initial = table.metadata.snapshots[0]
+        parent = namespace["STAGES"][name][2]
+        assert len(table.metadata.snapshots) == 2 and table.metadata.format_version == 2
+        assert initial.snapshot_id == facts["initial_commit"]["snapshot"]["snapshot_id"]
+        assert initial.parent_snapshot_id is None and initial.sequence_number == 1
+        assert snapshot.snapshot_id == facts["snapshot_id"] and snapshot.parent_snapshot_id == initial.snapshot_id
+        assert snapshot.sequence_number == facts["sequence_number"] == 2
+        assert table.properties["commit.retry.num-retries"] == "0"
+        assert _rows(table).schema.equals(namespace["STAGES"][name][0])
+        assert table.location() == facts["uri"] == f"{root}/{name}"
+        assert table.metadata_location == facts["metadata_location"]
+        summary = snapshot.summary.additional_properties
+        initial_summary = initial.summary.additional_properties
+        assert summary["parent_uri"] == (f"{root}/{parent}" if parent else receipt["source_uri"])
+        assert summary["parent_stage_snapshot_id"] == (str(receipt["stages"][parent]["snapshot_id"]) if parent else "")
+        assert summary["table_identifier"] == facts["identifier"] == name.replace("/", ".")
         assert receipt["execution_id"] not in facts["uri"]
-        assert all(commit[key] == value for key, value in facts["commit"].items())
-        assert int(datetime.fromisoformat(commit["write_started_at"]).timestamp() * 1000) <= commit["timestamp"]
-        assert commit["timestamp"] <= int(datetime.fromisoformat(facts["write_completed_at"]).timestamp() * 1000)
-    writes = [uri for action, uri in namespace["calls"] if action == "write"]
-    assert len(writes) == 5 and set(writes) == {facts["uri"] for facts in receipt["stages"].values()}
+        initial_commit = facts["initial_commit"]
+        commit = facts["commit"]
+        assert all(initial_summary[key] == value for key, value in initial_commit["metadata"].items())
+        assert initial_summary["total-records"] == "0"
+        assert initial.timestamp_ms == initial_commit["snapshot"]["timestamp"]
+        assert all(summary[key] == value for key, value in commit["metadata"].items())
+        assert snapshot.timestamp_ms == commit["snapshot"]["timestamp"]
+        assert commit["snapshot"]["operation"] == "append"
+        assert (
+            int(datetime.fromisoformat(commit["metadata"]["write_started_at"]).timestamp() * 1000)
+            <= snapshot.timestamp_ms
+        )
+        assert snapshot.timestamp_ms <= int(datetime.fromisoformat(facts["write_completed_at"]).timestamp() * 1000)
+    writes = [identifier for action, identifier in namespace["calls"] if action == "write"]
+    assert sorted(writes) == sorted(facts["identifier"] for facts in receipt["stages"].values())
 
 
 @pytest.mark.parametrize("suffix", ["?transport_context=example", "#fragment", "?transport_context=example#fragment"])
 def test_transport_metadata_does_not_enter_provenance(make_run, suffix: str) -> None:
-    """Fabric transport tails must not change logical provenance or be persisted in the Delta layers."""
+    """Fabric transport tails must not change logical provenance or be persisted in Iceberg layers."""
     namespace = make_run()
     collect = namespace["bounded_rows"]
 
@@ -112,7 +142,7 @@ def test_transport_metadata_does_not_enter_provenance(make_run, suffix: str) -> 
     expected_sources = {item["uri"] for item in namespace["source_files"]}
     physical = _physical_tables(namespace)
     for name in ("bronze/br_inventory_stock", "silver/audit_inventory_rejected"):
-        sources = physical[name].to_pyarrow_table().column("_source_file").to_pylist()
+        sources = _rows(physical[name]).column("_source_file").to_pylist()
         assert sources and set(sources) <= expected_sources
         assert all("?" not in source and "#" not in source for source in sources)
     assert namespace["receipt"]["counts"]["raw"] == 146
@@ -195,8 +225,9 @@ def test_missing_pairs_block_gold(make_run) -> None:
     with pytest.raises(ValueError, match="complete 144-pair"):
         execute(namespace, *RECORDING)
     assert not namespace["exits"] and "receipt" not in namespace
-    assert (namespace["local_output"] / "bronze" / "br_inventory_stock" / "_delta_log").exists()
-    assert not (namespace["local_output"] / "gold").exists()
+    assert (namespace["local_output"] / "iceberg" / "bronze" / "br_inventory_stock" / "metadata").exists()
+    assert not (namespace["local_output"] / "iceberg" / "gold").exists()
+    assert namespace["local_catalog"].list_tables("silver") == [("silver", "audit_inventory_rejected")]
 
 
 @pytest.mark.parametrize(
@@ -240,7 +271,7 @@ def test_invalid_domain_and_labels_block_gold(make_run, problem: str, message: s
     namespace = make_run(change)
     with pytest.raises(ValueError, match=message):
         execute(namespace, *RECORDING)
-    assert not namespace["exits"] and not (namespace["local_output"] / "gold").exists()
+    assert not namespace["exits"] and not (namespace["local_output"] / "iceberg" / "gold").exists()
 
 
 def test_normalized_equivalence_not_arbitrary_dedup(make_run) -> None:
@@ -544,28 +575,34 @@ def test_detail_reconciliation_checks_zero_unit_proposal(make_run) -> None:
     assert not namespace["exits"] and "receipt" not in namespace
 
 
-@pytest.mark.parametrize("fault", ["row", "schema", "version", "metadata"])
+@pytest.mark.parametrize("fault", ["row", "schema", "snapshots", "parent", "metadata", "location", "retries"])
 def test_readback_mismatch_blocks_next_layer(make_run, fault: str) -> None:
-    """Actual helper validation sees altered persisted rows/schema/version/metadata before Silver processing."""
+    """Actual helper validation sees altered rows/schema/snapshots/metadata/location before Silver processing."""
     namespace = make_run()
     read_stage = namespace["read_stage"]
 
-    def mismatch(name: str) -> tuple:
-        actual, version, commit = read_stage(name)
+    def mismatch(name: str, catalog=None) -> tuple:
+        actual, facts = read_stage(name, catalog)
         if fault == "row":
             actual = actual.slice(0, actual.num_rows - 1)
         elif fault == "schema":
             actual = actual.rename_columns(["wrong_name"] + actual.column_names[1:])
-        elif fault == "version":
-            version = 1
+        elif fault == "snapshots":
+            facts = facts | {"snapshot_count": 2}
+        elif fault == "parent":
+            facts = facts | {"parent_snapshot_id": 1}
+        elif fault == "metadata":
+            facts = facts | {"summary": facts["summary"] | {"execution_id": "wrong"}}
+        elif fault == "location":
+            facts = facts | {"location": facts["location"] + "-other"}
         else:
-            commit = commit | {"execution_id": "wrong"}
-        return actual, version, commit
+            facts = facts | {"properties": {}}
+        return actual, facts
 
     namespace["read_stage"] = mismatch
     with pytest.raises(ValueError, match="Persisted|immutable"):
         execute(namespace, *RECORDING)
-    assert not namespace["exits"] and not (namespace["local_output"] / "silver").exists()
+    assert not namespace["exits"] and not (namespace["local_output"] / "iceberg" / "silver").exists()
 
 
 def test_final_reread_detects_change(make_run) -> None:
@@ -574,11 +611,11 @@ def test_final_reread_detects_change(make_run) -> None:
     execute(namespace, "raw", "bronze", "silver", "gold")
     read_stage = namespace["read_stage"]
 
-    def altered(name: str) -> tuple:
-        table, version, commit = read_stage(name)
+    def altered(name: str, catalog=None) -> tuple:
+        table, facts = read_stage(name, catalog)
         if name == "gold/gd_fct_replenishment":
             table = table.slice(0, 1)
-        return table, version, commit
+        return table, facts
 
     namespace["read_stage"] = altered
     with pytest.raises(ValueError, match="typed rows/count"):
@@ -642,71 +679,72 @@ def test_csv_parser_difference_is_not_silent(make_run) -> None:
     assert not [call for call in namespace["calls"] if call[0] == "write"]
 
 
-def test_output_listing_matches_physical_files(make_run) -> None:
-    """Empty-before and nonempty-after labels come from real Delta filesystem listing calls."""
+def test_receipt_records_polaris_commits(make_run) -> None:
+    """Write proof: per table, the snapshot ID, row count and metadata location the catalog returned."""
     namespace = make_run()
     execute(namespace, *RECORDING)
-    assert namespace["before_objects"] == []
-    listed_files = {row["path"] for row in namespace["after_objects"] if row["kind"] == "File"}
-    physical = {
-        path.relative_to(namespace["local_output"]).as_posix()
-        for path in namespace["local_output"].rglob("*")
-        if path.is_file()
-    }
-    assert listed_files == physical
-    assert len([call for call in namespace["calls"] if call[0] == "list"]) == 2
-    assert namespace["receipt"]["listed_entries_after"] == len(namespace["after_objects"])
+    commits = namespace["receipt"]["polaris_commits"]
+    assert list(commits) == [name.replace("/", ".") for name in namespace["STAGES"]]
+    for name, table in _physical_tables(namespace).items():
+        stage = namespace["receipt"]["stages"][name]
+        assert commits[name.replace("/", ".")] == {
+            "snapshot_id": table.current_snapshot().snapshot_id,
+            "row_count": len(_rows(table)),
+            "metadata_location": table.metadata_location,
+            "committed_at": stage["write_completed_at"],
+        }
+    assert json.loads(namespace["exits"][0])["polaris_commits"] == commits
 
 
-@pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("new_execution", [False, True])
-def test_used_prefix_refused_without_overwrite(make_run, partial: bool, new_execution: bool) -> None:
-    """A previous complete run or arbitrary orphan is listed and refused before the source is read."""
+def test_used_catalog_refused_without_overwrite(make_run, new_execution: bool) -> None:
+    """Tables from a previous run are found through Polaris alone and refused before the source is read."""
     namespace = make_run()
     output = namespace["local_output"]
-    if partial:
-        (output / "bronze").mkdir(parents=True)
-        (output / "bronze" / "orphan.parquet").write_bytes(b"partial")
-    else:
-        execute(namespace, *RECORDING)
+    execute(namespace, *RECORDING)
     before = {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
     if new_execution:
         namespace["EXECUTION_ID"] = str(uuid4())
-        execute(namespace, "setup")
+        run_setup(namespace)
     namespace["calls"].clear()
-    with pytest.raises(FileExistsError, match=r"docs/setup\.md for a scoped reset"):
+    del namespace["raw_data"]
+    with pytest.raises(FileExistsError, match=r"Polaris bronze, silver or gold namespaces; see docs/setup\.md"):
         execute(namespace, "raw")
-    assert namespace["calls"] == [("list", namespace["run_uri"])]
+    assert namespace["calls"] == [] and "raw_data" not in namespace
     assert before == {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
 
 
-def test_layer_listing_never_visits_old_history_or_sibling_prefixes(make_run) -> None:
-    """Real local Delta selectors exclude raw/history, adjacent prefix names and unrelated output objects."""
+def test_catalog_table_refused_even_with_empty_prefix(make_run) -> None:
+    """A table registered in a layer namespace blocks the run, even when its data lives outside iceberg/."""
+    namespace = make_run()
+    catalog = namespace["local_catalog"]
+    catalog.create_namespace("gold")
+    elsewhere = namespace["local_output"].parent / "elsewhere"
+    catalog.create_table(
+        ("gold", "unrelated"), schema=pa.schema([pa.field("n", pa.int64(), False)]), location=elsewhere.as_posix()
+    )
+    with pytest.raises(FileExistsError, match="already has tables in the Polaris"):
+        execute(namespace, "raw")
+    assert "raw_data" not in namespace and not any(action == "write" for action, _ in namespace["calls"])
+
+
+def test_run_never_touches_sibling_prefixes(make_run) -> None:
+    """Without any S3 listing, objects outside the five table roots stay untouched and do not block the run."""
     namespace = make_run()
     output = namespace["local_output"]
-    arrow = namespace["arrow_fs"]
-    prefixes = []
-
-    def selector(base_dir: str, **kwargs):
-        assert kwargs == {"recursive": True, "allow_not_found": True}
-        assert base_dir in ("bronze/", "silver/", "gold/"), "Never list the bucket root or a source/history prefix."
-        prefixes.append(base_dir)
-        return arrow.FileSelector(base_dir, **kwargs)
-
-    namespace["arrow_fs"] = SimpleNamespace(PyFileSystem=arrow.PyFileSystem, FileSelector=selector)
     sentinels = (
         "staging/inventory_stock_20260901_000000_001.csv",
         "staging/inventory_stock_20260901_000000_002.csv",
-        "outputs/bronze/br_inventory_stock/_delta_log/00000000000000000000.json",
-        "outputs/replenishment/medallion/runs/old/gold/keep",
+        "bronze/br_inventory_stock/_delta_log/00000000000000000000.json",
+        "silver/keep",
+        "gold/keep",
+        "iceberg/keep",
+        "iceberg/bronze-other/keep",
+        "iceberg/silver-other/keep",
+        "iceberg/gold-other/keep",
+        "iceberg/platinum/keep",
+        "iceberg-other/bronze/keep",
         "outputs/replenishment/runs/old/keep",
-        "replenishment/medallion/runs/old/gold/keep",
-        "replenishment/runs/old/keep",
-        "bronze-other/keep",
-        "silver-other/keep",
-        "gold-other/keep",
-        "inputs/keep",
-        "probe/keep",
         "keep",
     )
     for name in sentinels:
@@ -714,41 +752,59 @@ def test_layer_listing_never_visits_old_history_or_sibling_prefixes(make_run) ->
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"untouched")
     execute(namespace, *RECORDING)
-    assert namespace["before_objects"] == []
-    assert prefixes == ["bronze/", "silver/", "gold/"] * 2
+    assert namespace["receipt"]["catalog_tables_before"] == 0
     assert namespace["receipt"]["verified_final_output"]["proposed_units"] == 373
-    assert all(row["path"].split("/")[0] in ("bronze", "silver", "gold") for row in namespace["after_objects"])
     assert all(output.joinpath(*name.split("/")).read_bytes() == b"untouched" for name in sentinels)
 
 
 def test_listing_failure_is_not_empty(make_run) -> None:
-    """Permission and transport failures propagate without a success-shaped empty-list fallback."""
+    """Catalog permission and transport failures propagate without a success-shaped empty-list fallback."""
     namespace = make_run()
 
     def denied(*_args, **_kwargs):
         raise PermissionError("Disposable local denied listing")
 
-    namespace["DeltaStorageHandler"] = denied
+    namespace["local_catalog"].list_namespaces = denied
     with pytest.raises(PermissionError):
         execute(namespace, *RECORDING)
     assert not namespace["exits"] and not [call for call in namespace["calls"] if call[0] == "write"]
 
 
-def test_real_delta_mode_error_is_second_guard(make_run) -> None:
-    """Bypass only the initial root guard; actual Delta-rs must still forbid an existing table commit."""
+def test_existing_table_create_is_second_guard(make_run) -> None:
+    """Bypass only the initial guard; the real catalog must still refuse to re-create an existing table."""
     namespace = make_run()
     execute(namespace, "raw", "bronze")
-    before = (
-        namespace["local_output"] / "bronze" / "br_inventory_stock" / "_delta_log" / "00000000000000000000.json"
-    ).read_bytes()
-    with pytest.raises(DeltaError, match="already exists"):
+    catalog = namespace["local_catalog"]
+    before = catalog.load_table(("bronze", "br_inventory_stock"))
+    with pytest.raises((CommitFailedException, TableAlreadyExistsError), match="already exists"):
         execute(namespace, "bronze")
-    assert (
-        before
-        == (
-            namespace["local_output"] / "bronze" / "br_inventory_stock" / "_delta_log" / "00000000000000000000.json"
-        ).read_bytes()
-    )
+    after = catalog.load_table(("bronze", "br_inventory_stock"))
+    assert after.metadata_location == before.metadata_location
+    assert [snapshot.snapshot_id for snapshot in after.metadata.snapshots] == [
+        snapshot.snapshot_id for snapshot in before.metadata.snapshots
+    ]
+
+
+def test_stale_catalog_commit_is_rejected_without_exposing_rows(make_run) -> None:
+    """A competing stale writer cannot publish data after the first writer advances the snapshot."""
+    namespace = make_run()
+    execute(namespace, "raw", "bronze")
+    identifier = ("bronze", "br_inventory_stock")
+    writer_table = namespace["local_catalog"].load_table(identifier)
+    stale_table = namespace["local_catalogs"][1].load_table(identifier)
+    schema = namespace["STAGES"]["bronze/br_inventory_stock"][0]
+    visible = _rows(writer_table).slice(0, 1).to_pylist()[0]
+    committed = visible | {"_batch_id": "committed-competing-update"}
+    rejected = visible | {"_batch_id": "rejected-stale-update"}
+
+    writer_table.append(pa.Table.from_pylist([committed], schema=schema))
+    with pytest.raises(CommitFailedException):
+        stale_table.append(pa.Table.from_pylist([rejected], schema=schema))
+
+    refreshed = namespace["local_catalogs"][1].load_table(identifier)
+    rows = _rows(refreshed).to_pylist()
+    assert any(row["_batch_id"] == "committed-competing-update" for row in rows)
+    assert not any(row["_batch_id"] == "rejected-stale-update" for row in rows)
 
 
 def test_output_schemas_are_independently_specified(helpers: dict) -> None:

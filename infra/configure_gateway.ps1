@@ -2,11 +2,14 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $DestinationIp,
     [ValidateSet('strict', 'allow-existing')]
-    [string] $InboundReview = 'strict'
+    [string] $InboundReview = 'strict',
+    [ValidateSet(9000, 8181)]
+    [int] $ListenPort = 9000
 )
 
 $ErrorActionPreference = 'Stop'
-$ruleName = 'inventory-private-s3-forwarder'
+$ruleName = if ($ListenPort -eq 9000) { 'inventory-private-s3-forwarder' } else { 'inventory-private-polaris-forwarder' }
+$ruleDisplayName = if ($ListenPort -eq 9000) { 'Inventory private S3 forwarding' } else { 'Inventory private Polaris forwarding' }
 
 function Test-SingleValue($Value, [string[]] $Expected) {
     $values = @($Value)
@@ -45,7 +48,7 @@ function Get-RuleFilter($Command, $Rule) {
 
 function Assert-ExpectedFirewallRule($Rule) {
     Assert-Fields $Rule @{
-        DisplayName = 'Inventory private S3 forwarding'; Group = '*'
+        DisplayName = $ruleDisplayName; Group = '*'
         Enabled = 'True'; Profile = 'Any'; Platform = '*'; Direction = 'Inbound'; Action = 'Allow'
         EdgeTraversalPolicy = 'Block'; LooseSourceMapping = 'False'; LocalOnlyMapping = 'False'; Owner = '*'
     }
@@ -68,7 +71,7 @@ function Assert-ExpectedFirewallRule($Rule) {
     $security = Get-RuleFilter 'Get-NetFirewallSecurityFilter' $Rule
 
     Assert-Fields $port @{
-        Protocol = @('TCP', '6'); LocalPort = '9000'; RemotePort = '*'; IcmpType = '*'; DynamicTarget = '*'
+        Protocol = @('TCP', '6'); LocalPort = [string] $ListenPort; RemotePort = '*'; IcmpType = '*'; DynamicTarget = '*'
     }
     Assert-Fields $address @{ LocalAddress = '*' }
     Assert-Fields $app @{ Program = '*'; Package = '*' }
@@ -196,7 +199,7 @@ function Test-PortOverlap($Ports) {
             $start = [long] $Matches[1]
             $end = if ($Matches[2]) { [long] $Matches[2] } else { $start }
             if ($start -gt $end -or $end -gt 65535) { return $true }
-            if ($start -le 9000 -and $end -ge 9000) { return $true }
+            if ($start -le $ListenPort -and $end -ge $ListenPort) { return $true }
         } else {
             return $true
         }
@@ -270,13 +273,13 @@ function Assert-ForwarderListener {
     for ($i = 0; $i -lt 5; $i++) {
         $listeners = @(Get-NetTCPConnection -State Listen)
         $matching = @($listeners | Where-Object {
-            $_.LocalAddress -eq '0.0.0.0' -and $_.LocalPort -eq 9000 -and
+            $_.LocalAddress -eq '0.0.0.0' -and $_.LocalPort -eq $ListenPort -and
             $_.State -eq 'Listen' -and $_.OwningProcess -eq $service.ProcessId
         })
         if ($matching.Count -eq 1) { return }
         if ($i -lt 4) { Start-Sleep -Seconds 2 }
     }
-    throw 'The IP Helper host process has no verified wildcard TCP listener on port 9000.'
+    throw "The IP Helper host process has no verified wildcard TCP listener on port $ListenPort."
 }
 
 function Get-ForwardingRules {
@@ -289,14 +292,14 @@ function Get-ForwardingRules {
 
 function Test-ForwardingRule {
     $existing = @(Get-ForwardingRules)
-    $forwarder = @($existing | Where-Object { $_ -match '^\s*\S+\s+9000\s+\S+\s+\S+\s*$' })
+    $forwarder = @($existing | Where-Object { $_ -match "^\s*\S+\s+$ListenPort\s+\S+\s+\S+\s*$" })
     if ($forwarder.Count -gt 1) {
-        throw 'Multiple forwarding rules already listen on port 9000.'
+        throw "Multiple forwarding rules already listen on port $ListenPort."
     }
     if ($forwarder.Count -eq 1) {
-        $expected = '^\s*0\.0\.0\.0\s+9000\s+' + [regex]::Escape($DestinationIp) + '\s+9000\s*$'
+        $expected = "^\s*0\.0\.0\.0\s+$ListenPort\s+" + [regex]::Escape($DestinationIp) + "\s+$ListenPort\s*$"
         if ($forwarder[0] -notmatch $expected) {
-            throw 'Existing forwarding rule on port 9000 conflicts.'
+            throw "Existing forwarding rule on port $ListenPort conflicts."
         }
     }
     return $forwarder.Count -eq 1
@@ -359,7 +362,7 @@ try {
 
     if (-not $forwarderExists) {
         $proxyAttempted = $true
-        & netsh interface portproxy add v4tov4 listenaddress=0.0.0.0 listenport=9000 "connectaddress=$DestinationIp" connectport=9000
+        & netsh interface portproxy add v4tov4 listenaddress=0.0.0.0 "listenport=$ListenPort" "connectaddress=$DestinationIp" "connectport=$ListenPort"
         if ($LASTEXITCODE -ne 0) {
             throw 'Unable to configure the TCP forwarding rule.'
         }
@@ -369,8 +372,8 @@ try {
     if (-not (Test-ForwardingRule)) { throw 'The expected TCP forwarding rule is missing.' }
     if ($rules.Count -eq 0) {
         $ruleAttempted = $true
-        $null = New-NetFirewallRule -Name $ruleName -DisplayName 'Inventory private S3 forwarding' -Description $ruleMarker `
-            -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 `
+        $null = New-NetFirewallRule -Name $ruleName -DisplayName $ruleDisplayName -Description $ruleMarker `
+            -Direction Inbound -Action Allow -Protocol TCP -LocalPort $ListenPort `
             -RemoteAddress '10.76.2.0/24', '168.63.129.16'
     }
     $allActiveRules = @(Get-NetFirewallRule -PolicyStore ActiveStore)
@@ -409,7 +412,7 @@ try {
     if ($proxyAttempted) {
         try {
             if (Test-ForwardingRule) {
-                & netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=9000
+                & netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 "listenport=$ListenPort"
                 if ($LASTEXITCODE -ne 0) { throw 'Unable to remove forwarding rule.' }
                 if (Test-ForwardingRule) { throw 'Forwarding rule removal could not be verified.' }
             }

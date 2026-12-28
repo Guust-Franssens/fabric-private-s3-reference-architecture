@@ -1,5 +1,7 @@
 """Execute namespace, credentials, UTC and public-CA guards without contacting any service."""
 
+# pylint: disable=duplicate-code
+
 import ast
 from datetime import datetime, timedelta, timezone
 import json
@@ -15,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 import pyarrow as pa
 import pytest
+import requests
 
 from .support import NOTEBOOK, Frame, execute
 
@@ -141,15 +144,40 @@ def test_source_is_exact_flat_staging_with_guids(helpers: dict) -> None:
 
 
 def test_setup_uses_attached_lakehouse_and_generates_execution_id(make_run) -> None:
-    """Runtime bindings and a fresh execution ID never change the stable bucket path."""
+    """Runtime bindings and a fresh execution ID never change the stable bucket path or Iceberg root."""
     namespace = make_run()
     namespace["EXECUTION_ID"] = ""
     execute(namespace, "setup")
     assert namespace["canonical_uuid"](namespace["EXECUTION_ID"])
     assert namespace["run_uri"] == "s3://inventory-test-store"
+    assert namespace["iceberg_root"] == "s3://inventory-test-store/iceberg"
     namespace["notebookutils"].runtime.context["defaultLakehouseId"] = None
     with pytest.raises(ValueError, match="Attach"):
         execute(namespace, "setup")
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("POLARIS_URI", ""),
+        ("POLARIS_URI", "https://polaris.local.test/api/catalog/v1"),
+        ("POLARIS_CATALOG", "bad name"),
+        ("POLARIS_SECRET_NAME", "bad_name"),
+        ("S3_ENDPOINT", ""),
+        ("S3_ENDPOINT", "https://private.example.test"),
+        ("S3_REGION", "US-EAST-1"),
+        ("ONELAKE_TIMEOUT_SECONDS", "3601"),
+    ],
+)
+def test_setup_refuses_bad_catalog_bindings_before_opening(make_run, name: str, value: str) -> None:
+    """Invalid Polaris, S3 endpoint/region or OneLake timeout bindings fail before any catalog connection."""
+    namespace = make_run()
+    opened = []
+    namespace["open_catalog"] = lambda: opened.append(True)
+    namespace[name] = value
+    with pytest.raises(ValueError):
+        execute(namespace, "setup")
+    assert not opened
 
 
 @pytest.mark.parametrize("endpoint", ["http://bad.example", "https://bad.example/path", "bad.example:443", ""])
@@ -192,73 +220,198 @@ def test_utc_arrow_spark_round_trip(make_run) -> None:
     assert frame.rows[0]["written_at"].tzinfo is None
 
 
-def _install_secret(helpers: dict, payload: object) -> None:
+def _install_secret(helpers: dict, polaris: object = None) -> None:
+    secrets = {"local-test-polaris": json.dumps(_principal() if polaris is None else polaris)}
     helpers.update(
         KEY_VAULT_URL="https://local-test.vault.azure.net",
-        S3_SECRET_NAME="local-test-reference",
-        notebookutils=SimpleNamespace(credentials=SimpleNamespace(getSecret=lambda *_args: json.dumps(payload))),
+        POLARIS_SECRET_NAME="local-test-polaris",
+        POLARIS_URI="https://polaris.local.test:8181/api/catalog",
+        POLARIS_CATALOG="inventory_v2",
+        S3_ENDPOINT="https://private.example.test:9000/",
+        S3_REGION="us-east-1",
+        notebookutils=SimpleNamespace(credentials=SimpleNamespace(getSecret=lambda _vault, name: secrets[name])),
     )
 
 
-def _secret() -> dict:
+def _principal() -> dict:
     return {
-        "access_key": "DISPOSABLE_ACCESS_SENTINEL",
-        "secret_key": "DISPOSABLE_SECRET_SENTINEL",
-        "region": "us-east-1",
-        "endpoint_url": "https://private.example.test:9000",
+        "realm": "INVENTORY",
+        "catalog": "inventory_v2",
+        "uri": "https://polaris.local.test:8181/api/catalog",
+        "client_id": "local-client",
+        "client_secret": "SECRET_SENTINEL",
+        "scope": "PRINCIPAL_ROLE:inventory_fabric_writer",
     }
 
 
-def test_exact_safe_storage_options(helpers: dict, capsys: pytest.CaptureFixture) -> None:
-    """Actual secret resolution preserves conditional writes and strict HTTPS without printing credentials."""
-    secret = _secret()
-    _install_secret(helpers, secret)
-    options = helpers["s3_storage_options"]()
-    assert options == {
-        "AWS_ACCESS_KEY_ID": secret["access_key"],
-        "AWS_SECRET_ACCESS_KEY": secret["secret_key"],
-        "AWS_REGION": "us-east-1",
-        "AWS_ENDPOINT_URL": "https://private.example.test:9000",
-        "AWS_CONDITIONAL_PUT": "etag",
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "false",
-        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-        "AWS_ALLOW_HTTP": "false",
-    }
-    output = capsys.readouterr()
-    assert not output.out and not output.err
-    assert not any(value is options for value in helpers.values())
+def test_exact_s3_endpoint_settings(helpers: dict) -> None:
+    """Endpoint and region are plain parameters; a trailing slash is the only normalization."""
+    assert helpers["s3_endpoint_settings"]("https://private.example.test:9000/", "us-east-1") == (
+        "https://private.example.test:9000",
+        "us-east-1",
+    )
+    assert helpers["s3_endpoint_settings"]("https://10.0.0.4:9443", "eu-west-1") == (
+        "https://10.0.0.4:9443",
+        "eu-west-1",
+    )
 
 
 @pytest.mark.parametrize(
-    "problem", ["extra", "missing", "empty", "http", "userinfo", "query", "path", "port", "fragment", "malformed_json"]
+    ("endpoint", "region"),
+    [
+        ("", "us-east-1"),
+        (None, "us-east-1"),
+        ("http://private.example.test:9000", "us-east-1"),
+        ("https://user:SENTINEL@private.example.test:9000", "us-east-1"),
+        ("https://private.example.test:9000?key=SENTINEL", "us-east-1"),
+        ("https://private.example.test:9000/inputs", "us-east-1"),
+        ("https://private.example.test", "us-east-1"),
+        ("https://private.example.test:0", "us-east-1"),
+        ("https://private.example.test:99999", "us-east-1"),
+        ("https://private.example.test:9000#fragment", "us-east-1"),
+        ("https://PRIVATE.example.test:9000", "us-east-1"),
+        ("https://private.example.test:9000", "US EAST SENTINEL"),
+        ("https://private.example.test:9000", ""),
+        ("https://private.example.test:9000", None),
+        ("https://private.example.test:9000", "a" * 41),
+    ],
 )
-def test_bad_credentials_are_not_echoed(helpers: dict, problem: str) -> None:
-    """Malformed credential JSON and endpoint values fail generically, not in a credential-bearing error."""
-    secret = _secret()
-    if problem == "extra":
-        secret["session_token"] = "UNEXPECTED_SENTINEL"
-    elif problem == "missing":
-        secret.pop("region")
-    elif problem == "empty":
-        secret["secret_key"] = ""
-    elif problem == "http":
-        secret["endpoint_url"] = "http://private.example.test:9000"
-    elif problem == "userinfo":
-        secret["endpoint_url"] = "https://user:DISPOSABLE_SECRET_SENTINEL@private.example.test"
-    elif problem == "query":
-        secret["endpoint_url"] += "?key=DISPOSABLE_SECRET_SENTINEL"
-    elif problem == "path":
-        secret["endpoint_url"] += "/inputs"
-    elif problem == "port":
-        secret["endpoint_url"] = "https://private.example.test:0"
-    elif problem == "fragment":
-        secret["endpoint_url"] += "#fragment"
-    _install_secret(helpers, secret)
-    if problem == "malformed_json":
-        helpers["notebookutils"].credentials.getSecret = lambda *_args: "{DISPOSABLE_SECRET_SENTINEL"
+def test_bad_s3_endpoint_settings_are_refused(helpers: dict, endpoint: object, region: object) -> None:
+    """Only https://<host>:<port> and an explicit lowercase region; errors do not echo the values."""
     with pytest.raises(ValueError) as failure:
-        helpers["s3_storage_options"]()
+        helpers["s3_endpoint_settings"](endpoint, region)
     assert "SENTINEL" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"scope": None},
+        {"extra": "x"},
+        {"client_id": "local:client"},
+        {"client_secret": "SECRET:SENTINEL"},
+        {"client_secret": "SECRET SENTINEL"},
+        {"client_secret": ""},
+        {"realm": "bad realm"},
+        {"scope": "PRINCIPAL_ROLE:ALL SENTINEL"},
+        {"scope": "inventory_fabric_writer"},
+        {"catalog": "inventory"},
+        {"uri": "https://other.local.test/api/catalog"},
+    ],
+)
+def test_polaris_credentials_are_exact_and_not_echoed(helpers: dict, change: dict) -> None:
+    """Exactly six principal fields, matching the bound catalog/URI, without ambiguous separators."""
+    _install_secret(helpers)
+    assert helpers["polaris_credentials"]() == _principal()
+    principal = {key: value for key, value in (_principal() | change).items() if value is not None}
+    _install_secret(helpers, principal)
+    with pytest.raises(ValueError) as failure:
+        helpers["polaris_credentials"]()
+    assert "SENTINEL" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    ("uri", "catalog"),
+    [
+        ("", "inventory"),
+        (None, "inventory"),
+        ("http://polaris.local.test/api/catalog", "inventory"),
+        ("https://polaris.local.test/api/catalog/", "inventory"),
+        ("https://polaris.local.test/api", "inventory"),
+        ("https://polaris.local.test/api/catalog?x=1", "inventory"),
+        ("https://polaris.local.test/api/catalog#x", "inventory"),
+        ("https://user:pw@polaris.local.test/api/catalog", "inventory"),
+        ("https://polaris.local.test:0/api/catalog", "inventory"),
+        ("https://polaris.local.test/api/%63atalog", "inventory"),
+        (" https://polaris.local.test/api/catalog", "inventory"),
+        ("https://polaris.local.test/api/catalog", ""),
+        ("https://polaris.local.test/api/catalog", "bad/name"),
+        ("https://polaris.local.test/api/catalog", "inventory"),
+        ("https://polaris.local.test:9000/api/catalog", "inventory"),
+        ("https://POLARIS.local.test:8181/api/catalog", "inventory"),
+        ("https://polaris.local.test:08181/api/catalog", "inventory"),
+    ],
+)
+def test_polaris_endpoint_is_exact(helpers: dict, uri: object, catalog: str) -> None:
+    """Only an HTTPS Polaris REST root ending exactly in /api/catalog and a plain catalog name are accepted."""
+    with pytest.raises(ValueError):
+        helpers["polaris_endpoint"](uri, catalog)
+
+
+def test_catalog_properties_vend_credentials_and_pin_tls(
+    helpers: dict, scratch: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """The REST catalog requests vended S3 credentials; static S3 keys never reach the catalog configuration."""
+    _install_secret(helpers)
+    bundle = scratch / "ca.pem"
+    bundle.write_text("public", encoding="ascii")
+    properties = helpers["catalog_properties"](str(bundle))
+    assert properties == {
+        "type": "rest",
+        "uri": "https://polaris.local.test:8181/api/catalog",
+        "warehouse": "inventory_v2",
+        "credential": "local-client:SECRET_SENTINEL",
+        "scope": "PRINCIPAL_ROLE:inventory_fabric_writer",
+        "header.Polaris-Realm": "INVENTORY",
+        "ssl": {"cabundle": str(bundle)},
+        "header.X-Iceberg-Access-Delegation": "vended-credentials",
+        "py-io-impl": "inventory_iceberg_io.TrustedS3FileIO",
+        "inventory.tls-ca-file": str(bundle),
+        "s3.endpoint": "https://private.example.test:9000",
+        "s3.region": "us-east-1",
+        "s3.force-virtual-addressing": "false",
+    }
+    assert not {key for key in properties if "key" in key or "token" in key or "secret" in key}
+    output = capsys.readouterr()
+    assert not output.out and not output.err
+    helpers.update(S3_ENDPOINT="https://minio.other.test:9443", S3_REGION="eu-west-1")
+    moved = helpers["catalog_properties"](str(bundle))
+    assert (moved["s3.endpoint"], moved["s3.region"]) == ("https://minio.other.test:9443", "eu-west-1")
+
+
+def test_s3_file_io_uses_supplied_ca(helpers: dict, scratch: Path) -> None:
+    """PyIceberg resolves the registered FileIO and its S3 client keeps HTTPS with the supplied CA file."""
+    from pyiceberg.io import load_file_io  # pylint: disable=import-outside-toplevel
+
+    assert helpers["IO_MODULE"] == "inventory_iceberg_io"  # Executing the cell registered the FileIO module.
+    bundle = scratch / "ca.pem"
+    bundle.write_text("public", encoding="ascii")
+    properties = {
+        "py-io-impl": "inventory_iceberg_io.TrustedS3FileIO",
+        "inventory.tls-ca-file": str(bundle),
+        "s3.endpoint": "https://private.example.test:9000",
+        "s3.region": "us-east-1",
+        "s3.force-virtual-addressing": "false",
+        "s3.access-key-id": "vended",
+        "s3.secret-access-key": "vended",
+        "s3.session-token": "vended",
+    }
+    file_io = load_file_io(properties, "s3://inventory-test-store/iceberg/gold/gd_fct_replenishment")
+    assert type(file_io).__name__ == "TrustedS3FileIO"
+    options = file_io.fs_by_scheme("s3", "inventory-test-store").__reduce__()[1][0]
+    assert options["tls_ca_file_path"] == str(bundle) and options["scheme"] == "https"
+    assert options["force_virtual_addressing"] is False
+    with pytest.raises(ValueError, match="public CA"):
+        load_file_io(properties | {"inventory.tls-ca-file": str(scratch / "missing.pem")}).fs_by_scheme(
+            "s3", "inventory-test-store"
+        )
+
+
+def test_table_locations_use_separate_iceberg_prefix(helpers: dict) -> None:
+    """Five fixed identifiers map to s3://bucket/iceberg/<namespace>/<table>; nothing else is an identifier."""
+    root = helpers["output_path"]("inventory-test-store", "", str(uuid4())) + "/" + helpers["ICEBERG_PREFIX"]
+    assert {name: helpers["table_location"](root, name) for name in helpers["STAGES"]} == {
+        name: f"s3://inventory-test-store/iceberg/{name}" for name in helpers["STAGES"]
+    }
+    assert [helpers["table_identifier"](name) for name in helpers["STAGES"]] == [
+        ("bronze", "br_inventory_stock"),
+        ("silver", "audit_inventory_rejected"),
+        ("silver", "sl_inventory"),
+        ("gold", "gd_agg_inventory_site"),
+        ("gold", "gd_fct_replenishment"),
+    ]
+    with pytest.raises(ValueError):
+        helpers["table_identifier"]("gold/other")
 
 
 def _public_certificate(is_ca: bool, expired: bool = False) -> str:
@@ -285,6 +438,8 @@ def test_known_ca_keeps_hostname_and_standard_trust(
     """Actual CA helper keeps standard trust and CERT_REQUIRED/check_hostname; no leaf-as-root shortcut."""
     monkeypatch.chdir(scratch)
     monkeypatch.setenv("SSL_CERT_FILE", ssl.get_default_verify_paths().openssl_cafile)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     standard = set(ssl.create_default_context().get_ca_certs(binary_form=True))
     public_ca = _public_certificate(True)
     helpers["configure_tls"](public_ca)
@@ -297,6 +452,22 @@ def test_known_ca_keeps_hostname_and_standard_trust(
         serialization.Encoding.DER
     ) in context.get_ca_certs(binary_form=True)
     assert "PRIVATE KEY" not in bundle.read_text(encoding="ascii")
+
+
+def test_preset_requests_bundle_cannot_drop_the_known_ca(
+    helpers: dict, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runtime-provided REQUESTS_CA_BUNDLE must not override the CA bundle PyIceberg sets on its Session."""
+    monkeypatch.chdir(scratch)
+    standard_file = ssl.get_default_verify_paths().openssl_cafile
+    monkeypatch.setenv("SSL_CERT_FILE", standard_file)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", standard_file)
+    monkeypatch.setenv("CURL_CA_BUNDLE", standard_file)
+    bundle = helpers["configure_tls"](_public_certificate(True))
+    session = requests.Session()
+    session.verify = bundle
+    settings = session.merge_environment_settings("https://polaris.lab.test:8181", {}, None, None, None)
+    assert settings["verify"] == bundle
 
 
 @pytest.mark.parametrize("problem", ["leaf", "expired", "private_key", "empty", "garbage"])
@@ -338,12 +509,11 @@ def test_null_readback_is_not_valid(helpers: dict) -> None:
 
 
 def test_excessive_listing_is_unassessable(make_run) -> None:
-    """Never replace an over-large real prefix listing with a misleading 'no objects' label."""
+    """Never replace an over-large catalog listing with a misleading 'no tables' label."""
     namespace = make_run()
-    output = namespace["local_output"] / "bronze"
-    output.mkdir(parents=True)
-    for index in range(101):
-        (output / f"orphan-{index}").write_bytes(b"x")
+    catalog = namespace["local_catalog"]
+    catalog.create_namespace("bronze")
+    catalog.list_tables = lambda namespace_name: [(namespace_name, f"orphan_{index}") for index in range(101)]
     with pytest.raises(ValueError, match="listing exceeds"):
         execute(namespace, "raw")
     assert not namespace["exits"] and not [call for call in namespace["calls"] if call[0] == "write"]

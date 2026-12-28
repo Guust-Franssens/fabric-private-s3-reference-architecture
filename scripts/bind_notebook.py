@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from cryptography import x509
@@ -122,6 +123,66 @@ def _reject_parameter_assignments(cells: list[dict], parameter_cell: dict, names
                 raise ValueError(f"{node.id} must not be assigned or deleted outside the parameter cell.")
 
 
+def _validate_s3_settings(endpoint: str, region: str) -> None:
+    """Require the MinIO S3 API as https://<lowercase-host>:<port>; credentials are vended by Polaris, never bound."""
+    try:
+        parts = urlsplit(endpoint)
+        port = parts.port
+    except ValueError:
+        raise ValueError("Use https://<lowercase-host>:<port> as the S3 endpoint.") from None
+    hostname = parts.hostname or ""
+    if any(
+        (
+            endpoint != f"https://{hostname}:{port}",
+            port is None or not 1 <= port <= 65535,
+            not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+                hostname,
+            ),
+        )
+    ):
+        raise ValueError("Use https://<lowercase-host>:<port> as the S3 endpoint, without path or user info.")
+    if not re.fullmatch(r"[a-z0-9-]{1,40}", region):
+        raise ValueError("Use an explicit lowercase S3 region.")
+
+
+def _validate_polaris_settings(uri: str, catalog: str, polaris_secret_name: str) -> None:
+    try:
+        polaris = urlsplit(uri)
+        port = polaris.port
+    except ValueError:
+        raise ValueError("Use a valid HTTPS Polaris catalog URI.") from None
+    hostname = polaris.hostname or ""
+    valid_host = bool(
+        re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+            hostname,
+        )
+    )
+    authority = f"{hostname}:{port}" if port is not None else hostname
+    if any(
+        (
+            uri != uri.strip(),
+            any(character.isspace() for character in uri),
+            "%" in uri,
+            polaris.scheme != "https",
+            port != 8181,
+            not valid_host,
+            polaris.netloc != authority,
+            polaris.username is not None,
+            polaris.password is not None,
+            polaris.path != "/api/catalog",
+            polaris.query,
+            polaris.fragment,
+        )
+    ):
+        raise ValueError("Use https://<lowercase-host>:8181/api/catalog without query, user info or escaping.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", catalog):
+        raise ValueError("Use a valid Polaris catalog name.")
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,127}", polaris_secret_name):
+        raise ValueError("Use a Polaris Key Vault secret name, not a secret value.")
+
+
 def bind(notebook: dict, values: dict[str, str]) -> dict:
     """Bind the existing template in memory without touching the service or the template."""
     workspace_id = canonical_id(values["workspace_id"])
@@ -134,8 +195,8 @@ def bind(notebook: dict, values: dict[str, str]) -> dict:
     validate_bucket(values["bucket"])
     if not re.fullmatch(r"https://[a-zA-Z0-9-]{3,24}\.vault\.azure\.net/?", values["vault_url"]):
         raise ValueError("Use an HTTPS Azure Key Vault URL.")
-    if not re.fullmatch(r"[a-zA-Z0-9-]{1,127}", values["secret_name"]):
-        raise ValueError("Use a Key Vault secret name, not a secret value.")
+    _validate_s3_settings(values["s3_endpoint"], values["s3_region"])
+    _validate_polaris_settings(values["polaris_uri"], values["polaris_catalog"], values["polaris_secret_name"])
     ca = public_ca(values["ca_pem"])
     result = copy.deepcopy(notebook)
     for cell in result["cells"]:
@@ -161,7 +222,11 @@ def bind(notebook: dict, values: dict[str, str]) -> dict:
     parameter_values = {
         "S3_BUCKET": values["bucket"],
         "KEY_VAULT_URL": values["vault_url"],
-        "S3_SECRET_NAME": values["secret_name"],
+        "S3_ENDPOINT": values["s3_endpoint"],
+        "S3_REGION": values["s3_region"],
+        "POLARIS_URI": values["polaris_uri"],
+        "POLARIS_CATALOG": values["polaris_catalog"],
+        "POLARIS_SECRET_NAME": values["polaris_secret_name"],
         "PUBLIC_CA_PEM": ca,
     }
     _reject_parameter_assignments(result["cells"], cell, set(parameter_values))
@@ -191,7 +256,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault-url", required=True)
     parser.add_argument("--ca-bundle", required=True, type=Path)
     parser.add_argument("--bucket", default="fabric-inventory-demo")
-    parser.add_argument("--secret-name", default="inventory-s3-writer")
+    parser.add_argument("--s3-endpoint", required=True, help="MinIO S3 API, for example https://<s3-fqdn>:9000.")
+    parser.add_argument("--s3-region", default="us-east-1")
+    parser.add_argument("--polaris-uri", required=True)
+    parser.add_argument("--polaris-catalog", default="inventory_v2")
+    parser.add_argument("--polaris-secret-name", default="polaris-fabric-principal")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args(argv)
     try:
@@ -204,7 +273,11 @@ def main(argv: list[str] | None = None) -> int:
             "vault_url": args.vault_url,
             "ca_pem": args.ca_bundle.read_text(encoding="ascii"),
             "bucket": args.bucket,
-            "secret_name": args.secret_name,
+            "s3_endpoint": args.s3_endpoint,
+            "s3_region": args.s3_region,
+            "polaris_uri": args.polaris_uri,
+            "polaris_catalog": args.polaris_catalog,
+            "polaris_secret_name": args.polaris_secret_name,
         }
         notebook = bind(json.loads(TEMPLATE.read_text(encoding="utf-8")), values)
         output.parent.mkdir(parents=True, exist_ok=True)

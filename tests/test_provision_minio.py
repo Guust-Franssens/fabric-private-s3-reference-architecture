@@ -1,19 +1,16 @@
 """Verify MinIO secret provisioning gates and TLS identity checks."""
 
-from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 
 from scripts import deploy_lab, provision_minio
-from tests.support import isolated_lab, write_lab_record
+from tests.support import isolated_lab, tls_pair, write_lab_record
 
 
 def _ready_lab(lab: deploy_lab.Lab) -> None:
@@ -28,46 +25,10 @@ def _minio_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[depl
     lab, config_path = isolated_lab(tmp_path, monkeypatch)
     cache = config_path.parent
     monkeypatch.setattr(provision_minio, "_safe_output", lambda path: path)
-    now = datetime.now(timezone.utc)
-    ca_key = ec.generate_private_key(ec.SECP256R1())
-    leaf_key = ec.generate_private_key(ec.SECP256R1())
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test CA")])
-    ca = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=30))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    leaf = (
-        x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, lab.s3_fqdn)]))
-        .issuer_name(ca_name)
-        .public_key(leaf_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=10))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(lab.s3_fqdn)]), critical=False)
-        .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
-        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    (cache / "server.crt").write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
-    (cache / "ca.crt").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    (cache / "server.key").write_bytes(
-        leaf_key.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        )
-    )
+    certificate, key, ca = tls_pair(lab.s3_fqdn)
+    (cache / "server.crt").write_text(certificate, encoding="ascii")
+    (cache / "ca.crt").write_text(ca, encoding="ascii")
+    (cache / "server.key").write_text(key, encoding="ascii")
     return lab, [
         "--config",
         str(config_path),
@@ -165,6 +126,9 @@ def test_plan_validates_tls_without_cloud_calls(
     assert provision_minio.main(args) == 0
     assert provision_minio.main([*args, "--exclusive-lab"]) == 0
     assert "Plan only" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as error:
+        provision_minio.main([*args, "--confir"])
+    assert error.value.code == 2
     assert not lab.state_path.exists()
 
 

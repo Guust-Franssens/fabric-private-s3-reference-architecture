@@ -262,6 +262,7 @@ def _fabric_inputs(
         minio_ssh_public_key_file=tmp_path / "id_ed25519.pub",
         operator_object_id=str(uuid4()),
         s3_fqdn="s3.example.com",
+        polaris_fqdn="polaris.example.com",
         gateway_vm_size="Standard_D4s_v5",
         minio_vm_size="Standard_D2s_v5",
     )
@@ -270,7 +271,8 @@ def _fabric_inputs(
         str(uuid4()),
         public_certificate(),
         "fabric-inventory-demo",
-        "inventory-s3-writer",
+        "us-east-1",
+        polaris_route_verified=True,
     )
     group_id = f"/subscriptions/{subscription}/resourceGroups/{lab.resource_group}"
     write_lab_record(
@@ -372,7 +374,7 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
                 200, {}, {"publishDetails": {"state": "Running", "targetVersion": self.ids["version"]}}
             )
         if endpoint.endswith("/managedPrivateEndpoints"):
-            assert payload and payload["targetFQDNs"] == [self.lab.s3_fqdn]
+            assert payload and payload["targetFQDNs"] == [self.lab.s3_fqdn, self.lab.polaris_fqdn]
             body = {
                 "id": self.ids["mpe"],
                 "name": deploy_fabric.PRIVATE_ENDPOINT,
@@ -485,6 +487,9 @@ def test_plan_never_calls_fabric(
     plan = capsys.readouterr().out
     assert "Plan only" in plan
     assert "replaces the remote notebook definition, including any saved outputs" in plan
+    with pytest.raises(SystemExit) as error:
+        deploy_fabric.main([*args, "--confir"])
+    assert error.value.code == 2
     assert deploy_fabric.main([*args, "--confirm"]) == 1
     assert "--exclusive-lab" in capsys.readouterr().err
     assert "fabric" not in json.loads(lab.state_path.read_text(encoding="utf-8"))
@@ -522,8 +527,43 @@ def test_confirmed_fabric_deployment_requires_both_flags(
     ]
     assert deploy_fabric.main(args) == 0
     assert not calls
-    assert deploy_fabric.main([*args, "--confirm"]) == 0
+    assert deploy_fabric.main([*args, "--confirm", "--polaris-route-verified"]) == 0
     assert len(calls) == 1
+
+
+def test_fabric_deployment_requires_route_test_before_any_fabric_calls(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cost confirmation alone cannot deploy a notebook through an unverified Polaris route."""
+    lab, target = fabric_inputs
+    ca_path = tmp_path / "ca.crt"
+    ca_path.write_text(target.ca_pem, encoding="ascii")
+    monkeypatch.setattr(deploy_fabric, "load_lab", lambda _path: lab)
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("The route gate must run before Fabric calls.")
+
+    monkeypatch.setattr(fabric_api, "request", forbidden)
+    monkeypatch.setattr(fabric_api, "list_all", forbidden)
+    args = [
+        "deploy",
+        "--config",
+        "ignored.json",
+        "--workspace-name",
+        target.workspace_name,
+        "--capacity-id",
+        target.capacity_id,
+        "--ca-bundle",
+        str(ca_path),
+        "--confirm",
+        "--exclusive-lab",
+    ]
+    assert deploy_fabric.main(args) == 1
+    assert "isolated throwaway Fabric test" in capsys.readouterr().err
+    assert "fabric" not in json.loads(lab.state_path.read_text(encoding="utf-8"))
 
 
 def test_fabric_refuses_legacy_azure_ownership_record(
@@ -555,6 +595,9 @@ def test_teardown_plan_never_calls_fabric(
     monkeypatch.setattr(fabric_api, "list_all", forbidden)
     assert deploy_fabric.main(["teardown", "--config", "ignored.json"]) == 0
     assert "Plan only" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as error:
+        deploy_fabric.main(["teardown", "--config", "ignored.json", "--confir"])
+    assert error.value.code == 2
 
 
 def test_creates_bound_local_first_items(
@@ -572,7 +615,7 @@ def test_creates_bound_local_first_items(
     env_parts = {
         part["path"]: base64.b64decode(part["payload"]).decode("utf-8") for part in env_body["definition"]["parts"]
     }
-    assert "deltalake==1.6.3" in env_parts["Libraries/PublicLibraries/environment.yml"]
+    assert "pyiceberg[pyarrow]==0.12.0" in env_parts["Libraries/PublicLibraries/environment.yml"]
     assert 'runtime_version: "2.0"' in env_parts["Setting/Sparkcompute.yml"]
     notebook_body = next(
         payload for method, endpoint, payload in fabric_service.calls if endpoint.endswith("/notebooks")
@@ -582,8 +625,22 @@ def test_creates_bound_local_first_items(
     assert dependencies["lakehouse"]["default_lakehouse"] == fabric_service.ids["lakehouse"]
     assert dependencies["environment"]["environmentId"] == fabric_service.ids["environment"]
     parameters = "".join(next(cell for cell in notebook["cells"] if cell["id"] == "parameters")["source"])
-    assert target.bucket in parameters and target.secret_name in parameters
+    assert target.bucket in parameters and "S3_SECRET_NAME" not in parameters
+    assert f'S3_ENDPOINT = "https://{lab.s3_fqdn}:9000"' in parameters
+    assert f'S3_REGION = "{target.s3_region}"' in parameters
+    assert f"https://{lab.polaris_fqdn}:8181/api/catalog" in parameters
+    assert "inventory_v2" in parameters and "polaris-fabric-principal" in parameters
     assert "kv-abcdefghijklm.vault.azure.net" in parameters
+
+
+def test_v2_deploy_requires_polaris_before_fabric_calls(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService
+) -> None:
+    """A lab without its Polaris hostname is not partially provisioned as a v2 workspace."""
+    lab, target = fabric_inputs
+    with pytest.raises(ValueError, match="polaris_fqdn"):
+        deploy_fabric.deploy(replace(lab, polaris_fqdn=None), target)
+    assert not fabric_service.calls
 
 
 def test_existing_workspace_is_never_adopted(
@@ -814,18 +871,18 @@ def _bound_parameters(definition: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def test_redeploy_updates_changed_bucket_and_secret_without_creating_another_notebook(
+def test_redeploy_updates_changed_bucket_and_region_without_creating_another_notebook(
     fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService
 ) -> None:
     """A successful redeployment must bind the requested target, not report stale values."""
     lab, target = fabric_inputs
     deploy_fabric.deploy(lab, target)
-    changed = replace(target, bucket="different-demo-bucket", secret_name="different-writer-secret")
+    changed = replace(target, bucket="different-demo-bucket", s3_region="eu-west-1")
     deploy_fabric.deploy(lab, changed)
     assert fabric_service.notebook_definition is not None
     parameters = _bound_parameters(fabric_service.notebook_definition)
     assert parameters["S3_BUCKET"] == changed.bucket
-    assert parameters["S3_SECRET_NAME"] == changed.secret_name
+    assert parameters["S3_REGION"] == changed.s3_region
     assert len([call for call in fabric_service.calls if call[0] == "post" and call[1].endswith("/notebooks")]) == 1
     updates = [call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]
     assert len(updates) == 1
@@ -842,7 +899,11 @@ def test_redeploy_reconciles_out_of_band_notebook_target_drift(
     deploy_fabric.deploy(lab, target)
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
     fabric_service.notebook_definition = deploy_fabric._notebook_definition(  # pylint: disable=protected-access
-        state["fabric"], "kv-abcdefghijklm", target.ca_pem, "other-demo-bucket", target.secret_name
+        state["fabric"],
+        "kv-abcdefghijklm",
+        replace(target, bucket="other-demo-bucket"),
+        f"https://{lab.polaris_fqdn}:8181/api/catalog",
+        f"https://{lab.s3_fqdn}:9000",
     )
     deploy_fabric.deploy(lab, target)
     assert fabric_service.notebook_definition is not None
@@ -1105,7 +1166,7 @@ def test_missing_endpoint_hostname_requires_manual_verification(
     lab, target = fabric_inputs
     deploy_fabric.deploy(lab, target)
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
-    assert state["fabric"]["items"]["private_endpoint"]["target_fqdns"] == [lab.s3_fqdn]
+    assert state["fabric"]["items"]["private_endpoint"]["target_fqdns"] == [lab.s3_fqdn, lab.polaris_fqdn]
     assert "verify it in the portal" in capsys.readouterr().out
     deploy_fabric.deploy(lab, target)
     assert "verify it in the portal" in capsys.readouterr().out
@@ -1121,7 +1182,7 @@ def test_changed_recorded_endpoint_hostname_blocks_resume(
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
     state["fabric"]["items"]["private_endpoint"]["target_fqdns"] = ["stale.example.com"]
     lab.state_path.write_text(json.dumps(state), encoding="utf-8")
-    with pytest.raises(ValueError, match="FQDN"):
+    with pytest.raises(ValueError, match="cannot be updated in place"):
         deploy_fabric.deploy(lab, target)
     assert len([call for call in fabric_service.calls if call[1].endswith("/managedPrivateEndpoints")]) == 1
 
@@ -2296,6 +2357,39 @@ def test_submission_operation_identifiers_are_consistent(
         deploy_fabric.deploy(lab, target)
         deploy_fabric.deploy(lab, target)
         assert json.loads(lab.state_path.read_text(encoding="utf-8"))["fabric"]["environment_published"]
+    assert len([call for call in fabric_service.calls if call[1].endswith("/staging/publish?beta=false")]) == 1
+
+
+def test_async_publish_accepts_correlated_text_response_body(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain-text 202 body does not invalidate a publish with a correlated operation ID."""
+    lab, target = fabric_inputs
+    operation = str(uuid4())
+    request = fabric_service.request
+
+    def async_publish(method: str, endpoint: str, payload: dict[str, Any] | None = None) -> fabric_api.Response:
+        if method == "post" and endpoint.endswith("/staging/publish?beta=false"):
+            fabric_service.calls.append((method, endpoint, payload))
+            return fabric_api.Response(202, {"x-ms-operation-id": operation}, "Publish accepted")
+        if method == "get" and endpoint == f"operations/{operation}/result":
+            fabric_service.calls.append((method, endpoint, payload))
+            return fabric_api.Response(
+                200,
+                {},
+                {"publishDetails": {"state": "Success", "targetVersion": fabric_service.ids["version"]}},
+            )
+        return request(method, endpoint, payload)
+
+    monkeypatch.setattr(fabric_api, "request", async_publish)
+
+    deploy_fabric.deploy(lab, target)
+
+    fabric = json.loads(lab.state_path.read_text(encoding="utf-8"))["fabric"]
+    assert fabric["environment_published"]
+    assert fabric["publish_target_source"] == "operation-result"
     assert len([call for call in fabric_service.calls if call[1].endswith("/staging/publish?beta=false")]) == 1
 
 

@@ -7,6 +7,7 @@
   "minio_ssh_public_key_file": ".cache\\minio-lab-rsa.pub",
   "operator_object_id": "00000000-0000-0000-0000-000000000000",
   "s3_fqdn": "s3.example.com",
+  "polaris_fqdn": "polaris.example.com",
   "gateway_vm_size": "Standard_D4s_v5",
   "minio_vm_size": "Standard_D2s_v5"
 }

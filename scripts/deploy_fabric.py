@@ -29,6 +29,11 @@ LAKEHOUSE = "inventory_lh_operations"
 ENVIRONMENT = "inventory_env_medallion"
 NOTEBOOK = "inventory_nb_000_medallion"
 PRIVATE_ENDPOINT = "inventory_private_s3"
+POLARIS_CATALOG = "inventory_v2"
+POLARIS_SECRET_NAME = "polaris-fabric-principal"
+POLARIS_PORT = 8181
+S3_PORT = 9000
+S3_REGION = "us-east-1"
 ENVIRONMENT_ROOT = ROOT / "fabric" / "environments" / ENVIRONMENT
 
 
@@ -40,6 +45,25 @@ class _PublishWaitTimeout(TimeoutError):
     def __init__(self, target: str | None) -> None:
         super().__init__("Environment publish operation did not finish before the timeout.")
         self.target = target
+
+
+def _publish_response_object(response: fabric_api.Response) -> tuple[dict[str, Any], bool]:
+    """Parse publish metadata, allowing opaque text on a correlated async response."""
+    body = response.body
+    unstructured = False
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except json.JSONDecodeError:
+            if response.status != 202:
+                raise PublishContradiction("The Environment publish response body is invalid.") from None
+            body = {}
+            unstructured = True
+    if body is None:
+        return {}, False
+    if not isinstance(body, dict):
+        raise PublishContradiction("The Environment publish response body is invalid.")
+    return body, unstructured
 
 
 def _validate_component_publish_details(details: dict[str, Any]) -> None:
@@ -68,10 +92,7 @@ def _validate_publish_response(
 ) -> tuple[str | None, str | None]:
     """Compare only explicitly supplied publish metadata; never infer provenance from it."""
     # pylint: disable=too-many-branches,too-many-statements
-    body = response.body
-    if body is not None and not isinstance(body, dict):
-        raise PublishContradiction("The Environment publish response body is invalid.")
-    body = body or {}
+    body, unstructured = _publish_response_object(response)
     containers = [body]
     if isinstance(body.get("properties"), dict):
         containers.append(body["properties"])
@@ -121,6 +142,8 @@ def _validate_publish_response(
         if operation and operation != observed:
             raise PublishContradiction("The Environment operation ID is not correlated with recorded evidence.")
         operation = observed
+    if unstructured and not (operation or ids):
+        raise PublishContradiction("The Environment publish response has no correlated operation.")
     return target, operation
 
 
@@ -132,7 +155,8 @@ class FabricTarget:
     capacity_id: str
     ca_pem: str
     bucket: str
-    secret_name: str
+    s3_region: str = S3_REGION
+    polaris_route_verified: bool = False
 
 
 def _save(lab: Lab, state: dict[str, Any]) -> None:
@@ -216,6 +240,27 @@ def _target(state: dict[str, Any], lab: Lab) -> tuple[str, str]:
     return vault, link
 
 
+def _polaris_catalog_uri(lab: Lab) -> str:
+    hostname = getattr(lab, "polaris_fqdn", None)
+    if not isinstance(hostname, str) or not hostname:
+        raise ValueError("The v2 Fabric deployment requires polaris_fqdn in the lab configuration.")
+    return f"https://{hostname}:{POLARIS_PORT}/api/catalog"
+
+
+def _s3_endpoint(lab: Lab) -> str:
+    # The notebook uses Polaris-vended credentials against this endpoint; no S3 key is bound.
+    return f"https://{lab.s3_fqdn}:{S3_PORT}"
+
+
+def _target_fqdns(lab: Lab, *, require_polaris: bool = True) -> list[str]:
+    hostname = getattr(lab, "polaris_fqdn", None)
+    if not isinstance(hostname, str) or not hostname:
+        if require_polaris:
+            _polaris_catalog_uri(lab)
+        return [lab.s3_fqdn]
+    return [lab.s3_fqdn, hostname]
+
+
 def _part(path: str, content: bytes) -> dict[str, str]:
     return {"path": path, "payload": base64.b64encode(content).decode("ascii"), "payloadType": "InlineBase64"}
 
@@ -232,7 +277,7 @@ def _environment_definition() -> dict[str, Any]:
 
 
 def _notebook_definition(
-    fabric: dict[str, Any], vault: str, ca_pem: str, bucket: str, secret_name: str
+    fabric: dict[str, Any], vault: str, target: FabricTarget, polaris_uri: str, s3_endpoint: str
 ) -> dict[str, Any]:
     notebook = bind(
         json.loads(TEMPLATE.read_text(encoding="utf-8")),
@@ -242,9 +287,13 @@ def _notebook_definition(
             "lakehouse_name": LAKEHOUSE,
             "environment_id": fabric["items"]["environment"]["id"],
             "vault_url": f"https://{vault}.vault.azure.net/",
-            "bucket": bucket,
-            "secret_name": secret_name,
-            "ca_pem": ca_pem,
+            "bucket": target.bucket,
+            "s3_endpoint": s3_endpoint,
+            "s3_region": target.s3_region,
+            "polaris_uri": polaris_uri,
+            "polaris_catalog": POLARIS_CATALOG,
+            "polaris_secret_name": POLARIS_SECRET_NAME,
+            "ca_pem": target.ca_pem,
         },
     )
     for cell in notebook["cells"]:
@@ -950,7 +999,7 @@ def _record_publish_submission(lab: Lab, state: dict[str, Any], response: fabric
         pending["status"] = "failed" if isinstance(exc, fabric_api.OperationFailed) else "invalid"
         _save(lab, state)
         raise
-    body = response.body or {}
+    body, _ = _publish_response_object(response)
     details = body.get("publishDetails")
     target = details.get("targetVersion") if isinstance(details, dict) else None
     if operation:
@@ -1084,9 +1133,10 @@ def _publish_environment(lab: Lab, state: dict[str, Any], *, adopt_published: bo
 
 def _create_private_endpoint(lab: Lab, state: dict[str, Any], link: str) -> None:
     fabric = state["fabric"]
+    target_fqdns = _target_fqdns(lab)
     if "private_endpoint" in fabric["items"]:
         recorded = fabric["items"]["private_endpoint"]
-        if not isinstance(recorded, dict) or recorded.get("target_fqdns") != [lab.s3_fqdn]:
+        if not isinstance(recorded, dict) or recorded.get("target_fqdns") != target_fqdns:
             raise ValueError("The recorded managed private endpoint FQDN does not match the lab.")
         endpoint_id = canonical_id(recorded["id"])
         endpoint = f"workspaces/{fabric['workspace_id']}/managedPrivateEndpoints/{endpoint_id}"
@@ -1101,7 +1151,7 @@ def _create_private_endpoint(lab: Lab, state: dict[str, Any], link: str) -> None
             {
                 "name": PRIVATE_ENDPOINT,
                 "targetPrivateLinkResourceId": link,
-                "targetFQDNs": [lab.s3_fqdn],
+                "targetFQDNs": target_fqdns,
                 "requestMessage": f"Dedicated {OWNER} lab {lab.lab_id}.",
             },
         )
@@ -1109,7 +1159,7 @@ def _create_private_endpoint(lab: Lab, state: dict[str, Any], link: str) -> None
         not isinstance(body, dict)
         or body.get("name") != PRIVATE_ENDPOINT
         or body.get("targetPrivateLinkResourceId") != link
-        or ("targetFQDNs" in body and body["targetFQDNs"] != [lab.s3_fqdn])
+        or ("targetFQDNs" in body and body["targetFQDNs"] != target_fqdns)
     ):
         raise RuntimeError("The managed private endpoint or its target FQDN does not match the recorded lab.")
     if "targetFQDNs" not in body:
@@ -1118,13 +1168,17 @@ def _create_private_endpoint(lab: Lab, state: dict[str, Any], link: str) -> None
     if "private_endpoint" in fabric["items"] and endpoint_id != fabric["items"]["private_endpoint"]["id"]:
         raise RuntimeError("The managed private endpoint ID does not match the recorded lab.")
     if "private_endpoint" not in fabric["items"]:
-        fabric["items"]["private_endpoint"] = {"id": endpoint_id, "target_fqdns": [lab.s3_fqdn]}
+        fabric["items"]["private_endpoint"] = {"id": endpoint_id, "target_fqdns": target_fqdns}
         del fabric["pending"]
         _save(lab, state)
 
 
 def deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) -> None:
     """Create the dedicated workspace and its items, resuming recorded LROs where possible."""
+    if not target.polaris_route_verified:
+        raise ValueError(
+            "The isolated throwaway Fabric test must verify both target FQDNs before deploying the Polaris notebook."
+        )
     with _state_lock(lab):
         try:
             _deploy(lab, target, adopt_published=adopt_published)
@@ -1139,6 +1193,8 @@ def deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) -> 
 
 
 def _deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) -> None:
+    polaris_uri = _polaris_catalog_uri(lab)
+    target_fqdns = _target_fqdns(lab)
     state = _read_state(lab)
     if state.get("exclusive_deployment") is not True:
         raise ValueError("This record does not establish a newly deployed exclusive lab; inspect before proceeding.")
@@ -1153,6 +1209,15 @@ def _deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) ->
         _honor_delay(lab, state)
     vault, link = _target(state, lab)
     fabric = _existing_fabric(lab, state, target.workspace_name, target.capacity_id)
+    if fabric is not None:
+        recorded_endpoint = fabric["items"].get("private_endpoint")
+        if recorded_endpoint is not None and (
+            not isinstance(recorded_endpoint, dict) or recorded_endpoint.get("target_fqdns") != target_fqdns
+        ):
+            raise ValueError(
+                "The existing managed private endpoint cannot be updated in place; "
+                "inspect the recorded endpoint before proceeding."
+            )
     if fabric is None:
         fabric = _start_workspace(lab, state, target.workspace_name, target.capacity_id)
     _create_item(lab, state, "lakehouse")
@@ -1163,13 +1228,34 @@ def _deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) ->
         lab,
         state,
         "notebook",
-        _notebook_definition(fabric, vault, target.ca_pem, target.bucket, target.secret_name),
+        _notebook_definition(fabric, vault, target, polaris_uri, _s3_endpoint(lab)),
     )
     print(f"Fabric workspace and items are created: {target.workspace_name}")
     print("Approve the private endpoint, register the gateway, create S3 identities and shortcuts before running.")
 
 
-def _check_workspace_contents(fabric: dict[str, Any], link: str) -> None:
+def _check_private_endpoint(fabric: dict[str, Any], link: str, target_fqdns: list[str]) -> None:
+    workspace_id = fabric["workspace_id"]
+    private_endpoints = fabric_api.list_all(f"workspaces/{workspace_id}/managedPrivateEndpoints")
+    recorded = fabric["items"].get("private_endpoint")
+    expected_endpoints = {canonical_id(recorded["id"])} if recorded else set()
+    if recorded:
+        endpoint = f"workspaces/{workspace_id}/managedPrivateEndpoints/{recorded['id']}"
+        body = fabric_api.require(fabric_api.get_with_retries(endpoint), {200}, "Get managed private endpoint")
+        if not isinstance(body, dict) or not all(
+            (
+                body.get("id") == recorded["id"],
+                body.get("name") == PRIVATE_ENDPOINT,
+                body.get("targetPrivateLinkResourceId") == link,
+                "targetFQDNs" not in body or body["targetFQDNs"] == target_fqdns,
+            )
+        ):
+            raise ValueError("The managed private endpoint no longer matches the recorded lab.")
+    if any(item.get("id") not in expected_endpoints for item in private_endpoints):
+        raise ValueError("The workspace contains an unexpected managed private endpoint; it will not be deleted.")
+
+
+def _check_workspace_contents(fabric: dict[str, Any], link: str, target_fqdns: list[str]) -> None:
     workspace_id = fabric["workspace_id"]
     allowed = {"lakehouse", "environment", "notebook", "private_endpoint"}
     if not isinstance(fabric.get("items"), dict) or set(fabric["items"]) - allowed:
@@ -1192,21 +1278,7 @@ def _check_workspace_contents(fabric: dict[str, Any], link: str) -> None:
             expected.add(canonical_id(sql_endpoint["id"]))
     if any(item.get("id") not in expected for item in items):
         raise ValueError("The workspace contains an unexpected item; it will not be deleted.")
-    private_endpoints = fabric_api.list_all(f"workspaces/{workspace_id}/managedPrivateEndpoints")
-    recorded = fabric["items"].get("private_endpoint")
-    expected_endpoints = {canonical_id(recorded["id"])} if recorded else set()
-    if recorded:
-        endpoint = f"workspaces/{workspace_id}/managedPrivateEndpoints/{recorded['id']}"
-        body = fabric_api.require(fabric_api.get_with_retries(endpoint), {200}, "Get managed private endpoint")
-        if (
-            not isinstance(body, dict)
-            or body.get("id") != recorded["id"]
-            or body.get("name") != PRIVATE_ENDPOINT
-            or body.get("targetPrivateLinkResourceId") != link
-        ):
-            raise ValueError("The managed private endpoint no longer matches the recorded lab.")
-    if any(item.get("id") not in expected_endpoints for item in private_endpoints):
-        raise ValueError("The workspace contains an unexpected managed private endpoint; it will not be deleted.")
+    _check_private_endpoint(fabric, link, target_fqdns)
 
 
 def _clear_failed_pending(lab: Lab, state: dict[str, Any]) -> None:
@@ -1233,7 +1305,7 @@ def _clear_failed_pending(lab: Lab, state: dict[str, Any]) -> None:
         item.pop("definition_hash", None)
     _, link = _target(state, lab)
     _check_workspace(lab, fabric)
-    _check_workspace_contents(fabric, link)
+    _check_workspace_contents(fabric, link, _target_fqdns(lab, require_polaris=False))
     _record_failure(fabric, dict(pending))
     del fabric["pending"]
     _save(lab, state)
@@ -1332,7 +1404,9 @@ def _refuse_workspace_deletion() -> NoReturn:
     )
 
 
-def _resume_workspace_deletion(lab: Lab, state: dict[str, Any], workspace_id: str, link: str) -> None:
+def _resume_workspace_deletion(
+    lab: Lab, state: dict[str, Any], workspace_id: str, link: str, target_fqdns: list[str]
+) -> None:
     fabric = state["fabric"]
     pending = fabric["pending"]
     if pending.get("workspace_id") != workspace_id:
@@ -1342,7 +1416,7 @@ def _resume_workspace_deletion(lab: Lab, state: dict[str, Any], workspace_id: st
         return
     if pending.get("status") == "failed":
         _check_workspace(lab, fabric)
-        _check_workspace_contents(fabric, link)
+        _check_workspace_contents(fabric, link, target_fqdns)
         _refuse_workspace_deletion()
     if pending.get("status") is None and pending.get("operation_id"):
         _finish_workspace_deletion(lab, state, wait=True)
@@ -1363,11 +1437,11 @@ def _teardown(lab: Lab) -> None:
     if "pending" in fabric:
         pending = fabric["pending"]
         if isinstance(pending, dict) and pending.get("kind") == "workspace-delete":
-            _resume_workspace_deletion(lab, state, workspace_id, link)
+            _resume_workspace_deletion(lab, state, workspace_id, link, _target_fqdns(lab, require_polaris=False))
             return
         _settle_pending_for_teardown(lab, state)
     _check_workspace(lab, fabric)
-    _check_workspace_contents(fabric, link)
+    _check_workspace_contents(fabric, link, _target_fqdns(lab, require_polaris=False))
     _refuse_workspace_deletion()
 
 
@@ -1375,21 +1449,26 @@ def main(argv: list[str] | None = None) -> int:
     """Show a local plan unless the requested Fabric change is explicitly confirmed."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    create = commands.add_parser("deploy")
+    create = commands.add_parser("deploy", allow_abbrev=False)
     create.add_argument("--config", type=Path, required=True)
     create.add_argument("--workspace-name", required=True)
     create.add_argument("--capacity-id", required=True)
     create.add_argument("--ca-bundle", type=Path, required=True)
     create.add_argument("--bucket", default="fabric-inventory-demo")
-    create.add_argument("--secret-name", default="inventory-s3-writer")
+    create.add_argument("--s3-region", default=S3_REGION)
     create.add_argument("--confirm", action="store_true")
     create.add_argument("--exclusive-lab", action="store_true")
+    create.add_argument(
+        "--polaris-route-verified",
+        action="store_true",
+        help="Attest that the disposable Fabric MPE test verified both Polaris and S3 FQDNs.",
+    )
     create.add_argument(
         "--adopt-published-environment",
         action="store_true",
         help="Recovery: if the publish operation record is unusable, accept Fabric's own Success publish state.",
     )
-    remove = commands.add_parser("teardown")
+    remove = commands.add_parser("teardown", allow_abbrev=False)
     remove.add_argument("--config", type=Path, required=True)
     remove.add_argument("--confirm", action="store_true")
     args = parser.parse_args(argv)
@@ -1400,8 +1479,8 @@ def main(argv: list[str] | None = None) -> int:
             capacity = canonical_id(args.capacity_id)
             ca_pem = public_ca(args.ca_bundle.read_text(encoding="ascii"))
             validate_bucket(args.bucket)
-            if not re.fullmatch(r"[A-Za-z0-9-]{1,127}", args.secret_name):
-                raise ValueError("Use a Key Vault secret name, not a secret value.")
+            if not re.fullmatch(r"[a-z0-9-]{1,40}", args.s3_region):
+                raise ValueError("Use an explicit lowercase S3 region.")
             print(f"Fabric target: new workspace {name} on capacity {capacity}.")
             print("Creates a Lakehouse, Environment and private endpoint; creates or updates the bound notebook.")
             print(
@@ -1409,16 +1488,23 @@ def main(argv: list[str] | None = None) -> int:
             )
             print("Publishing uses capacity.")
             print(EXCLUSIVITY_WARNING)
+            print(
+                "Polaris deployment requires a successful disposable MPE test for both target FQDNs; "
+                "use --polaris-route-verified only after it passes."
+            )
             if args.confirm:
                 if not args.exclusive_lab:
                     raise ValueError("Confirmed deployment requires explicit --exclusive-lab acceptance.")
                 deploy(
                     lab,
-                    FabricTarget(name, capacity, ca_pem, args.bucket, args.secret_name),
+                    FabricTarget(name, capacity, ca_pem, args.bucket, args.s3_region, args.polaris_route_verified),
                     adopt_published=args.adopt_published_environment,
                 )
             else:
-                print("Plan only. No Fabric calls were made; add --confirm --exclusive-lab to deploy.")
+                print(
+                    "Plan only. No Fabric calls were made; deployment requires --confirm --exclusive-lab "
+                    "--polaris-route-verified."
+                )
         else:
             print(f"Fabric recovery target: recorded dedicated workspace for {lab.resource_group}.")
             print("Automatic workspace deletion is disabled because its inventory can change concurrently.")

@@ -2,6 +2,8 @@
 purpose: Plan or run private MinIO demo setup on the dedicated lab VM.
 usage:   python -m scripts.setup_minio --config <path> --ca-bundle <path> --seeds <directory>
          [--confirm --exclusive-lab --vault-tunnel-port <port>]
+         python -m scripts.setup_minio --config <path> --ca-bundle <path> --polaris
+         [--confirm --exclusive-lab --vault-tunnel-port <port>]
 Seeds must be the exact exports generated from data/inventory/source_snapshot.json.
 Confirmed setup requires a user-opened loopback SSH tunnel to the lab vault.
 """
@@ -14,6 +16,7 @@ import csv
 import io
 import json
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -33,6 +36,8 @@ from scripts.deploy_lab import (
     load_lab,
 )
 from scripts.provision_minio import (
+    POLARIS_REALM,
+    POLARIS_SECRET_NAMES,
     SECRET_NAMES,
     _lab_vault,
     _vault_request as _raw_vault_request,
@@ -41,6 +46,10 @@ from scripts.provision_minio import (
 ROLES = ("reader", "writer", "reset")
 ROLE_SECRETS = {role: f"inventory-s3-{role}" for role in ROLES}
 MARKER = "__INVENTORY_DEMO_COMPLETED__"
+POLARIS_CLIENT_PREFIX = "POLARIS_FABRIC_CLIENT_ID="
+POLARIS_PRINCIPAL_SECRET = "polaris-fabric-principal"
+POLARIS_CATALOG = "inventory_v2"
+POLARIS_SCOPE = "PRINCIPAL_ROLE:inventory_fabric_writer"
 
 
 class SafeOperationError(RuntimeError):
@@ -153,7 +162,7 @@ def _status_metadata_ok(item: dict[str, Any]) -> bool:
     )
 
 
-def _run_vm(lab: Lab, name: str, script: str) -> None:
+def _run_vm(lab: Lab, name: str, script: str, *, value_prefix: str | None = None) -> str | None:
     path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -221,8 +230,23 @@ def _run_vm(lab: Lab, name: str, script: str) -> None:
         ):
             raise RuntimeError("The VM output sections were ambiguous; inspect the VM before retrying.")
         lines = lines[headers[0][0] + 1 : headers[1][0]]
-    if [line for line in lines if line.strip()] != [MARKER]:
+    return _vm_value([line for line in lines if line.strip()], value_prefix)
+
+
+def _vm_value(content: list[str], value_prefix: str | None) -> str | None:
+    """Accept only the marker, or one validated identifier line followed by the marker."""
+    if value_prefix is None:
+        if content != [MARKER]:
+            raise RuntimeError("The VM command output was unexpected; inspect the VM before retrying.")
+        return None
+    if (
+        len(content) != 2
+        or content[1] != MARKER
+        or not content[0].startswith(value_prefix)
+        or re.fullmatch(r"[A-Za-z0-9_-]{8,128}", content[0][len(value_prefix) :]) is None
+    ):
         raise RuntimeError("The VM command output was unexpected; inspect the VM before retrying.")
+    return content[0][len(value_prefix) :]
 
 
 def _ready_script(lab: Lab, ca: str) -> str:
@@ -317,7 +341,14 @@ printf '%s\\n' '{MARKER}'
 """
 
 
-def _clean_vault(vault: str, token: str, tunnel_port: int, *, identities_expected: bool = False) -> None:
+def _clean_vault(
+    vault: str,
+    token: str,
+    tunnel_port: int,
+    *,
+    identities_expected: bool = False,
+    polaris_expected: bool = False,
+) -> None:
     live = _vault_request(vault, token, "GET", "secrets", tunnel_port=tunnel_port)
     deleted = _vault_request(vault, token, "GET", "deletedsecrets", tunnel_port=tunnel_port)
     if not isinstance(live, dict) or not isinstance(deleted, dict):
@@ -338,8 +369,21 @@ def _clean_vault(vault: str, token: str, tunnel_port: int, *, identities_expecte
     expected_names = set(SECRET_NAMES)
     if identities_expected:
         expected_names.update(ROLE_SECRETS.values())
+    if polaris_expected:
+        expected_names.update(POLARIS_SECRET_NAMES)
     if names != expected_names or deleted.get("value") != [] or deleted.get("nextLink") is not None:
         raise ValueError("The dedicated vault contains unexpected live or deleted secrets.")
+
+
+def _clean_vault_for_state(
+    vault: str, token: str, tunnel_port: int, state: dict[str, Any], *, identities_expected: bool = False
+) -> None:
+    if state.get("polaris_secrets_provisioned") is True:
+        _clean_vault(vault, token, tunnel_port, identities_expected=identities_expected, polaris_expected=True)
+    elif identities_expected:
+        _clean_vault(vault, token, tunnel_port, identities_expected=True)
+    else:
+        _clean_vault(vault, token, tunnel_port)
 
 
 def _identity_values(endpoint: str) -> dict[str, str]:
@@ -364,6 +408,8 @@ def apply(
     _validate_tunnel_port(tunnel_port)
     with _state_lock(lab):
         state = _read_state(lab)
+        if bool(state.get("polaris_secrets_attempted")) != bool(state.get("polaris_secrets_provisioned")):
+            raise ValueError("A Polaris secret attempt is incomplete; inspect the vault before MinIO setup.")
         try:
             vault = _lab_vault(lab, state)
         except Exception:  # pylint: disable=broad-exception-caught
@@ -386,7 +432,7 @@ def apply(
             token = credential.get("accessToken") if isinstance(credential, dict) else None
             if not isinstance(token, str) or not token:
                 raise RuntimeError("Azure CLI did not return a Key Vault access token.")
-            _clean_vault(vault, token, tunnel_port, identities_expected=True)
+            _clean_vault_for_state(vault, token, tunnel_port, state, identities_expected=True)
             state["minio_recovery_attempted"] = True
             _write_state(_safe_output(lab.state_path), state)
             _run_vm(lab, name, _setup_script(vault, public, sources))
@@ -407,7 +453,7 @@ def apply(
         token = credential.get("accessToken") if isinstance(credential, dict) else None
         if not isinstance(token, str) or not token:
             raise RuntimeError("Azure CLI did not return a Key Vault access token.")
-        _clean_vault(vault, token, tunnel_port)
+        _clean_vault_for_state(vault, token, tunnel_port, state)
         values = _identity_values(public["endpoint"])
         state["minio_identity_attempted"] = True
         _write_state(_safe_output(lab.state_path), state)
@@ -421,9 +467,100 @@ def apply(
         _write_state(_safe_output(lab.state_path), state)
 
 
+def _polaris_script(lab: Lab, ca: str) -> str:
+    data = _encoded({"ca": ca, "host": lab.polaris_fqdn, "realm": POLARIS_REALM})
+    return f"""#!/bin/sh
+set -eu
+timeout 900 cloud-init status --wait >/dev/null 2>&1
+systemctl enable inventory-polaris.service >/dev/null 2>&1
+systemctl start inventory-polaris.service >/dev/null 2>&1
+python3 - <<'PY'
+import base64, http.client, json, re, ssl, sys
+data = json.loads(base64.b64decode("{data}"))
+context = ssl.create_default_context(cadata=data["ca"])
+connection = http.client.HTTPSConnection(data["host"], 8181, timeout=30, context=context)
+connection.request("GET", "/api/management/v1/catalogs", headers={{"Polaris-Realm": data["realm"]}})
+if connection.getresponse().status != 401:
+    print("Polaris TLS endpoint did not require authentication.", file=sys.stderr)
+    sys.exit(1)
+client_id = open("/var/lib/inventory-polaris/fabric-client-id", encoding="ascii").read().strip()
+if not re.fullmatch(r"[A-Za-z0-9_-]{{8,128}}", client_id):
+    sys.exit(1)
+print("{POLARIS_CLIENT_PREFIX}" + client_id)
+PY
+printf '%s\\n' '{MARKER}'
+"""
+
+
+def _polaris_vault_ready(vault: str, token: str, tunnel_port: int) -> None:
+    live = _vault_request(vault, token, "GET", "secrets", tunnel_port=tunnel_port)
+    rows = live.get("value") if isinstance(live, dict) else None
+    if not isinstance(rows, list) or live.get("nextLink") is not None:
+        raise RuntimeError("Key Vault returned an incomplete secret inventory.")
+    names = {
+        row["id"].rstrip("/").rsplit("/", 1)[-1]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    if len(names) != len(rows) or not set(POLARIS_SECRET_NAMES) <= names or POLARIS_PRINCIPAL_SECRET in names:
+        raise ValueError("The dedicated vault does not hold exactly the expected Polaris inputs.")
+
+
+def apply_polaris(lab: Lab, ca: str, tunnel_port: int) -> None:
+    """Start Polaris once on the owned VM and publish the Fabric principal secret to the lab vault."""
+    _validate_tunnel_port(tunnel_port)
+    if lab.polaris_fqdn is None:
+        raise ValueError("The lab configuration has no polaris_fqdn; Polaris is disabled.")
+    with _state_lock(lab):
+        state = _read_state(lab)
+        try:
+            vault = _lab_vault(lab, state)
+        except Exception:  # pylint: disable=broad-exception-caught
+            raise SafeOperationError("Lab vault verification failed; inspect before retrying.") from None
+        name = _owned_vm(lab, state)
+        if state.get("minio_setup_complete") is not True or state.get("polaris_secrets_provisioned") is not True:
+            raise ValueError("MinIO setup and Polaris secret provisioning must complete first.")
+        if state.get("polaris_setup_attempted"):
+            raise ValueError("A previous Polaris setup was attempted; inspect the VM and vault before any recovery.")
+        credential = _az(lab, "account", "get-access-token", "--resource", "https://vault.azure.net")
+        token = credential.get("accessToken") if isinstance(credential, dict) else None
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Azure CLI did not return a Key Vault access token.")
+        _polaris_vault_ready(vault, token, tunnel_port)
+        state["polaris_setup_attempted"] = True
+        _write_state(_safe_output(lab.state_path), state)
+        client_id = _run_vm(lab, name, _polaris_script(lab, ca), value_prefix=POLARIS_CLIENT_PREFIX)
+        secret = _vault_request(vault, token, "GET", "secrets/polaris-fabric-client-secret", tunnel_port=tunnel_port)
+        client_secret = secret.get("value") if isinstance(secret, dict) else None
+        if not isinstance(client_secret, str) or not client_secret:
+            raise RuntimeError("The Fabric principal secret is missing from the vault.")
+        principal = {
+            "realm": POLARIS_REALM,
+            "catalog": POLARIS_CATALOG,
+            "uri": f"https://{lab.polaris_fqdn}:8181/api/catalog",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "scope": POLARIS_SCOPE,
+        }
+        _vault_request(
+            vault,
+            token,
+            "PUT",
+            f"secrets/{POLARIS_PRINCIPAL_SECRET}",
+            json.dumps(principal, separators=(",", ":")),
+            tunnel_port=tunnel_port,
+        )
+        state["polaris_fabric_client_id"] = client_id
+        state["polaris_setup_complete"] = True
+        _write_state(_safe_output(lab.state_path), state)
+
+
 def _worker_entry(payload: dict[str, Any]) -> None:
     tunnel_port = _validate_tunnel_port(payload.get("vault_tunnel_port"))
     lab = load_lab(_safe_output(Path(payload["config"])))
+    if payload.get("polaris") is True:
+        apply_polaris(lab, public_ca(Path(payload["ca"]).read_text(encoding="ascii")), tunnel_port)
+        return
     public, sources = _public_inputs(lab, Path(payload["ca"]), Path(payload["seeds"]))
     if payload.get("retry_inspected_setup") is True:
         apply(lab, public, sources, tunnel_port, retry_inspected_setup=True)
@@ -461,12 +598,33 @@ def _run_worker(payload: dict[str, Any]) -> bool:
     return result.returncode == 0 and result.stdout == nonce.encode("ascii") and not result.stderr
 
 
+def _validate_mode(args: argparse.Namespace, lab: Lab) -> None:
+    """Validate local inputs for the selected setup mode before any Azure call."""
+    if args.polaris:
+        if args.seeds is not None or args.retry_inspected_setup or lab.polaris_fqdn is None:
+            raise ValueError("Polaris setup takes no seeds or retry option and needs polaris_fqdn.")
+        public_ca(args.ca_bundle.read_text(encoding="ascii"))
+        return
+    if args.seeds is None:
+        raise ValueError("MinIO setup requires --seeds.")
+    _public_inputs(lab, args.ca_bundle, args.seeds)
+
+
+def _plan_message(args: argparse.Namespace) -> str:
+    if args.polaris:
+        return "Plan only: start Polaris and publish its Fabric principal secret; no Azure calls."
+    if args.retry_inspected_setup:
+        return "Plan only: retry an inspected setup using existing identities; no Azure calls."
+    return "Plan only: start MinIO, provision scoped identities and seed two CSVs; no Azure calls."
+
+
 def main(argv: list[str] | None = None) -> int:
     """Print a plan unless both explicit confirmation and exclusivity are provided."""
-    parser = SafeArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--ca-bundle", type=Path, required=True)
-    parser.add_argument("--seeds", type=Path, required=True)
+    parser.add_argument("--seeds", type=Path)
+    parser.add_argument("--polaris", action="store_true", help="Start Polaris and publish its Fabric principal.")
     parser.add_argument("--vault-tunnel-port", type=int)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--exclusive-lab", action="store_true")
@@ -486,12 +644,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.confirm or args.vault_tunnel_port is not None:
             _validate_tunnel_port(args.vault_tunnel_port)
         lab = load_lab(_safe_output(args.config))
-        _public_inputs(lab, args.ca_bundle, args.seeds)
+        _validate_mode(args, lab)
         if not args.confirm:
-            if args.retry_inspected_setup:
-                print("Plan only: retry an inspected setup using existing identities; no Azure calls.")
-            else:
-                print("Plan only: start MinIO, provision scoped identities and seed two CSVs; no Azure calls.")
+            print(_plan_message(args))
             return 0
         if not args.exclusive_lab:
             raise ValueError("Confirmed setup requires --exclusive-lab.")
@@ -502,12 +657,17 @@ def main(argv: list[str] | None = None) -> int:
             "seeds": str(args.seeds),
             "vault_tunnel_port": args.vault_tunnel_port,
         }
+        if args.polaris:
+            payload["polaris"] = True
         if args.retry_inspected_setup:
             payload["retry_inspected_setup"] = True
         if not _run_worker(payload):
             raise SafeOperationError("Worker failed")
         stage = "Setup completed; local reporting"
-        print("Dedicated MinIO identities, synthetic seed and access checks completed.")
+        if args.polaris:
+            print("Polaris started; the Fabric principal secret was published to the lab vault.")
+        else:
+            print("Dedicated MinIO identities, synthetic seed and access checks completed.")
         return 0
     except (Exception, SystemExit):  # pylint: disable=broad-exception-caught
         message = {
