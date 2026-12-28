@@ -13,6 +13,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import types
 from unittest import mock
 
@@ -408,10 +409,135 @@ def test_apply_forwards_tunnel_to_all_vault_requests(polaris_provisioned, monkey
     assert [(method, path) for method, path, _, _ in calls] == [
         ("GET", "secrets"),
         ("GET", "deletedsecrets"),
-        *(("PUT", f"secrets/inventory-s3-{role}") for role in CALLER.ROLES),
+        ("PUT", "secrets/inventory-s3-reader-secret-key"),
+        ("PUT", "secrets/inventory-s3-writer"),
+        ("PUT", "secrets/inventory-s3-reset"),
     ]
+    assert calls[2][2] and not calls[2][2].startswith("{")
     assert all(port == PORT for _, _, _, port in calls)
     assert stored["minio_setup_complete"] is True
+
+
+@pytest.mark.parametrize("last_page", [[], [{"id": "deleted"}]])
+def test_deleted_secret_inventory_follows_empty_page(monkeypatch, last_page):
+    link = "https://vault.vault.azure.net:443/deletedsecrets?api-version=7.4&$skiptoken=a%2Fb"
+    request = mock.Mock(side_effect=[{"value": [], "nextLink": link}, {"value": last_page}])
+    monkeypatch.setattr(CALLER, "_vault_request", request)
+    if last_page:
+        with pytest.raises(ValueError, match="deleted secrets"):
+            CALLER._check_deleted_secrets("vault", "token", PORT)
+    else:
+        CALLER._check_deleted_secrets("vault", "token", PORT)
+    request.assert_called_with("vault", "token", "GET", "deletedsecrets?$skiptoken=a%2Fb", tunnel_port=PORT)
+
+
+def test_reader_upgrade_plans_without_cloud_calls(tmp_path, monkeypatch, capsys):
+    ca = tmp_path / "ca.pem"
+    ca.write_text("public", encoding="ascii")
+    monkeypatch.setattr(CALLER, "_safe_output", lambda path: path)
+    monkeypatch.setattr(CALLER, "public_ca", lambda text: text)
+    monkeypatch.setattr(CALLER, "load_lab", lambda _: LAB)
+    args = ["--config", "config", "--ca-bundle", str(ca), "--upgrade-reader"]
+    assert CALLER.main(args) == 0
+    assert "Plan only: add inventory-reader and inventory-s3-reader-secret-key" in capsys.readouterr().out
+    assert CALLER.main([*args, "--confirm", "--vault-tunnel-port", str(PORT)]) == 1
+    assert CALLER.main([*args, "--polaris"]) == 1
+    upgrade = mock.Mock()
+    monkeypatch.setattr(CALLER, "upgrade_reader", upgrade)
+    monkeypatch.setattr(CALLER, "_run_worker", lambda payload: CALLER._worker_entry(payload) is None)
+    assert CALLER.main([*args, "--confirm", "--exclusive-lab", "--vault-tunnel-port", str(PORT)]) == 0
+    upgrade.assert_called_once_with(LAB, "public", PORT)
+
+
+def test_reader_upgrade_preserves_legacy_secret_and_never_rotates_on_retry(monkeypatch):
+    monkeypatch.setattr(CALLER, "_safe_output", lambda path: path)
+    monkeypatch.setattr(CALLER, "_state_lock", lambda _: contextlib.nullcontext())
+    state = {"minio_setup_complete": True, "polaris_setup_complete": True}
+    names = {
+        *CALLER.SECRET_NAMES,
+        *CALLER.POLARIS_SECRET_NAMES,
+        CALLER.POLARIS_PRINCIPAL_SECRET,
+        "inventory-s3-reader",
+        "inventory-s3-writer",
+        "inventory-s3-reset",
+    }
+    LAB.state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(CALLER, "_read_state", lambda _: json.loads(LAB.state_path.read_text(encoding="utf-8")))
+    monkeypatch.setattr(CALLER, "_lab_vault", lambda *_: "vault")
+    monkeypatch.setattr(CALLER, "_owned_vm", lambda *_: "inventory-minio")
+    monkeypatch.setattr(CALLER, "_az", lambda *_: {"accessToken": "synthetic-token"})
+    monkeypatch.setattr(CALLER, "_vault_names", lambda *_: names)
+
+    def check_attempt_recorded(*_args, **_kwargs):
+        saved = json.loads(LAB.state_path.read_text(encoding="utf-8"))
+        assert saved["reader_upgrade_attempted"] is True and "reader_upgrade_complete" not in saved
+
+    write = mock.Mock(side_effect=check_attempt_recorded)
+    run = mock.Mock()
+    monkeypatch.setattr(CALLER, "_vault_request", write)
+    monkeypatch.setattr(CALLER, "_run_vm", run)
+    names.add(CALLER.READER_SECRET)
+    with pytest.raises(ValueError, match="original v2.0 vault"):
+        CALLER.upgrade_reader(LAB, "public", PORT)
+    write.assert_not_called()
+    names.remove(CALLER.READER_SECRET)
+    CALLER.upgrade_reader(LAB, "public", PORT)
+    assert write.call_args.args[2:4] == ("PUT", "secrets/inventory-s3-reader-secret-key")
+    password = write.call_args.args[4]
+    script = run.call_args.args[2]
+    assert password and password not in script and password not in LAB.state_path.read_text(encoding="utf-8")
+    assert json.loads(LAB.state_path.read_text(encoding="utf-8"))["reader_upgrade_complete"] is True
+    with pytest.raises(ValueError, match="previous reader upgrade"):
+        CALLER.upgrade_reader(LAB, "public", PORT)
+    write.assert_called_once()
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("policy_matches", [True, False])
+def test_reader_vm_only_attaches_verified_policy(tmp_path, monkeypatch, policy_matches):
+    script = CALLER._reader_script(LAB, "vault", "public")
+    embedded = script.split("2>&1\n", 1)[1].split("\nPY\n", 1)[0]
+    values = {
+        "minio-root-user": "root",
+        "minio-root-password": "root-secret",
+        "inventory-s3-reader": '{"access_key":"legacy"}',
+        "inventory-s3-reader-secret-key": "new-secret",
+    }
+    startup = {
+        "_token": lambda: "token",
+        "_read_json": lambda url, _: {"value": values[url.split("/secrets/")[1].split("?")[0]]},
+    }
+    changes = []
+
+    def mc(command, **kwargs):
+        args = command[4:]
+        if args[:3] == ["admin", "user", "list"]:
+            return types.SimpleNamespace(stdout='{"accessKey":"legacy"}')
+        if args[:3] == ["admin", "policy", "info"]:
+            policy = json.loads((ROOT / "infra" / "minio" / "reader-policy.json").read_text(encoding="utf-8"))
+            if not policy_matches:
+                policy["Statement"][1]["Action"].append("s3:PutObject")
+            Path(args[-1]).write_text(json.dumps(policy), encoding="utf-8")
+        elif args[0] == "admin":
+            changes.append((args, kwargs["input"]))
+        elif args[0] == "ls":
+            assert "inventory-reader:" in kwargs["env"]["MC_HOST_inventory"]
+            return types.SimpleNamespace(stdout="seed.csv")
+        return types.SimpleNamespace(stdout="")
+
+    monkeypatch.setattr("runpy.run_path", lambda _: startup)
+    monkeypatch.setattr(subprocess, "run", mc)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", lambda **_: contextlib.nullcontext(str(tmp_path)))
+    if policy_matches:
+        exec(embedded, {})  # pylint: disable=exec-used
+        assert changes == [
+            (["admin", "user", "add", "inventory", "inventory-reader"], "new-secret\n"),
+            (["admin", "policy", "attach", "inventory", "inventory-lab-reader", "--user", "inventory-reader"], None),
+        ]
+    else:
+        with pytest.raises(ValueError, match="Unexpected reader policy"):
+            exec(embedded, {})  # pylint: disable=exec-used
+        assert not changes
 
 
 def test_apply_blocks_incomplete_polaris_secret_attempt(monkeypatch):
@@ -1395,7 +1521,7 @@ def test_remote_helper_failure_does_not_emit_stderr(tmp_path):
     values = {
         "minio-root-user": "synthetic-root",
         "minio-root-password": "synthetic-secret",
-        "inventory-s3-reader": json.dumps({"access_key": "reader", "secret_key": "synthetic-secret"}),
+        "inventory-s3-reader-secret-key": "synthetic-secret",
         "inventory-s3-reset": json.dumps({"access_key": "reset", "secret_key": "synthetic-secret"}),
         "inventory-s3-polaris": json.dumps({"access_key": "polaris", "secret_key": "synthetic-secret"}),
         "inventory-s3-writer": json.dumps(
@@ -1434,6 +1560,10 @@ def test_remote_helper_failure_does_not_emit_stderr(tmp_path):
     assert len(calls) == 2
     assert calls[0][1]["capture_output"] is True
     assert calls[1][0][1:] == ["--confirm"]
+    assert json.loads(calls[1][1]["input"])["users"]["reader"] == {
+        "access_key": "inventory-reader",
+        "secret_key": "synthetic-secret",
+    }
     assert "synthetic-secret" not in stdout.getvalue() + stderr.getvalue() + script
     assert "Private VM setup failed" in script
 

@@ -169,7 +169,8 @@ def _vault_request(  # pylint: disable=too-many-arguments
     *,
     tunnel_port: int,
 ) -> Any:
-    url = f"https://{vault_name}.vault.azure.net/{path}?api-version=7.4"
+    separator = "&" if "?" in path else "?"
+    url = f"https://{vault_name}.vault.azure.net/{path}{separator}api-version=7.4"
     payload = None if value is None else json.dumps({"value": value}).encode("utf-8")
     request = Request(url, data=payload, method=method, headers={"Authorization": f"Bearer {token}"})
     if payload is not None:
