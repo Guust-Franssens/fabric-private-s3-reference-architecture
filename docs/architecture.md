@@ -26,7 +26,7 @@ transformations. PyIceberg writes Iceberg data files to S3 over the private rout
 table metadata through the Polaris Iceberg REST Catalog. Polaris uses PostgreSQL for persistent catalog state;
 PostgreSQL must remain private to the Linux service network.
 
-The [disposable routing probe](polaris-v2-development-spec.md#disposable-connectivity-experiment) first verified
+A disposable routing probe first verified
 private DNS and TLS to both hostnames through one managed private endpoint. A dedicated two-VM v2 lab then ran the
 notebook end to end over that route. The tagged Delta lab stays on the S3-only route.
 

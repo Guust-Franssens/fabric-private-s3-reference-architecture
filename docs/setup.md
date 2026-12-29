@@ -1,9 +1,10 @@
 # Setup and replay
 
-For the v2.2 candidate, choose **one** path: [switch an upgraded v2.1 lab](#switch-an-existing-v21-lab) or
+For v2.2, choose **one** path: [switch an upgraded v2.1 lab](#switch-an-existing-v21-lab) or
 [deploy a new lab](#experimental-dedicated-lab). Neither is unattended. For the previous MinIO deployment
 and reader upgrade, use the [v2.1.0 instructions](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.1.0/docs/setup.md).
-The [v2.0 spec](polaris-v2-development-spec.md) records the earlier MinIO results. The
+The [v2.0.0 spec](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.0.0/docs/polaris-v2-development-spec.md)
+records the earlier MinIO results. The
 [v2.2 rehearsal](#v22-rehearsal-results) exposed a rollback limitation in the OneLake read path.
 
 The v2 deployment, provisioning, setup and reset commands require full option names. Omitting `--confirm`

@@ -9,7 +9,7 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
   </a>
 </p>
 
-> **v2.2 candidate, not ready for release:** The existing Fabric notebook wrote all five tables to
+> **v2.2 known limitations:** The existing Fabric notebook wrote all five tables to
 > [RustFS 1.1.0](https://github.com/rustfs/rustfs/releases/tag/1.1.0) without changing the connection or
 > shortcuts. Resuming RustFS restored SQL reads, and OneLake converted a new Gold snapshot. A full scoped
 > reset and unchanged notebook replay on RustFS then passed through OneLake and SQL. Some later
@@ -40,8 +40,8 @@ A disposable Fabric/Azure probe first verified private DNS and hostname-verified
 managed private endpoint; the two-VM v2 lab then used that route end to end. The v2 deployment helper requires
 `--polaris-route-verified`, in addition to its `--confirm --exclusive-lab` cost and ownership gates.
 
-The v1 Delta writer and its acceptance evidence remain in the `v1.0.0` tag. The v2 design and acceptance boundary
-are described in the [development spec](docs/polaris-v2-development-spec.md). The diagram above is editable in
+The v1 Delta writer and its acceptance evidence remain in the `v1.0.0` tag. The original v2 design and MinIO
+acceptance record remain in the [`v2.0.0` development spec](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.0.0/docs/polaris-v2-development-spec.md). The diagram above is editable in
 [SVG](docs/architecture.svg), with a [high-resolution PNG](docs/architecture.png) and an
 [Excalidraw schematic](docs/architecture.excalidraw); [architecture notes](docs/architecture.md) distinguish
 the v1 baseline from the v2 catalog path.
