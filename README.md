@@ -11,9 +11,10 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 
 > **v2.2 candidate, not ready for release:** The existing Fabric notebook wrote all five tables to
 > [RustFS 1.1.0](https://github.com/rustfs/rustfs/releases/tag/1.1.0) without changing the connection or
-> shortcuts. Resuming RustFS restored SQL reads, and OneLake converted a new Gold snapshot. Some later
+> shortcuts. Resuming RustFS restored SQL reads, and OneLake converted a new Gold snapshot. A full scoped
+> reset and unchanged notebook replay on RustFS then passed through OneLake and SQL. Some later
 > conversion checks reported `SYSTEM` errors. Rolling back to MinIO restored the files and catalog but
-> left the virtual Delta tables pointing at RustFS files.
+> left the virtual Delta tables pointing at RustFS files. A fresh RustFS deployment has not been run live.
 > See the [rehearsal results](docs/setup.md#v22-rehearsal-results) before attempting a switch.
 
 ## Version boundary and data paths

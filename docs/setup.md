@@ -153,6 +153,15 @@ snapshot. OneLake published Delta version 3 about 15 seconds later. Its transact
 reference and added the new one. Both files contained identical rows, and SQL returned 373 units. The other
 four tables stayed at version 2. The file transition and snapshot ID prove freshness here, not the unchanged sum.
 
+**A scoped reset and replay passed on RustFS.** `reset_demo.py --confirm`, run on the storage VM, passed its
+preflight and had Polaris drop and purge all five tables. The Gold path held 11 objects, including the extra
+snapshot above, and every fixed table path was empty afterwards. One run of the unchanged notebook then committed
+five new snapshots. Its OneLake check passed for every table within 41 to 102 seconds. Each virtual Delta log's
+latest transaction referenced the new snapshot ID, removed the purged file and added the new one. The SQL
+endpoint first read a purged file (error `24703`); a metadata refresh fixed that. SQL then returned the expected
+counts, the new execution ID in both Gold tables and 373 units in each. SQL reads need both VMs running, because
+OneLake reads every file through the gateway.
+
 Treat `latest_conversion_log.txt` as the result of the latest attempt, not the current table version.
 Compare the source snapshot ID with the virtual Delta transaction, then read its active files. A failed
 attempt can leave readable data behind, and a successful log alone did not prove the rollback took effect.
