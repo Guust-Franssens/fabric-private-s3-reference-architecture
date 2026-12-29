@@ -27,6 +27,7 @@ credentials/
 data/**/*_state.json
 data/generated/
 minio-data/
+rustfs-data/
 *.log
 # Node diagnostic reports can contain environment variables.
 report.[0-9]*.json

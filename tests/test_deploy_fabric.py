@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from scripts import deploy_fabric, deploy_lab, fabric_api, provision_minio
+from scripts import deploy_fabric, deploy_lab, fabric_api, provision_rustfs
 from tests.support import public_certificate, write_lab_record
 
 _real_publish_wait = deploy_fabric._wait_publish_operation  # pylint: disable=protected-access
@@ -3085,17 +3085,17 @@ def test_reentrant_provisioning_fails_fast_without_clobbering_workspace_state(
     def interleaved(method: str, endpoint: str, payload: dict[str, Any] | None = None) -> fabric_api.Response:
         if (method, endpoint) == ("post", "workspaces"):
             with pytest.raises(RuntimeError, match="in use"):
-                provision_minio.provision(lab, "cert", "key", tunnel_port=19443)
+                provision_rustfs.provision(lab, "cert", "key", tunnel_port=19443)
         return request(method, endpoint, payload)
 
     monkeypatch.setattr(fabric_api, "request", interleaved)
     deploy_fabric.deploy(lab, target)
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
     assert state["fabric_workspace_id"] == fabric_service.ids["workspace"]
-    assert "minio_secrets_attempted" not in state
+    assert "rustfs_secrets_attempted" not in state
 
 
-@pytest.mark.parametrize("first", ["fabric", "minio"])
+@pytest.mark.parametrize("first", ["fabric", "rustfs"])
 def test_concurrent_operations_cannot_clobber_state_in_either_order(
     fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
     fabric_service: _FabricService,
@@ -3126,16 +3126,16 @@ def test_concurrent_operations_cannot_clobber_state_in_either_order(
             if first == "fabric":
                 deploy_fabric.deploy(lab, target)
             else:
-                provision_minio.provision(lab, "cert", "key", tunnel_port=19443)
+                provision_rustfs.provision(lab, "cert", "key", tunnel_port=19443)
         except Exception as error:  # pylint: disable=broad-exception-caught
             errors.append(error)
 
     monkeypatch.setattr(fabric_api, "request", paused_request)
-    monkeypatch.setattr(provision_minio, "_lab_vault", paused_vault)
-    monkeypatch.setattr(provision_minio, "_safe_output", lambda path: path)
-    monkeypatch.setattr(provision_minio, "_az", lambda *_args: {"accessToken": "token"})
+    monkeypatch.setattr(provision_rustfs, "_lab_vault", paused_vault)
+    monkeypatch.setattr(provision_rustfs, "_safe_output", lambda path: path)
+    monkeypatch.setattr(provision_rustfs, "_az", lambda *_args: {"accessToken": "token"})
     monkeypatch.setattr(
-        provision_minio,
+        provision_rustfs,
         "_vault_request",
         lambda _vault, _token, method, _path, _value=None, *, tunnel_port: {"value": []} if method == "GET" else None,
     )
@@ -3145,7 +3145,7 @@ def test_concurrent_operations_cannot_clobber_state_in_either_order(
         assert entered.wait(20)
         with pytest.raises(RuntimeError, match="in use"):
             if first == "fabric":
-                provision_minio.provision(lab, "cert", "key", tunnel_port=19443)
+                provision_rustfs.provision(lab, "cert", "key", tunnel_port=19443)
             else:
                 deploy_fabric.deploy(lab, target)
     finally:
@@ -3153,15 +3153,15 @@ def test_concurrent_operations_cannot_clobber_state_in_either_order(
         thread.join(20)
     assert not thread.is_alive()
     assert not errors
-    if first == "minio":
+    if first == "rustfs":
         deploy_fabric.deploy(lab, target)
     else:
-        provision_minio.provision(lab, "cert", "key", tunnel_port=19443)
+        provision_rustfs.provision(lab, "cert", "key", tunnel_port=19443)
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
     assert state["fabric_workspace_id"] == fabric_service.ids["workspace"]
-    assert state["minio_secrets_provisioned"] is True
+    assert state["rustfs_secrets_provisioned"] is True
     with pytest.raises(ValueError, match="already recorded"):
-        provision_minio.provision(lab, "cert", "key", tunnel_port=19443)
+        provision_rustfs.provision(lab, "cert", "key", tunnel_port=19443)
     assert json.loads(lab.state_path.read_text(encoding="utf-8")) == state
     monkeypatch.setattr(deploy_lab, "_az", lambda *_args: (_ for _ in ()).throw(AssertionError("Azure called")))
     with pytest.raises(ValueError, match="Fabric workspace"):

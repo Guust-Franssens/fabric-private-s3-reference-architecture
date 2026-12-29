@@ -13,7 +13,8 @@ param gatewayAdminUsername string
 @secure()
 param gatewayAdminPassword string
 
-@description('Linux MinIO VM administrator name.')
+// Preserve the original VM, disk, NIC, parameter and output names across storage engine changes.
+@description('Linux storage VM administrator name.')
 param minioAdminUsername string
 
 @description('OpenSSH public key used to access the Linux VM through Bastion.')
@@ -28,7 +29,7 @@ param s3Fqdn string
 @description('Size of the Windows gateway VM.')
 param gatewayVmSize string = 'Standard_D4s_v5'
 
-@description('Size of the Linux MinIO VM.')
+@description('Size of the Linux storage VM.')
 param minioVmSize string = 'Standard_D2s_v5'
 
 @description('Optional private Polaris hostname for a new v2 lab. Empty preserves the S3-only route.')
@@ -554,16 +555,16 @@ resource gatewayVm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
   }
 }
 
-var minioStartScript = replace(loadTextContent('minio_start.py'), '\n', '\n      ')
+var rustfsStartScript = replace(loadTextContent('rustfs_start.py'), '\n', '\n      ')
 var polarisStartScript = replace(loadTextContent('polaris_start.py'), '\n', '\n      ')
 var polarisCompose = replace(loadTextContent('polaris-compose.json'), '\n', '\n      ')
-var minioCloudInit = replace(
+var rustfsCloudInit = replace(
   replace(
     replace(
       replace(
         replace(
           replace(
-            replace(loadTextContent('minio-cloud-init.yaml'), '__MINIO_START_SCRIPT__', minioStartScript),
+            replace(loadTextContent('rustfs-cloud-init.yaml'), '__RUSTFS_START_SCRIPT__', rustfsStartScript),
             '__POLARIS_START_SCRIPT__',
             polarisStartScript
           ),
@@ -576,7 +577,7 @@ var minioCloudInit = replace(
       '__S3_FQDN__',
       s3Fqdn
     ),
-    '__MINIO_IP__',
+    '__STORAGE_IP__',
     minioIp
   ),
   '__VAULT_URI__',
@@ -596,7 +597,7 @@ resource minioVm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
     osProfile: {
       computerName: 'inventory-minio'
       adminUsername: minioAdminUsername
-      customData: base64(minioCloudInit)
+      customData: base64(rustfsCloudInit)
       linuxConfiguration: {
         disablePasswordAuthentication: true
         ssh: {

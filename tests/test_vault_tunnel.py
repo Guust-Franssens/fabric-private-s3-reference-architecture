@@ -16,8 +16,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 
-from infra import minio_start
-from scripts import provision_minio
+from infra import rustfs_start
+from scripts import provision_rustfs
 
 VAULT = "kv-abcdefghijklm"
 HOSTNAME = f"{VAULT}.vault.azure.net"
@@ -128,9 +128,9 @@ def _tls_vault(tmp_path: Path) -> Iterator[tuple[int, ssl.SSLContext, list[str],
 def test_tunnel_uses_vault_hostname_and_does_not_use_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The loopback tunnel still authenticates the vault and sends the expected request."""
     with _tls_vault(tmp_path) as (port, context, names, seen):
-        monkeypatch.setattr(provision_minio.ssl, "create_default_context", lambda: context)
+        monkeypatch.setattr(provision_rustfs.ssl, "create_default_context", lambda: context)
         monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-        result = provision_minio._vault_request(  # pylint: disable=protected-access
+        result = provision_rustfs._vault_request(  # pylint: disable=protected-access
             VAULT, "synthetic-token", "GET", "secrets", tunnel_port=port
         )
     assert result == {"value": []}
@@ -141,9 +141,9 @@ def test_tunnel_uses_vault_hostname_and_does_not_use_proxy(tmp_path: Path, monke
 def test_tunnel_rejects_a_certificate_for_another_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A loopback listener cannot impersonate the intended vault using another TLS identity."""
     with _tls_vault(tmp_path) as (port, context, names, seen):
-        monkeypatch.setattr(provision_minio.ssl, "create_default_context", lambda: context)
+        monkeypatch.setattr(provision_rustfs.ssl, "create_default_context", lambda: context)
         with pytest.raises(RuntimeError):
-            provision_minio._vault_request(  # pylint: disable=protected-access
+            provision_rustfs._vault_request(  # pylint: disable=protected-access
                 "kv-abcdefghijklz", "synthetic-token", "GET", "secrets", tunnel_port=port
             )
     assert names == ["kv-abcdefghijklz.vault.azure.net"]
@@ -175,7 +175,7 @@ def test_vm_vault_requests_do_not_follow_redirects_or_use_proxies(monkeypatch: p
     monkeypatch.setenv("no_proxy", "")
     try:
         with pytest.raises(HTTPError) as error:
-            minio_start._read_json(  # pylint: disable=protected-access
+            rustfs_start._read_json(  # pylint: disable=protected-access
                 f"http://127.0.0.1:{server.server_port}/original",
                 {"Authorization": "Bearer synthetic-token"},
             )
@@ -195,9 +195,9 @@ def test_vm_managed_identity_request_uses_metadata_header(monkeypatch: pytest.Mo
         seen.append((url, headers))
         return {"access_token": "synthetic-token"}
 
-    monkeypatch.setattr(minio_start, "_read_json", fake_read)
-    assert minio_start._token() == "synthetic-token"  # pylint: disable=protected-access
+    monkeypatch.setattr(rustfs_start, "_read_json", fake_read)
+    assert rustfs_start._token() == "synthetic-token"  # pylint: disable=protected-access
     assert len(seen) == 1
-    assert seen[0][0].startswith(minio_start.IDENTITY_ENDPOINT + "?")
+    assert seen[0][0].startswith(rustfs_start.IDENTITY_ENDPOINT + "?")
     assert "resource=https%3A%2F%2Fvault.azure.net" in seen[0][0]
     assert seen[0][1] == {"Metadata": "true"}

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from infra import polaris_start
-from scripts import deploy_lab, provision_minio, setup_minio
+from scripts import deploy_lab, provision_rustfs, setup_rustfs
 from tests.support import isolated_lab, tls_pair
 
 INFRA = Path(__file__).resolve().parents[1] / "infra"
@@ -18,16 +18,16 @@ CONFIG = {
     "POLARIS_VAULT_URL": "https://kv-abcdefghijklm.vault.azure.net/",
     "POLARIS_FQDN": "polaris.example.com",
     "S3_FQDN": "s3.example.com",
-    "MINIO_HOST_IP": "10.76.1.5",
+    "STORAGE_HOST_IP": "10.76.1.5",
 }
 SECRET_MARK = "SECRETVALUEDONOTPRINT"
 
 
 def _raw_secrets() -> dict[str, str]:
     certificate, key, ca = tls_pair("polaris.example.com")
-    values = provision_minio.polaris_values(certificate, key, ca)
+    values = provision_rustfs.polaris_values(certificate, key, ca)
     values["polaris-fabric-client-secret"] = SECRET_MARK
-    return values | {"minio-root-user": "rootuser", "minio-root-password": "root/pass:word@"}
+    return values
 
 
 # ---- Compose service contract -------------------------------------------------------------------------------------
@@ -56,7 +56,7 @@ def test_postgres_is_private_durable_and_healthy() -> None:
 def test_polaris_publishes_only_tls_8181_on_the_private_address() -> None:
     """The REST port is HTTPS-only; the health/management port stays inside the container."""
     polaris = COMPOSE["services"]["polaris"]
-    assert polaris["ports"] == ["${MINIO_HOST_IP:?}:8181:8181"]
+    assert polaris["ports"] == ["${STORAGE_HOST_IP:?}:8181:8181"]
     env = polaris["environment"]
     assert env["QUARKUS_HTTP_SSL_PORT"] == "8181" and env["QUARKUS_HTTP_INSECURE_REQUESTS"] == "disabled"
     assert env["polaris.realm-context.require-header"] == "true"
@@ -81,12 +81,11 @@ def test_compose_contains_no_secret_values() -> None:
 
 def test_storage_policies_separate_polaris_writes_from_shortcut_reads() -> None:
     """Polaris writes only Iceberg objects; the gateway reader can read Iceberg without write access."""
-    policy = json.loads((INFRA / "minio" / "polaris-policy.json").read_text(encoding="utf-8"))
-    assert policy == polaris_start.STORAGE_POLICY
+    policy = json.loads((INFRA / "rustfs" / "polaris-policy.json").read_text(encoding="utf-8"))
     text = json.dumps(policy)
     assert all(word not in text for word in ("staging", "bronze", "silver", "gold"))
     assert "fabric-inventory-demo/iceberg/*" in text and '"*"' not in text
-    reader = json.loads((INFRA / "minio" / "reader-policy.json").read_text(encoding="utf-8"))
+    reader = json.loads((INFRA / "rustfs" / "reader-policy.json").read_text(encoding="utf-8"))
     reader_statements = reader["Statement"]
     reader_gets = [statement for statement in reader_statements if "s3:GetObject" in statement["Action"]]
     assert len(reader_gets) == 1
@@ -98,24 +97,15 @@ def test_storage_policies_separate_polaris_writes_from_shortcut_reads() -> None:
     assert not {"s3:PutObject", "s3:DeleteObject"} & {
         action for statement in reader_statements for action in statement["Action"]
     }
-    assert "iceberg" not in (INFRA / "minio" / "writer-policy.json").read_text(encoding="utf-8")
-    reset = json.loads((INFRA / "minio" / "reset-policy.json").read_text(encoding="utf-8"))
+    reset = json.loads((INFRA / "rustfs" / "reset-policy.json").read_text(encoding="utf-8"))
     reset_listing = [statement for statement in reset["Statement"] if "s3:ListBucket" in statement["Action"]]
     assert len(reset_listing) == 1
-    assert {"iceberg", "iceberg/*"} <= set(reset_listing[0]["Condition"]["StringLike"]["s3:prefix"])
+    assert reset_listing[0]["Condition"]["StringLike"]["s3:prefix"] == ["iceberg/*"]
     assert reset_listing[0]["Action"] == ["s3:ListBucket"]
-    admin_source = (INFRA / "minio" / "lab_admin.go").read_text(encoding="utf-8")
-    go_reader = re.search(r'"reader": `([^`]*)`', admin_source)
-    assert go_reader is not None
-    assert json.loads(go_reader.group(1)) == reader
-    go_reset = re.search(r'"reset":\s*`([^`]*)`', admin_source)
-    assert go_reset is not None
-    assert json.loads(go_reset.group(1)) == reset
-    test_source = (INFRA / "minio" / "lab_admin_test.go").read_text(encoding="utf-8")
-    for role, expected in (("reader", reader), ("reset", reset)):
-        fixture = re.search(rf'"{role}":\s*json\.RawMessage\(`([^`]*)`\)', test_source)
-        assert fixture is not None
-        assert json.loads(fixture.group(1)) == expected
+    assert {action for statement in reset["Statement"] for action in statement["Action"]} == {
+        "s3:ListBucket",
+        "s3:GetBucketVersioning",
+    }
 
 
 def test_catalog_targets_iceberg_prefix_with_catalog_scoped_purge() -> None:
@@ -141,7 +131,7 @@ def test_catalog_targets_iceberg_prefix_with_catalog_scoped_purge() -> None:
         {"POLARIS_FQDN": ""},
         {"POLARIS_FQDN": "s3.example.com"},
         {"POLARIS_FQDN": "polaris.s3.example.com"},
-        {"MINIO_HOST_IP": "20.1.2.3"},
+        {"STORAGE_HOST_IP": "20.1.2.3"},
         {"POLARIS_VAULT_URL": "https://attacker.example.com/"},
     ],
 )
@@ -196,33 +186,6 @@ def test_write_files_replaces_stale_bind_directories(tmp_path: Path) -> None:
         assert (tmp_path / "secrets" / "polaris-tls-key").stat().st_mode & 0o777 == 0o400
 
 
-def test_storage_identity_keeps_root_credentials_out_of_argv(tmp_path: Path) -> None:
-    """The MinIO root secret is passed via the environment and the policy is attached when missing."""
-    calls: list[tuple[list[str], dict[str, str]]] = []
-
-    def run(command: list[str], env: dict[str, str], _stage: str, **_: Any) -> str:
-        calls.append((command, env))
-        return '{"policyName":""}' if "info" in command else ""
-
-    values = polaris_start.parse_secrets(_raw_secrets())
-    original = polaris_start.MC
-    polaris_start.MC = tmp_path / "mc"
-    polaris_start.MC.write_text("", encoding="utf-8")
-    try:
-        polaris_start.ensure_storage_identity(polaris_start.settings(CONFIG), values, tmp_path, run)
-    finally:
-        polaris_start.MC = original
-    assert all("root/pass:word@" not in " ".join(command) for command, _ in calls)
-    assert calls[0][1]["MC_HOST_inventory"].startswith("https://rootuser:root%2Fpass%3Aword%40@s3.example.com:9000")
-    assert calls[-1][0][-5:] == [
-        "attach",
-        "inventory",
-        polaris_start.POLICY_NAME,
-        "--user",
-        values["storage"]["access_key"],
-    ]
-
-
 def test_stack_starts_database_schema_bootstrap_then_polaris() -> None:
     """The realm bootstrap runs only after the schema exists; Polaris starts last."""
     stages: list[str] = []
@@ -249,11 +212,8 @@ class _FakeClient(polaris_start.PolarisClient):
             return 200, {"access_token": "token"}
         if method == "GET" and path.endswith(f"/catalogs/{polaris_start.CATALOG}"):
             return (200, self.catalog) if self.catalog else (404, None)
-        if method == "PUT" and path.endswith(f"/catalogs/{polaris_start.CATALOG}"):
-            assert self.catalog is not None
-            storage = self.catalog.get("storageConfigInfo", {}) | body["storageConfigInfo"]
-            self.catalog = self.catalog | {"storageConfigInfo": storage}
-            return 200, self.catalog
+        if method == "GET" and path.endswith("/namespaces"):
+            return 200, {"namespaces": []}
         if method == "GET" and path.endswith(f"/principals/{polaris_start.PRINCIPAL}"):
             return 200, {"clientId": "0123456789abcdef"}
         if method == "GET":
@@ -283,26 +243,21 @@ def test_catalog_bootstrap_resets_the_fabric_secret_and_grants_one_catalog() -> 
     }
 
 
-def test_existing_catalog_disables_kms_policies_with_version_guard() -> None:
-    """Existing MinIO catalogs disable KMS with optimistic concurrency."""
+def test_restart_checks_the_existing_writer_without_resetting_it() -> None:
+    """Keep the original Fabric binding and reject loss of the catalog, principal or STS."""
     config = polaris_start.settings(CONFIG)
     catalog = polaris_start._catalog(config)  # pylint: disable=protected-access
-    storage = catalog["storageConfigInfo"] | {"kmsUnavailable": False}
-    existing = catalog | {"storageConfigInfo": storage, "entityVersion": 12}
-    client = _FakeClient(existing)
-
-    polaris_start.bootstrap_catalog(client, config, polaris_start.parse_secrets(_raw_secrets()))
-
-    update = next(
-        body
-        for method, path, body in client.calls
-        if method == "PUT" and path == "/api/management/v1/catalogs/inventory_v2"
-    )
-    assert update == {
-        "storageConfigInfo": storage | {"kmsUnavailable": True},
-        "currentEntityVersion": 12,
-    }
-    assert client.catalog["storageConfigInfo"]["kmsUnavailable"] is True
+    values = polaris_start.parse_secrets(_raw_secrets())
+    client = _FakeClient(catalog)
+    previous = "0123456789abcdef"
+    assert polaris_start.bootstrap_catalog(client, config, values, existing_id=previous) == previous
+    assert all(method == "GET" or path.endswith("/oauth/tokens") for method, path, _ in client.calls)
+    assert client.calls[-2][2]["client_id"] == previous
+    assert client.calls[-1][1].endswith("/namespaces")
+    disabled = catalog | {"storageConfigInfo": catalog["storageConfigInfo"] | {"stsUnavailable": True}}
+    for existing, identifier in ((None, previous), (catalog, "wrong-id"), (disabled, previous)):
+        with pytest.raises(polaris_start.StartupError):
+            polaris_start.bootstrap_catalog(_FakeClient(existing), config, values, existing_id=identifier)
 
 
 def test_existing_catalog_with_another_location_is_rejected() -> None:
@@ -370,7 +325,7 @@ def test_template_routes_polaris_only_in_an_opted_in_lab() -> None:
 
 def test_cloud_init_installs_polaris_without_enabling_it() -> None:
     """The unit and assets are written at boot, but only confirmed setup enables Polaris."""
-    cloud_init = (INFRA / "minio-cloud-init.yaml").read_text(encoding="utf-8")
+    cloud_init = (INFRA / "rustfs-cloud-init.yaml").read_text(encoding="utf-8")
     for placeholder in ("__POLARIS_START_SCRIPT__", "__POLARIS_COMPOSE__", "__POLARIS_FQDN__", "__S3_FQDN__"):
         assert placeholder in cloud_init
     assert "inventory-polaris" not in cloud_init.split("runcmd:", 1)[1]
@@ -421,8 +376,8 @@ def test_polaris_provisioning_is_plan_only_without_confirmation(
 ) -> None:
     """Plan mode validates the Polaris hostname certificate locally and never calls Azure."""
     lab, config_path = _polaris_lab(tmp_path, monkeypatch)
-    monkeypatch.setattr(provision_minio, "_safe_output", lambda path: path)
-    monkeypatch.setattr(provision_minio, "_az", lambda *_: pytest.fail("Azure was called"))
+    monkeypatch.setattr(provision_rustfs, "_safe_output", lambda path: path)
+    monkeypatch.setattr(provision_rustfs, "_az", lambda *_: pytest.fail("Azure was called"))
     certificate, key, ca = tls_pair(lab.polaris_fqdn or "")
     paths = {}
     for name, value in (("server.crt", certificate), ("server.key", key), ("ca.crt", ca)):
@@ -430,49 +385,50 @@ def test_polaris_provisioning_is_plan_only_without_confirmation(
         paths[name].write_text(value, encoding="ascii")
     args = ["--config", str(config_path), "--certificate", str(paths["server.crt"]), "--private-key"]
     args += [str(paths["server.key"]), "--ca-bundle", str(paths["ca.crt"]), "--polaris"]
-    assert provision_minio.main(args) == 0
-    assert provision_minio.main([*args, "--confirm", "--vault-tunnel-port", "18443"]) == 1
+    assert provision_rustfs.main(args) == 0
+    assert provision_rustfs.main([*args, "--confirm", "--vault-tunnel-port", "18443"]) == 1
     output = capsys.readouterr()
     assert "Plan only" in output.out and "exclusive-lab" in output.err
     assert key.splitlines()[1] not in output.out + output.err
     s3_certificate, _, _ = tls_pair("s3.example.com")
     paths["server.crt"].write_text(s3_certificate, encoding="ascii")
-    assert provision_minio.main(args) == 1
+    assert provision_rustfs.main(args) == 1
 
 
 def test_polaris_values_have_the_documented_shapes() -> None:
     """The lead integration contract depends on these exact names and JSON keys."""
     certificate, key, ca = tls_pair("polaris.example.com")
-    values = provision_minio.polaris_values(certificate, key, ca)
-    assert tuple(values) == provision_minio.POLARIS_SECRET_NAMES
+    values = provision_rustfs.polaris_values(certificate, key, ca)
+    assert tuple(values) == provision_rustfs.POLARIS_SECRET_NAMES
     assert set(json.loads(values["polaris-root-credentials"])) == {"realm", "client_id", "client_secret"}
     assert set(json.loads(values["polaris-storage-identity"])) == {"access_key", "secret_key"}
-    polaris_start.parse_secrets(values | {"minio-root-user": "u", "minio-root-password": "p"})
+    assert set(polaris_start.SECRET_NAMES) == set(values)
+    polaris_start.parse_secrets(values)
 
 
 def test_setup_polaris_plan_only_and_run_output_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Plan mode makes no Azure calls; VM output must be exactly the client ID line then the marker."""
     lab, config_path = _polaris_lab(tmp_path, monkeypatch)
-    monkeypatch.setattr(setup_minio, "_safe_output", lambda path: path)
-    monkeypatch.setattr(setup_minio, "_raw_az", lambda *_: pytest.fail("Azure was called"))
+    monkeypatch.setattr(setup_rustfs, "_safe_output", lambda path: path)
+    monkeypatch.setattr(setup_rustfs, "_raw_az", lambda *_: pytest.fail("Azure was called"))
     _, _, ca = tls_pair("polaris.example.com")
     ca_path = config_path.parent / "ca.crt"
     ca_path.write_text(ca, encoding="ascii")
-    assert setup_minio.main(["--config", str(config_path), "--ca-bundle", str(ca_path), "--polaris"]) == 0
+    assert setup_rustfs.main(["--config", str(config_path), "--ca-bundle", str(ca_path), "--polaris"]) == 0
 
     def run_with(message: str) -> Any:
         monkeypatch.setattr(
-            setup_minio,
+            setup_rustfs,
             "_az",
             lambda *_: {"value": [{"code": "ProvisioningState/succeeded", "message": message}]},
         )
-        return setup_minio._run_vm(  # pylint: disable=protected-access
-            lab, "inventory-minio", "#!/bin/sh\n", value_prefix=setup_minio.POLARIS_CLIENT_PREFIX
+        return setup_rustfs._run_vm(  # pylint: disable=protected-access
+            lab, "inventory-minio", "#!/bin/sh\n", value_prefix=setup_rustfs.POLARIS_CLIENT_PREFIX
         )
 
-    good = f"Enable succeeded:\n[stdout]\nPOLARIS_FABRIC_CLIENT_ID=0123456789abcdef\n{setup_minio.MARKER}\n[stderr]\n"
+    good = f"Enable succeeded:\n[stdout]\nPOLARIS_FABRIC_CLIENT_ID=0123456789abcdef\n{setup_rustfs.MARKER}\n[stderr]\n"
     assert run_with(good) == "0123456789abcdef"
     with pytest.raises(RuntimeError):
         run_with(good.replace("0123456789abcdef", "bad id;rm"))
     with pytest.raises(RuntimeError):
-        run_with(f"Enable succeeded:\n[stdout]\n{setup_minio.MARKER}\n[stderr]\n")
+        run_with(f"Enable succeeded:\n[stdout]\n{setup_rustfs.MARKER}\n[stderr]\n")

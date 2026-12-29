@@ -1,4 +1,4 @@
-"""Start the private Apache Polaris catalog on the MinIO VM.
+"""Start the private Apache Polaris catalog on the storage VM.
 
 Runs as root from inventory-polaris.service. Every secret comes from Key Vault through the VM's managed
 identity, is written only to the systemd runtime tmpfs, and is never printed. The Compose project keeps
@@ -22,15 +22,14 @@ import ssl
 import subprocess
 import sys
 from typing import Any, Callable
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 RUN_DIR = Path("/run/inventory-polaris")
 STATE_DIR = Path("/var/lib/inventory-polaris")
 COMPOSE_FILE = Path("/etc/inventory-polaris/compose.json")
-MINIO_STARTUP = Path("/usr/local/bin/inventory-minio-start.py")
-MC = Path("/usr/local/bin/mc")
-MC_MODULE = "github.com/minio/mc@7394ce0dd2a80935aded936b09fa12cbb3cb8096"
-PROJECT = "inventory-polaris"
+STORAGE_STARTUP = Path("/usr/local/bin/inventory-rustfs-start.py")
+# A separate Compose project keeps the v2.1 database volume intact for rollback.
+PROJECT = "inventory-polaris-rustfs"
 POLARIS_UID = 10000
 POLARIS_GID = 10001
 POLARIS_PORT = 8181
@@ -41,12 +40,9 @@ CATALOG = "inventory_v2"
 CATALOG_ROLE = "inventory_writer"
 PRINCIPAL = "inventory_fabric"
 PRINCIPAL_ROLE = "inventory_fabric_writer"
-# MinIO's AssumeRole ignores the role; Polaris requires a syntactically valid ARN.
+# Polaris requires a syntactically valid ARN; RustFS scopes sessions by user and inline policy.
 ROLE_ARN = "arn:aws:iam::000000000000:role/inventory-polaris"
-POLICY_NAME = "inventory-polaris-iceberg"
 SECRET_NAMES = (
-    "minio-root-user",
-    "minio-root-password",
     "polaris-tls-cert",
     "polaris-tls-key",
     "polaris-ca-bundle",
@@ -56,24 +52,6 @@ SECRET_NAMES = (
     "polaris-storage-identity",
     "polaris-fabric-client-secret",
 )
-# Must equal infra/minio/polaris-policy.json: Polaris and its vended credentials see only iceberg/.
-STORAGE_POLICY = {
-    "Version": "2012-10-17",
-    "Statement": [
-        {"Effect": "Allow", "Action": ["s3:GetBucketLocation"], "Resource": [f"arn:aws:s3:::{BUCKET}"]},
-        {
-            "Effect": "Allow",
-            "Action": ["s3:ListBucket"],
-            "Resource": [f"arn:aws:s3:::{BUCKET}"],
-            "Condition": {"StringLike": {"s3:prefix": ["iceberg", "iceberg/*"]}},
-        },
-        {
-            "Effect": "Allow",
-            "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-            "Resource": [f"arn:aws:s3:::{BUCKET}/iceberg/*"],
-        },
-    ],
-}
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _HOST = re.compile(r"(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 _CERTIFICATE = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
@@ -98,16 +76,16 @@ def settings(environ: dict[str, str]) -> dict[str, str]:
     if polaris == s3 or polaris.endswith("." + s3) or s3.endswith("." + polaris):
         raise StartupError("POLARIS_FQDN must be distinct from and not nested with S3_FQDN.")
     try:
-        address = ipaddress.IPv4Address(environ.get("MINIO_HOST_IP", ""))
+        address = ipaddress.IPv4Address(environ.get("STORAGE_HOST_IP", ""))
     except ValueError:
-        raise StartupError("MINIO_HOST_IP must be an IPv4 address.") from None
+        raise StartupError("STORAGE_HOST_IP must be an IPv4 address.") from None
     if not address.is_private:
-        raise StartupError("MINIO_HOST_IP must be a private address.")
+        raise StartupError("STORAGE_HOST_IP must be a private address.")
     return {"vault": vault.rstrip("/"), "polaris_fqdn": polaris, "s3_fqdn": s3, "host_ip": str(address)}
 
 
 def fetch_secrets(vault: str, helpers: dict[str, Any]) -> dict[str, str]:
-    """Read secrets with the VM identity using the MinIO startup's hardened, proxy-free helpers."""
+    """Fetch only Polaris inputs, never storage administrator credentials."""
     token = helpers["_token"]()
     values = {}
     for name in SECRET_NAMES:
@@ -164,7 +142,6 @@ def parse_secrets(raw: dict[str, str]) -> dict[str, Any]:
     return {
         "root": root,
         "storage": storage,
-        "minio_root": {"user": raw["minio-root-user"], "password": raw["minio-root-password"]},
         "postgres_password": raw["polaris-postgres-password"],
         "token_key": raw["polaris-token-key"],
         "fabric_secret": raw["polaris-fabric-client-secret"],
@@ -196,8 +173,6 @@ def runtime_files(values: dict[str, Any]) -> dict[str, tuple[str, int, int, int]
         "secrets/polaris-tls-cert": (values["tls_cert"], *polaris),
         "secrets/polaris-tls-key": (values["tls_key"], *polaris),
         "secrets/polaris-token-key": (values["token_key"], *polaris),
-        "mc/certs/CAs/inventory-private-ca.pem": (values["ca_pem"], 0, 0, 0o444),
-        "storage-policy.json": (json.dumps(STORAGE_POLICY), 0, 0, 0o400),
     }
     for index, certificate in enumerate(values["cas"], 1):
         files[f"ca/ca-{index}.pem"] = (certificate + "\n", 0, 0, 0o444)
@@ -208,7 +183,7 @@ def write_files(
     files: dict[str, tuple[str, int, int, int]], root: Path, chown: Callable[[Path, int, int], None] | None = None
 ) -> None:
     """Replace stale runtime content, including directories Docker may create at missing bind sources."""
-    for directory in ("secrets", "ca", "mc"):
+    for directory in ("secrets", "ca"):
         if (root / directory).is_symlink():
             raise StartupError("Runtime directories must not be symbolic links.")
         shutil.rmtree(root / directory, ignore_errors=True)
@@ -234,44 +209,10 @@ def _run(command: list[str], env: dict[str, str], stage: str, *, timeout: int = 
     return result.stdout
 
 
-def ensure_storage_identity(
-    config: dict[str, str], values: dict[str, Any], root: Path, run: Callable[..., str] = _run
-) -> None:
-    """Create or refresh the MinIO user Polaris uses for S3 and STS; it can touch only iceberg/."""
-    base = {key: value for key, value in os.environ.items() if key in ("PATH", "LANG")}
-    if not MC.exists():
-        build = base | {
-            "GOPATH": "/var/cache/inventory-minio-go",
-            "GOMODCACHE": "/var/cache/inventory-minio-go/pkg/mod",
-            "GOCACHE": "/var/cache/inventory-minio-build",
-            "GOBIN": str(MC.parent),
-            "GOTOOLCHAIN": "auto",
-        }
-        run(["go", "install", MC_MODULE], build, "Building the pinned MinIO client", timeout=1800)
-    minio = values["minio_root"]
-    env = base | {
-        "MC_HOST_inventory": (
-            f"https://{quote(minio['user'], safe='')}:{quote(minio['password'], safe='')}@{config['s3_fqdn']}:9000"
-        ),
-        "SSL_CERT_FILE": str(root / "mc" / "certs" / "CAs" / "inventory-private-ca.pem"),
-    }
-    mc = [str(MC), "--config-dir", str(root / "mc"), "--quiet", "--no-color"]
-    access, secret = values["storage"]["access_key"], values["storage"]["secret_key"]
-    run([*mc, "admin", "policy", "create", "inventory", POLICY_NAME, str(root / "storage-policy.json")], env, "Policy")
-    run([*mc, "admin", "user", "add", "inventory", access, secret], env, "Storage identity")
-    info = run([*mc, "--json", "admin", "user", "info", "inventory", access], env, "Storage identity check")
-    try:
-        policies = str(json.loads(info).get("policyName", "")).split(",")
-    except (json.JSONDecodeError, AttributeError):
-        raise StartupError("Storage identity check returned invalid JSON.") from None
-    if POLICY_NAME not in policies:
-        run([*mc, "admin", "policy", "attach", "inventory", POLICY_NAME, "--user", access], env, "Policy attachment")
-
-
 def start_stack(config: dict[str, str], run: Callable[..., str] = _run) -> None:
     """Start PostgreSQL, create the metastore schema, bootstrap the realm and start Polaris."""
     env = {key: value for key, value in os.environ.items() if key in ("PATH", "LANG", "DOCKER_HOST")}
-    env |= {"S3_FQDN": config["s3_fqdn"], "MINIO_HOST_IP": config["host_ip"]}
+    env |= {"S3_FQDN": config["s3_fqdn"], "STORAGE_HOST_IP": config["host_ip"]}
     compose = ["docker", "compose", "--project-name", PROJECT, "--file", str(COMPOSE_FILE)]
     run(["docker", "compose", "version"], env, "Docker Compose check", timeout=60)
     run([*compose, "up", "--detach", "--wait", "postgres"], env, "PostgreSQL start")
@@ -362,31 +303,43 @@ def _catalog(config: dict[str, str]) -> dict[str, Any]:
             "pathStyleAccess": True,
             "region": "us-east-1",
             "roleArn": ROLE_ARN,
-            # MinIO implements STS but not KMS; avoid Polaris adding unsupported KMS actions.
+            # This lab uses STS without KMS actions in the session policy.
             "kmsUnavailable": True,
         },
     }
 
 
-def bootstrap_catalog(client: PolarisClient, config: dict[str, str], values: dict[str, Any]) -> str:
-    """Idempotently ensure the catalog, writer roles and Fabric principal; return its client ID."""
-    root = values["root"]
+def _authenticate(client: PolarisClient, client_id: str, secret: str, role: str) -> None:
+    client.token = None
     status, token = client.request(
         "POST",
         "/api/catalog/v1/oauth/tokens",
         form={
             "grant_type": "client_credentials",
-            "client_id": root["client_id"],
-            "client_secret": root["client_secret"],
-            "scope": "PRINCIPAL_ROLE:ALL",
+            "client_id": client_id,
+            "client_secret": secret,
+            "scope": f"PRINCIPAL_ROLE:{role}",
         },
     )
-    if status != 200 or not isinstance(token, dict) or not isinstance(token.get("access_token"), str):
-        raise StartupError("Polaris did not issue a root token.")
+    if (
+        status != 200
+        or not isinstance(token, dict)
+        or not isinstance(token.get("access_token"), str)
+        or not token["access_token"]
+    ):
+        raise StartupError("Polaris did not issue a token.")
     client.token = token["access_token"]
+
+
+def bootstrap_catalog(
+    client: PolarisClient, config: dict[str, str], values: dict[str, Any], *, existing_id: str | None = None
+) -> str:
+    """Bootstrap a new lab once. On restarts verify the existing binding without resetting its secret."""
+    root = values["root"]
+    _authenticate(client, root["client_id"], root["client_secret"], "ALL")
     management = "/api/management/v1"
     status, existing = client.request("GET", f"{management}/catalogs/{CATALOG}")
-    if status == 404:
+    if status == 404 and existing_id is None:
         client.expect("POST", f"{management}/catalogs", {201}, {"catalog": _catalog(config)})
     elif status != 200 or not isinstance(existing, dict):
         raise StartupError(f"Polaris catalog lookup returned HTTP {status}.")
@@ -400,28 +353,19 @@ def bootstrap_catalog(client: PolarisClient, config: dict[str, str], values: dic
             for key in ("storageType", "allowedLocations", "endpoint", "pathStyleAccess")
         ):
             raise StartupError("The existing Polaris catalog does not target the isolated iceberg/ prefix.")
-        if storage.get("kmsUnavailable") is not True:
-            client.expect(
-                "PUT",
-                f"{management}/catalogs/{CATALOG}",
-                {200},
-                {
-                    "storageConfigInfo": storage | {"kmsUnavailable": True},
-                    **(
-                        {"currentEntityVersion": existing["entityVersion"]}
-                        if isinstance(existing.get("entityVersion"), int)
-                        and not isinstance(existing.get("entityVersion"), bool)
-                        else {}
-                    ),
-                },
-            )
-            status, existing = client.request("GET", f"{management}/catalogs/{CATALOG}")
-            if (
-                status != 200
-                or not isinstance(existing, dict)
-                or (existing.get("storageConfigInfo") or {}).get("kmsUnavailable") is not True
-            ):
-                raise StartupError("The Polaris catalog could not disable unsupported KMS policies.")
+        if (
+            storage.get("kmsUnavailable") is not True
+            or storage.get("stsEndpoint") != expected["stsEndpoint"]
+            or storage.get("stsUnavailable")
+        ):
+            raise StartupError("The existing Polaris catalog must use the lab STS endpoint without KMS.")
+    if existing_id is not None:
+        principal = client.expect("GET", f"{management}/principals/{PRINCIPAL}", {200})
+        if not existing_id or not isinstance(principal, dict) or principal.get("clientId") != existing_id:
+            raise StartupError("The recorded Fabric principal does not match Polaris.")
+        _authenticate(client, existing_id, values["fabric_secret"], PRINCIPAL_ROLE)
+        client.expect("GET", f"/api/catalog/v1/{CATALOG}/namespaces", {200})
+        return existing_id
     if client.request("GET", f"{management}/principals/{PRINCIPAL}")[0] == 404:
         client.expect("POST", f"{management}/principals", {201}, {"principal": {"name": PRINCIPAL}})
     principal = client.expect("GET", f"{management}/principals/{PRINCIPAL}", {200})
@@ -474,17 +418,18 @@ def main() -> int:
     try:
         config = settings(dict(os.environ))
         stage = "Key Vault"
-        values = parse_secrets(fetch_secrets(config["vault"], runpy.run_path(str(MINIO_STARTUP))))
+        values = parse_secrets(fetch_secrets(config["vault"], runpy.run_path(str(STORAGE_STARTUP))))
         stage = "runtime files"
         write_files(runtime_files(values), RUN_DIR, os.chown)  # pylint: disable=no-member  # Linux VM bootstrap only.
-        stage = "storage identity"
-        ensure_storage_identity(config, values, RUN_DIR)
         stage = "containers"
         start_stack(config)
         stage = "catalog bootstrap"
-        client_id = bootstrap_catalog(PolarisClient(config, values["ca_pem"]), config, values)
-        STATE_DIR.mkdir(mode=0o755, exist_ok=True)
-        (STATE_DIR / "fabric-client-id").write_text(client_id + "\n", encoding="ascii")
+        marker = STATE_DIR / "fabric-client-id"
+        existing_id = marker.read_text(encoding="ascii").strip() if marker.exists() else None
+        client_id = bootstrap_catalog(PolarisClient(config, values["ca_pem"]), config, values, existing_id=existing_id)
+        if existing_id is None:
+            STATE_DIR.mkdir(mode=0o755, exist_ok=True)
+            marker.write_text(client_id + "\n", encoding="ascii")
         return 0
     except StartupError as error:
         print(f"Polaris startup failed: {error}", file=sys.stderr)
