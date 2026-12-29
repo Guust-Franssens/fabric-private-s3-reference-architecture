@@ -91,6 +91,9 @@ uv run python -m scripts.bind_notebook --help
 ```
 
 It does not embed credentials or change Fabric. Publish the bound copy only after configuring the prerequisites.
+The lab's private TLS certificates expire; [renew or rotate them](docs/setup.md#renew-or-rotate-tls-certificates)
+with `scripts.rotate_tls`. Each step restarts both servers briefly; the notebook rebind between steps is
+yours to do, and the tool takes your word for it (`--notebook-trusts-ca`).
 
 ## Boundaries
 
