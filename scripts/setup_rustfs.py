@@ -161,13 +161,15 @@ def _status_metadata_ok(item: dict[str, Any]) -> bool:
     )
 
 
-def _run_vm(lab: Lab, name: str, script: str, *, value_prefix: str | None = None) -> str | None:
+def _run_vm(  # pylint: disable=too-many-locals
+    lab: Lab, name: str, script: str, *, value_prefix: str | None = None, windows: bool = False
+) -> str | None:
     path = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            suffix=".sh",
+            suffix=".ps1" if windows else ".sh",
             prefix="inventory-run-",
             dir=lab.state_path.parent,
             delete=False,
@@ -185,7 +187,7 @@ def _run_vm(lab: Lab, name: str, script: str, *, value_prefix: str | None = None
             "--name",
             name,
             "--command-id",
-            "RunShellScript",
+            "RunPowerShellScript" if windows else "RunShellScript",
             "--scripts",
             f"@{path}",
         )

@@ -218,3 +218,18 @@ def test_ambiguous_vm_results_fail_closed(lab: deploy_lab.Lab, monkeypatch: pyte
     with pytest.raises(RuntimeError):
         setup._run_vm(lab, "inventory-minio", "synthetic")
     assert not list(lab.state_path.parent.glob("inventory-run-*.sh"))
+
+
+def test_windows_vm_commands_run_as_powershell(lab: deploy_lab.Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def azure(_lab: deploy_lab.Lab, *arguments: str) -> dict:
+        script = Path(arguments[arguments.index("--scripts") + 1].removeprefix("@"))
+        calls.append((arguments[arguments.index("--command-id") + 1], script.suffix))
+        stdout = {"code": "ComponentStatus/StdOut/succeeded", "message": setup.MARKER}
+        return {"value": [stdout, {"code": "ComponentStatus/StdErr/succeeded", "message": ""}]}
+
+    monkeypatch.setattr(setup, "_raw_az", azure)
+    setup._run_vm(lab, "inventory-gw", "Write-Output marker", windows=True)
+    setup._run_vm(lab, "inventory-minio", "echo marker")
+    assert calls == [("RunPowerShellScript", ".ps1"), ("RunShellScript", ".sh")]

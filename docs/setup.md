@@ -66,8 +66,9 @@ Confirmed switch and rollback commands take the same exclusive VM lock. This doe
 other clients. Keep them stopped during either operation.
 
 1. Confirm exclusive control, stop all writers and check the original staging and five table reads. Verify
-   both TLS certificates and CA are valid for the entire rehearsal. If renewal is necessary, handle it first,
-   including gateway, Polaris and notebook trust. Save the existing Fabric connection ID and shortcut targets.
+   both TLS certificates and CA are valid for the entire rehearsal. If renewal is necessary, renew them manually
+   first, including gateway, Polaris and notebook trust: `scripts.rotate_tls` refuses to run before the switch.
+   Save the existing Fabric connection ID and shortcut targets.
    Keep a separate backup of anything needed. The local rollback copy is on the same disk.
 2. Use the **existing** lab config, ignored ownership record and public CA. Generate the two CSVs per
    [README](../README.md) if missing. Open the [private vault tunnel](#private-vault-tunnel).
@@ -314,6 +315,9 @@ uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cach
 uv run python -m scripts.setup_rustfs --config .cache\lab.json --ca-bundle .cache\ca.crt --polaris
 ```
 
+After a [TLS rotation](#renew-or-rotate-tls-certificates), pass `.cache\lab-ca-bundle-<lab-id>.pem` instead of
+`.cache\ca.crt` wherever these commands take `--ca-bundle`.
+
 The first two commands provision the vault. The third starts RustFS and applies the [policies](../infra/rustfs/).
 The last starts PostgreSQL and Polaris and publishes `polaris-fabric-principal`.
 If a setup attempt fails or its outcome is ambiguous, inspect the recorded state and lab before any recovery; do not
@@ -326,6 +330,8 @@ helper imports the checked-in Environment and notebook definitions and binds the
 uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt
 uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "Operations-Private Inventory Dev" --capacity-id <capacity-guid> --ca-bundle .cache\ca.crt --confirm --exclusive-lab --polaris-route-verified
 ```
+
+After a TLS rotation, the current bundle is `.cache\lab-ca-bundle-<lab-id>.pem`, not `.cache\ca.crt`.
 
 The helper records asynchronous operation IDs before polling, so known in-progress operations can be resumed with
 the same command. If a request's outcome is unknown, or an item creation fails, it stops rather than creating a
@@ -464,6 +470,98 @@ uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint ht
 The helper validates the fixed table paths and bucket state before requesting Polaris purges. It never accepts
 credentials on the command line or prints secret values. Inspect the plan and the target environment before using
 `--confirm`.
+
+## Renew or rotate TLS certificates
+
+Four places trust the lab CA. RustFS and Polaris read the `polaris-ca-bundle` secret every time they start;
+Polaris imports it into its Java trust store. The gateway machine trusts the CA in its LocalMachine Root store,
+and the bound notebook embeds it. Operator-side tools that take `--ca-bundle` (`setup_rustfs`, `deploy_fabric`,
+`bind_notebook`) need the current bundle file too. The two endpoints serve the certificates in the `minio-tls-*`
+(RustFS) and `polaris-tls-*` secrets. `scripts.rotate_tls` changes them in an order in which every client trusts
+the served certificates after each step, apart from the brief service restarts:
+
+| Step | What changes | Interruption |
+| --- | --- | --- |
+| `new-ca` | Creates a 10-year RSA 3072 CA locally. Its key is DPAPI-encrypted in `.cache\lab-ca-<lab-id>.key.dpapi` | None |
+| `trust` | The bundle becomes every still-valid CA plus the new CA; the gateway trusts the new CA | Service restarts |
+| Rebind | `deploy_fabric deploy` with the trusted bundle updates the notebook definition | None |
+| `swap` | Issues 1-year server certificates from the new CA and writes them to Key Vault | Service restarts |
+| `retire` | The bundle becomes the new CA only; the previous CAs leave the gateway's Root store | Service restarts |
+| Rebind | `deploy_fabric deploy` with the CA-only bundle | None |
+
+Each restart is brief, the Polaris JVM being the slowest; stop notebook runs and shortcut reads first. After every
+restart the helper connects from the storage VM to both endpoints, checking the hostname, the chain against the
+bundle that phase expects, and the exact certificate served. After `trust`, `swap` and `retire` it also reads RustFS
+from the gateway machine through Windows trust. A **routine renewal** under an unchanged CA runs `swap` alone: the
+bundle, gateway and notebook already trust the CA. `status` shows, without contacting Azure, the local CA's expiry
+plus the server certificate expiry and the earliest CA expiry in the trusted bundle as recorded by the last `trust`,
+`swap` or `retire`. `trust` prints both deadlines: swap before the served certificates expire, retire and rebind
+before the oldest CA in the bundle expires.
+
+Start both VMs and open the [private vault tunnel](#private-vault-tunnel). Each command prints its plan and makes no
+Azure calls until `--confirm` is added:
+
+```powershell
+uv run python -m scripts.rotate_tls status --config .cache\lab.json
+uv run python -m scripts.rotate_tls new-ca --config .cache\lab.json --confirm
+uv run python -m scripts.rotate_tls trust --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
+# Rebind with the command that trust prints, for example:
+uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "<workspace>" --capacity-id <capacity-id> --ca-bundle .cache\lab-ca-bundle-<lab-id>.pem --polaris-route-verified --confirm --exclusive-lab
+uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebook-trusts-ca
+uv run python -m scripts.rotate_tls retire --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
+# Rebind again with the CA-only bundle that retire prints.
+```
+
+- Retire and rebind **before the oldest previous CA expires**. The notebook refuses to run while any CA in its
+  bundle is outside its validity window, and the binders refuse such a bundle. `retire` prints the deadline.
+- `swap --notebook-trusts-ca` attests that the notebook was rebound after `trust`. The helper cannot read the
+  notebook definition. Routine renewals do not need the flag.
+- Each completed step leaves Key Vault consistent, so a VM restart between steps is safe. If `swap` fails after
+  writing secrets, it puts back the previous key and certificate of every secret it wrote and says whether that
+  worked; the failure is recorded and `retire` refuses to run. If the restore worked, Key Vault again holds a
+  matching pair per endpoint: inspect the storage VM and rerun `swap`. If the restore failed, a restart may pair a
+  new key with an old certificate and RustFS then fails to start, retrying every 30 seconds. Rerun `swap` at once
+  (it works while RustFS is retrying), or restore the previous secret versions that Key Vault keeps.
+- If the storage step cannot stop RustFS within 60 seconds it asks systemd to start it again and fails; inspect the
+  VM before rerunning.
+- Back up the CA certificate and its key file. Only the Windows user that created the key file can decrypt it.
+  Only `new-ca` and `swap` need the key. If it is lost before `swap`, run `new-ca --replace` and `trust` again. If it
+  is lost after `swap`, finish with `retire`; the next renewal is then a full rollover rather than `swap` alone. Use
+  the current `.cache\lab-ca-bundle-<lab-id>.pem` wherever a VM-side tool asks for `--ca-bundle`.
+- `retire` removes from the gateway's Root store only previous lab CAs: those recorded by `trust` and any CA named
+  like the lab CA. It leaves other CAs in the bundle alone and lists any it found.
+- Rotation does not change the Fabric connection, shortcuts or managed private endpoints; the forwarder passes TLS
+  through. It requires the RustFS lab with Polaris and refuses to run while MinIO is the active store.
+
+**A full CA rollover passed on the RustFS lab.** The steps above ran in order, each exiting successfully;
+`retire` took under three minutes. Afterwards Key Vault, the gateway's Root store and the bound notebook held only
+the new CA. Shortcut reads through the gateway returned both staging files byte for byte. A scoped reset and
+notebook replay then committed all five tables (146, 1, 144, 6 and 7 rows; 373 units), passed the OneLake check
+for every table within 39 to 83 seconds, and reconciled in SQL after a metadata refresh. Availability during the
+restarts was not measured, and the expired-chain recovery below was tested offline only.
+
+### Recovering an expired chain
+
+If only the served certificates expired and the lab CA created by an earlier `new-ca` is still valid, run `swap`
+alone, as in a routine renewal: it issues new certificates from that CA, and `new-ca` refuses while the CA exists.
+
+If the CA itself has expired, or the served certificates expired and the lab has no usable CA key (as before its
+first rotation), clients already fail and normal `trust` refuses because it cannot prove the servers present
+verifiable certificates. Recover with an explicit flag, then finish quickly. Add `--replace` to `new-ca` if an earlier
+`new-ca` CA exists, for example one that expired or whose key file is lost:
+
+```powershell
+uv run python -m scripts.rotate_tls new-ca --config .cache\lab.json --confirm
+uv run python -m scripts.rotate_tls trust --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --current-expired
+# Rebind with the bundle that trust prints, then:
+uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebook-trusts-ca
+uv run python -m scripts.rotate_tls retire --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
+# Rebind again with the CA-only bundle that retire prints.
+```
+
+With `--current-expired`, `trust` updates the bundle and the gateway but skips the storage restart and the served
+certificate checks, and prints a warning. It refuses the flag while the current certificates still verify. `swap`
+and `retire` then verify the new certificates as usual.
 
 ## Costs and cleanup
 
