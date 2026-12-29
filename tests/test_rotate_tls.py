@@ -516,7 +516,10 @@ _STUBS = {
 
 def _run_storage(tmp_path: Path, lab: deploy_lab.Lab, minio: str, present: int) -> tuple[int, list[str]]:
     for name, body in _STUBS.items():
-        (tmp_path / name).write_text("#!/bin/sh\n" + body, encoding="ascii", newline="\n")
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\n" + body, encoding="ascii", newline="\n")
+        # Linux PATH lookup skips files without the execute bit and would run the real tools instead.
+        stub.chmod(0o755)
     log = tmp_path / "log"
     log.write_text("", encoding="ascii")
     (tmp_path / "log.n").write_text(str(present), encoding="ascii")
