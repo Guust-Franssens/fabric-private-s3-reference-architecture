@@ -476,8 +476,11 @@ Each v2.3 notebook runs its cells in order: it checks the two raw files, builds 
 eight data tests), verifies the committed tables, publishes its dbt artifacts and OpenLineage events, and finally
 checks its five OneLake table shortcuts (`onelake_interop`). A failed OneLake check does not fail the run; it means
 OneLake interoperability was not shown for that run. Conversion can take several minutes after a commit, so
-`ONELAKE_TIMEOUT_SECONDS` defaults to `600`. After the run, the SQL analytics endpoint may list new tables only after
-a metadata refresh (the endpoint's `refreshMetadata` API).
+`ONELAKE_TIMEOUT_SECONDS` defaults to `600`. The check reads the five tables concurrently: in the lab, one Spark read
+of a converted table shortcut took three to four minutes, almost all of it spent loading the virtual Delta log, and
+reading the tables one after another took about 18 minutes. The deadline is checked between polling passes and never
+interrupts a read, so the check can end after the deadline. After the run, the SQL analytics endpoint may list new
+tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
 
 A rerun rebuilds the engine's five tables in place; no reset is needed between runs. `EXECUTION_ID` is written to
 the tables and names the output folders, `Files/exports/dbt/<engine>/<execution-id>/` and

@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import time
 from types import ModuleType, SimpleNamespace
 from uuid import uuid4
@@ -251,8 +252,9 @@ class Reader:
         return self
 
     def load(self, uri: str) -> Frame:
-        """Row count of the fake OneLake Delta view; never a local file read."""
+        """Row count of the fake OneLake Delta view; never a local file read, never outside the cell's job group."""
         assert self.options == {"format": "delta"}
+        assert self.engine.job_group() == FakeSpark.CELL_JOB_GROUP, "Delta read without the cell's Spark job group"
         return Frame([{} for _ in range(self.engine.onelake.row_count(uri))], [], self.engine)
 
     def text(self, uri: str, *, wholetext: bool) -> Frame:
@@ -361,6 +363,8 @@ class CatalogApi:
 class FakeSpark:
     """Only the SparkSession surfaces the notebook uses."""
 
+    CELL_JOB_GROUP = "notebook-cell"
+
     def __init__(self, folder: Path, source_uri: str) -> None:
         self.folder, self.source_uri = folder, source_uri
         self.conf = FakeConf()
@@ -368,6 +372,23 @@ class FakeSpark:
         self.catalog = CatalogApi(self)
         self.views = {}
         self.onelake = None
+        # Spark local properties are per thread: only the thread running the cell starts with its job group.
+        self.local = threading.local()
+        self.local.job_group = self.CELL_JOB_GROUP
+
+    def job_group(self) -> str | None:
+        """The calling thread's Spark job group."""
+        return getattr(self.local, "job_group", None)
+
+    def inheritable_thread_target(self, target):
+        """pyspark.inheritable_thread_target: the target runs with the job group of the thread that wrapped it."""
+        job_group = self.job_group()
+
+        def wrapped(*args, **kwargs):
+            self.local.job_group = job_group
+            return target(*args, **kwargs)
+
+        return wrapped
 
     @property
     def read(self) -> Reader:
@@ -816,6 +837,7 @@ def notebook_run(  # pylint: disable=too-many-locals,too-many-statements
     )
     source_uri = namespace["source_path"](workspace_id, lakehouse_id, namespace["RAW_SHORTCUT_PATH"])
     namespace["spark"] = FakeSpark(raw_folder, source_uri)
+    namespace["inheritable_thread_target"] = namespace["spark"].inheritable_thread_target
     calls, exits, posts = [], [], []
     output.mkdir()
     iceberg_root = f"{output.resolve().as_posix()}/{namespace['ICEBERG_PREFIX']}"

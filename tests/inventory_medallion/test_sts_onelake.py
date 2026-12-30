@@ -3,6 +3,8 @@
 The local catalog stands in for Polaris and FakeOneLake for the virtual Delta log; neither is live STS or OneLake.
 """
 
+import threading
+
 import pytest
 
 from .support import execute, run_flow
@@ -75,6 +77,22 @@ def test_onelake_check_passes_when_snapshot_and_rows_match(make_run, capsys: pyt
         assert result["path"].endswith("/Tables/" + key.replace(".", "/"))
     assert not namespace["clock"].sleeps
     assert "OneLake interoperability check passed" in capsys.readouterr().out
+
+
+def test_onelake_reads_overlap(make_run) -> None:
+    """One pass reads all five Delta views at the same time; reading them one at a time would break the barrier."""
+    namespace = make_run()
+    onelake = namespace["onelake"]
+    barrier, row_count = threading.Barrier(5, timeout=10), onelake.row_count
+
+    def overlapping(path: str) -> int:
+        barrier.wait()
+        return row_count(path)
+
+    onelake.row_count = overlapping
+    run_flow(namespace)
+    interop = namespace["receipt"]["onelake_interop"]
+    assert [result["status"] for result in interop["tables"].values()] == ["passed"] * 5, interop
 
 
 def test_onelake_check_polls_until_conversion_catches_up(make_run) -> None:

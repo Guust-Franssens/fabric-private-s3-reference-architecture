@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 import pytest
 
@@ -340,16 +341,32 @@ def test_onelake_check_counts_with_a_bounded_datafusion_query(harness: Harness) 
     """One QueryBuilder count per table shortcut, bounded by LIMIT, authenticated with the storage token."""
     harness.define()
     harness.run()
-    assert [call["path"].removeprefix(harness.root + "/") for call in harness.delta_calls] == [
+    assert sorted(call["path"].removeprefix(harness.root + "/") for call in harness.delta_calls) == [
         "Tables/bronze/br_inventory_stock_polars",
-        "Tables/silver/audit_inventory_rejected_polars",
-        "Tables/silver/sl_inventory_polars",
         "Tables/gold/gd_agg_inventory_site_polars",
         "Tables/gold/gd_fct_replenishment_polars",
+        "Tables/silver/audit_inventory_rejected_polars",
+        "Tables/silver/sl_inventory_polars",
     ]
     for call in harness.delta_calls:
         assert call["sql"] == "SELECT COUNT(*) AS n FROM (SELECT 1 FROM t LIMIT 1001) AS bounded"
         assert call["options"] == {"bearer_token": STORAGE_TOKEN, "use_fabric_endpoint": "true"}
+
+
+def test_onelake_reads_overlap(harness: Harness) -> None:
+    """One pass counts all five Delta views at the same time; counting them one at a time would break the barrier."""
+    harness.define()
+    harness.run("setup", "build", "verify", "publish")
+    barrier, count = threading.Barrier(5, timeout=10), harness.namespace["onelake_delta_rows"]
+
+    def overlapping(path: str, limit: int) -> int:
+        barrier.wait()
+        return count(path, limit)
+
+    harness.namespace["onelake_delta_rows"] = overlapping
+    harness.run("onelake", "finish")
+    tables = json.loads(harness.exits[0])["onelake_interop"]["tables"]
+    assert [item["status"] for item in tables.values()] == ["passed"] * 5, tables
 
 
 def test_onelake_failure_is_not_fatal(harness: Harness) -> None:
