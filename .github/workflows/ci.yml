@@ -20,3 +20,25 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pylint scripts tests
       - run: uv run pytest
+
+  dbt-toolchain:
+    # Both dbt engines at the runtime pins, in an isolated environment: the project's dev lock pins a different
+    # deltalake, so this job never uses `uv run` or the project environment. pyspark is test-only: dbt-spark's
+    # session method imports it even to parse. Exit code 5 (no tests collected) fails the job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+      - run: uv venv --python 3.11 "$RUNNER_TEMP/dbt-toolchain"
+      - run: >-
+          uv pip install --python "$RUNNER_TEMP/dbt-toolchain/bin/python"
+          dbt-core==1.12.8 dbt-spark==1.11.1 openlineage-dbt==1.56.0
+          dbt-adapters==1.25.0 dbt-common==1.39.0 "dbt-polars[iceberg]==0.7.0" dbt-polars-catalog-local==0.7.0
+          polars==2.2.0 polars-runtime-32==2.2.0 pyiceberg==0.12.0 pyiceberg-core==0.10.1 pyarrow==25.0.1
+          deltalake==1.7.0 sqlglot==30.31.0
+          "pyiceberg[sql-sqlite]==0.12.0" pyspark==3.5.5 pytest==9.2.0
+      - run: '"$RUNNER_TEMP/dbt-toolchain/bin/python" -m pytest -m toolchain tests/test_dbt_project.py'
+        env:
+          INVENTORY_REQUIRE_TOOLCHAIN: "1"

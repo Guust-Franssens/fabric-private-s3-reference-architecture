@@ -1,0 +1,22 @@
+# One dbt project for both notebooks: dbt-spark (method: session) and dbt-polars (PyIceberg REST catalog).
+# The notebooks write profiles.yml at run time and pass the vars snapshot_date, execution_id, raw_uri_root,
+# guard and raw_fields. Engine-specific model configs come from the inventory_model_config() macro that every
+# model calls, never from this file: project-level hooks are rendered late, so a conditional +pre-hook string
+# here would still be a hook on dbt-polars.
+name: inventory
+version: "1.0.0"
+config-version: 2
+profile: inventory
+
+flags:
+  send_anonymous_usage_stats: false
+
+models:
+  inventory:
+    +materialized: table
+    bronze:
+      +schema: bronze
+    silver:
+      +schema: silver
+    gold:
+      +schema: gold
