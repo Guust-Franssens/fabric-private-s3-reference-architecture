@@ -10,7 +10,7 @@ inventory:
           type: iceberg
           schema: bronze
           pyiceberg_type: rest
-          uri: https://polaris-b1048abd.lab.test:8181/api/catalog
+          uri: https://polaris.lab.test:8181/api/catalog
           warehouse: inventory_v2
           credential: "{{ env_var('DBT_ENV_SECRET_POLARIS_CREDENTIAL') }}"
           scope: PRINCIPAL_ROLE:ALL

@@ -25,7 +25,7 @@ from lineage import inventory_lineage as il
 from tests.inventory_models import MODEL_SCHEMAS
 
 FIXTURES = Path(__file__).parent / "fixtures" / "lineage"
-CATALOG_URI = "https://polaris-b1048abd.lab.test:8181/api/catalog"
+CATALOG_URI = "https://polaris.lab.test:8181/api/catalog"
 WAREHOUSE = "inventory_v2"
 RAW_NAMESPACE = "abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com"
 RAW_ROOT = "00000000-0000-0000-0000-00000000bbbb/Files/staging"
@@ -50,8 +50,8 @@ def test_job_namespace_is_per_engine():
     "uri",
     [
         CATALOG_URI,
-        "HTTPS://Polaris-B1048ABD.Lab.Test:8181/api/catalog/",
-        "https://user:pw@polaris-b1048abd.lab.test:8181/api/catalog?x=1#frag",
+        "HTTPS://Polaris.Lab.Test:8181/api/catalog/",
+        "https://user:pw@polaris.lab.test:8181/api/catalog?x=1#frag",
     ],
 )
 def test_canonical_catalog_uri_normalizes(uri):
@@ -248,7 +248,7 @@ def test_catalog_namespace_matches_upstream_polars(toolchain):  # pylint: disabl
 
     for uri in [
         CATALOG_URI,
-        "HTTPS://Polaris-B1048ABD.Lab.Test:8181/api/catalog/",
+        "HTTPS://Polaris.Lab.Test:8181/api/catalog/",
         "https://u:p@h.test:443/api/catalog?q=1",
         "http://10.0.0.5:80/api/catalog",
     ]:
