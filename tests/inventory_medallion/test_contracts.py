@@ -53,9 +53,12 @@ def test_notebook_template_shape() -> None:
     defaults = {}
     exec("".join(parameters["source"]), defaults)  # pylint: disable=exec-used
     assert "OUTPUT_PREFIX" not in defaults and defaults["ONELAKE_TIMEOUT_SECONDS"] == "600"
-    placeholder = {}
-    exec(cells()["dbt-project"], placeholder)  # pylint: disable=exec-used
-    assert (placeholder["DBT_PROJECT_ZIP_B64"], placeholder["DBT_PROJECT_SHA256"]) == ("", "")
+    # scripts/sync_dbt_payload.py fills these two names; the deploy gate checks they match dbt/ and lineage/.
+    payload = {}
+    exec(cells()["dbt-project"], payload)  # pylint: disable=exec-used
+    payload.pop("__builtins__")
+    assert set(payload) == {"DBT_PROJECT_ZIP_B64", "DBT_PROJECT_SHA256"}
+    assert all(isinstance(value, str) and value for value in payload.values())
 
 
 @pytest.mark.parametrize(
