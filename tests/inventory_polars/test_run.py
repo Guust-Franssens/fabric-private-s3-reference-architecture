@@ -404,3 +404,30 @@ def test_onelake_error_with_a_signed_url_keeps_the_receipt(
     output = capsys.readouterr()
     written = b"".join(harness.fs.files.values()).decode("utf-8", "replace")
     assert "abc123" not in harness.exits[0] + output.out + output.err + written
+
+
+@pytest.mark.parametrize("cut", range(5))
+def test_onelake_error_cut_near_a_signed_url_keeps_the_receipt(
+    harness: Harness, capsys: pytest.CaptureFixture, cut: int
+) -> None:
+    """Shortening the error inside or just after the masked signature must not turn a check error into a refusal."""
+    harness.define()
+    url = "https://b.s3.test/k?X-Amz-Signature="
+    message = "x" * (497 - len(url) - cut) + url + "abc123 " + "y" * 600
+
+    def broken(*_args, **_kwargs):
+        raise OSError(message)
+
+    harness.run("setup", "build", "verify", "publish")
+    harness.namespace["onelake_delta_rows"] = broken
+    harness.run("onelake", "finish")
+    assert len(harness.exits) == 1
+    tables = json.loads(harness.exits[0])["onelake_interop"]["tables"]
+    details = {item.get("error_details") for item in tables.values()}
+    assert len(details) == 1
+    (detail,) = details
+    assert len(detail) <= harness.namespace["MAX_REPORTED_TEXT"]
+    assert "?X-Amz-Signature=***" in detail
+    output = capsys.readouterr()
+    written = b"".join(harness.fs.files.values()).decode("utf-8", "replace")
+    assert "abc123" not in harness.exits[0] + output.out + output.err + written

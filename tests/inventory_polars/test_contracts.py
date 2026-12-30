@@ -3,12 +3,13 @@
 import base64
 import hashlib
 import json
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from .support import CLIENT_SECRET, STORAGE_TOKEN, Harness, make_payload
+from .support import CLIENT_SECRET, STORAGE_TOKEN, FakeDbt, Harness, make_payload
 
 
 @pytest.fixture(name="defined")
@@ -215,3 +216,66 @@ def test_errors_are_sanitized_and_bounded(defined: dict) -> None:
     defined["remember"](CLIENT_SECRET)
     text = defined["safe_error"](RuntimeError(f"boom {CLIENT_SECRET} " + "x" * 3000))
     assert CLIENT_SECRET not in text and "***" in text and len(text) == defined["MAX_ERROR_TEXT"]
+
+
+RAW = "RAWvalue123"
+NAMES = ("X-Amz-Security-Token", "X-Amz-Credential", "X-Amz-Signature", "Signature", "sig")
+# Each masked shape, keyed by test id, with the raw value it must never show (None: nothing secret in it).
+_MASKED = {
+    **{f"query-{name}": f"https://b.s3.test/k?{name}={RAW}" for name in NAMES},
+    **{f"and-{name}": f"https://b.s3.test/k?a=1&{name}={RAW}" for name in NAMES},
+    "header": f"Authorization: AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature={RAW}",
+    "bearer": f"Authorization: Bearer {RAW}",
+}
+SHAPES = (
+    *(pytest.param(text, RAW, id=key) for key, text in _MASKED.items()),
+    pytest.param(f"token {STORAGE_TOKEN}", STORAGE_TOKEN, id="jwt"),
+    pytest.param(f"key {CLIENT_SECRET}", CLIENT_SECRET, id="known-secret"),
+    # Not secret, but a cut right after it lets "..." supply the second dot of a JWT shape.
+    pytest.param("id eyJabcdefgh.ijklmnop", None, id="jwt-like-text"),
+    # Not secret, but a cut right after "Bearer " would leave "Bearer ...".
+    pytest.param("token type Bearer (see the docs)", None, id="bearer-word"),
+)
+
+
+def _accepted(defined: dict, text: str) -> bool:
+    """The scan accepts the text as written and inside a serialized receipt."""
+    try:
+        defined["check_no_secrets"](text, "the probe")
+        defined["check_no_secrets"](json.dumps({"error": text}), "the receipt")
+    except PermissionError:
+        return False
+    return True
+
+
+def _node_message(monkeypatch: pytest.MonkeyPatch, defined: dict, message: str) -> str:
+    """The message run_dbt records for one failed node."""
+    result = SimpleNamespace(
+        success=False, exception=None, result=SimpleNamespace(results=[FakeDbt.node("m", "model", "error", message)])
+    )
+    module = ModuleType("dbt.cli.main")
+    module.dbtRunner = lambda: SimpleNamespace(invoke=lambda _args: result)
+    monkeypatch.setitem(sys.modules, "dbt.cli.main", module)
+    return defined["run_dbt"](["build"])["nodes"][0]["message"]
+
+
+@pytest.mark.parametrize("site", ["safe_error", "bounded_text", "node_message"])
+@pytest.mark.parametrize(("shape", "hidden"), SHAPES)
+def test_every_cut_through_a_mask_passes_the_scan(
+    defined: dict, monkeypatch: pytest.MonkeyPatch, site: str, shape: str, hidden: str | None
+) -> None:
+    """Moving the cut across every character of the masked shape never yields text the scan refuses."""
+    defined["remember"](CLIENT_SECRET)
+    shorten, limit = {
+        "safe_error": (lambda text: defined["safe_error"](OSError(text)), defined["MAX_ERROR_TEXT"]),
+        "bounded_text": (defined["bounded_text"], defined["MAX_REPORTED_TEXT"]),
+        "node_message": (lambda text: _node_message(monkeypatch, defined, text), 300),
+    }[site]
+    width = len(defined["sanitize"](shape))
+    for pad in range(limit - width - 20, limit + 2):
+        text = "x" * pad + " " + shape + " " + "y" * limit
+        assert _accepted(defined, defined["sanitize"](text)), "the uncut masked text must already pass"
+        result = shorten(text)
+        assert len(result) <= limit, pad
+        assert _accepted(defined, result), (pad, result[-40:])
+        assert hidden is None or hidden not in result, pad
