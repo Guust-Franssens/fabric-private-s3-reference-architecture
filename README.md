@@ -152,6 +152,11 @@ dbt-polars builds of the fixture and of a second snapshot date, dbt-spark parses
 conversion with the real SQL parser. Locally these tests skip when the packages are missing; set
 `INVENTORY_REQUIRE_TOOLCHAIN=1` to make a missing package fail instead.
 
+The toolchain tests also compare the dbt project with lineage fixtures recorded from real notebook runs
+(`tests/fixtures/lineage/<engine>/`), down to each model's compiled SQL. After changing a model, a macro or a dbt
+pin, run both notebooks in a lab, download each run's `Files/exports/dbt/<engine>/<execution-id>/` folder and
+refresh the fixtures with `python -m scripts.refresh_lineage_fixtures <spark|polars> <artifacts-dir>`.
+
 The offline notebook tests use SQLite and a real PyIceberg SQL catalog with local files. The
 [opt-in Docker check](docs/setup.md#local-rustfs-compatibility-check) exercises RustFS and Polaris over TLS.
 It does not require Fabric capacity. [MIT license](LICENSE).

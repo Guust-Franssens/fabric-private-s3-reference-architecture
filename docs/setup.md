@@ -479,7 +479,10 @@ OneLake interoperability was not shown for that run. Conversion can take several
 `ONELAKE_TIMEOUT_SECONDS` defaults to `600`. The check reads the five tables concurrently: in the lab, one Spark read
 of a converted table shortcut took three to four minutes, almost all of it spent loading the virtual Delta log, and
 reading the tables one after another took about 18 minutes. The deadline is checked between polling passes and never
-interrupts a read, so the check can end after the deadline. After the run, the SQL analytics endpoint may list new
+interrupts a read, so the check can end after the deadline. In one lab run on fresh tables, the concurrent Spark check
+took about four and a half minutes and the whole Spark run about 11 minutes, down from about 25. The Polars notebook
+counts rows with a DataFusion query instead of Spark; in its lab run all five tables passed 17 to 28 seconds after
+their commits, and the whole run took about four minutes. After the run, the SQL analytics endpoint may list new
 tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
 
 A rerun rebuilds the engine's five tables in place; no reset is needed between runs. `EXECUTION_ID` is written to
