@@ -8,6 +8,7 @@ usage:   python -m scripts.deploy_fabric deploy|teardown --help
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from dataclasses import dataclass
 from hashlib import sha256
@@ -21,13 +22,37 @@ from typing import Any, Callable, NoReturn
 from urllib.parse import urlsplit
 
 from scripts import fabric_api
-from scripts.bind_notebook import ROOT, TEMPLATE, _safe_output, bind, canonical_id, public_ca
+from scripts.bind_notebook import (
+    POLARS,
+    POLARS_TEMPLATE,
+    ROOT,
+    SPARK,
+    TEMPLATE,
+    _safe_output,
+    bind,
+    canonical_id,
+    public_ca,
+)
 from scripts.deploy_lab import EXCLUSIVITY_WARNING, Lab, OWNER, _read_state, _state_lock, _write_state, load_lab
 from scripts.reset_demo import validate_bucket
 
 LAKEHOUSE = "inventory_lh_operations"
 ENVIRONMENT = "inventory_env_medallion"
 NOTEBOOK = "inventory_nb_000_medallion"
+POLARS_NOTEBOOK = "inventory_nb_000_medallion_polars"
+# State item kinds: "notebook" keeps its v2.2 key so an existing deploy record upgrades in place.
+NOTEBOOK_KINDS = ("notebook", "notebook_polars")
+CREATION_KINDS = frozenset({"lakehouse", "environment", *NOTEBOOK_KINDS, "private_endpoint"})
+UPDATE_KINDS = frozenset({"notebook-update", "environment-update"})
+# The Spark notebook runs dbt from the Environment; it has no %pip fallback (spec I6).
+SPARK_REQUIRED_PINS = ("dbt-core==1.12.8", "dbt-spark==1.11.1", "openlineage-dbt==1.56.0")
+PUBLISH_KEYS = (
+    "environment_published",
+    "publish_target",
+    "publish_target_source",
+    "publish_operation_id",
+    "publish_observed_operation_id",
+)
 PRIVATE_ENDPOINT = "inventory_private_s3"
 POLARIS_CATALOG = "inventory_v2"
 POLARIS_SECRET_NAME = "polaris-fabric-principal"
@@ -276,26 +301,122 @@ def _environment_definition() -> dict[str, Any]:
     return {"parts": [_part(path, local.read_bytes()) for path, local in files]}
 
 
+def _library_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def environment_requirements(text: str) -> dict[str, str | None]:
+    """Map each environment.yml package to its exact pinned version, or None when it is a range."""
+    requirements: dict[str, str | None] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"\s*-\s+(\S.*?)\s*", line)
+        if not match or match.group(1) == "pip:":
+            continue
+        spec = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?\s*(.*)", match.group(1))
+        if not spec:
+            raise ValueError(f"Unsupported environment.yml requirement: {match.group(1)!r}.")
+        name = _library_name(spec.group(1))
+        if name in requirements:
+            raise ValueError(f"The environment.yml lists {spec.group(1)} more than once.")
+        pinned = re.fullmatch(r"==\s*([A-Za-z0-9][A-Za-z0-9.+_-]*)", spec.group(2))
+        requirements[name] = pinned.group(1) if pinned else None
+    return requirements
+
+
+def _local_environment_requirements() -> dict[str, str | None]:
+    path = ENVIRONMENT_ROOT / "Libraries" / "PublicLibraries" / "environment.yml"
+    requirements = environment_requirements(path.read_text(encoding="utf-8"))
+    for pin in SPARK_REQUIRED_PINS:
+        name, _, version = pin.partition("==")
+        if requirements.get(_library_name(name)) != version:
+            raise ValueError(f"The Spark Environment must pin {pin}; the Spark notebook has no %pip fallback.")
+    return requirements
+
+
+def check_dbt_payload(notebook: dict[str, Any], label: str) -> None:
+    """Refuse a notebook whose embedded dbt project is a placeholder or does not match its digest (I2)."""
+    cells = [cell for cell in notebook.get("cells", []) if isinstance(cell, dict) and cell.get("id") == "dbt-project"]
+    if len(cells) != 1 or cells[0].get("cell_type") != "code":
+        raise ValueError(f"The {label} notebook must contain exactly one dbt-project code cell.")
+    source = cells[0].get("source")
+    text = "".join(source) if isinstance(source, list) else source
+    if not isinstance(text, str):
+        raise ValueError(f"The {label} notebook dbt-project cell is invalid.")
+    values: dict[str, str] = {}
+    try:
+        statements = ast.parse(text).body
+    except SyntaxError:
+        statements = []
+    for statement in statements:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ):
+            values[statement.targets[0].id] = statement.value.value
+        else:
+            values = {}
+            break
+    if set(values) != {"DBT_PROJECT_ZIP_B64", "DBT_PROJECT_SHA256"}:
+        raise ValueError(f"The {label} notebook dbt-project cell must only assign the payload and its SHA-256.")
+    if not values["DBT_PROJECT_ZIP_B64"] or not values["DBT_PROJECT_SHA256"]:
+        raise ValueError(
+            f"The {label} notebook still has the placeholder dbt payload; run scripts/sync_dbt_payload.py first."
+        )
+    try:
+        archive = base64.b64decode(values["DBT_PROJECT_ZIP_B64"], validate=True)
+    except ValueError:
+        raise ValueError(f"The {label} notebook dbt payload is not valid base64.") from None
+    if not re.fullmatch(r"[0-9a-f]{64}", values["DBT_PROJECT_SHA256"]):
+        raise ValueError(f"The {label} notebook dbt payload SHA-256 is not 64 lowercase hex characters.")
+    if sha256(archive).hexdigest() != values["DBT_PROJECT_SHA256"]:
+        raise ValueError(
+            f"The {label} notebook dbt payload does not match its SHA-256; run scripts/sync_dbt_payload.py."
+        )
+
+
+def _template(kind: str) -> tuple[str, dict[str, Any]]:
+    engine, path = (SPARK, TEMPLATE) if kind == "notebook" else (POLARS, POLARS_TEMPLATE)
+    return engine, json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_local_sources() -> None:
+    """Validate everything deploy would upload before any Fabric call."""
+    for kind in NOTEBOOK_KINDS:
+        engine, notebook = _template(kind)
+        check_dbt_payload(notebook, engine)
+    _local_environment_requirements()
+
+
 def _notebook_definition(
-    fabric: dict[str, Any], vault: str, target: FabricTarget, polaris_uri: str, s3_endpoint: str
+    fabric: dict[str, Any],
+    vault: str,
+    target: FabricTarget,
+    polaris_uri: str,
+    s3_endpoint: str,
+    kind: str = "notebook",
 ) -> dict[str, Any]:
-    notebook = bind(
-        json.loads(TEMPLATE.read_text(encoding="utf-8")),
-        {
-            "workspace_id": fabric["workspace_id"],
-            "lakehouse_id": fabric["items"]["lakehouse"]["id"],
-            "lakehouse_name": LAKEHOUSE,
-            "environment_id": fabric["items"]["environment"]["id"],
-            "vault_url": f"https://{vault}.vault.azure.net/",
-            "bucket": target.bucket,
-            "s3_endpoint": s3_endpoint,
-            "s3_region": target.s3_region,
-            "polaris_uri": polaris_uri,
-            "polaris_catalog": POLARIS_CATALOG,
-            "polaris_secret_name": POLARIS_SECRET_NAME,
-            "ca_pem": target.ca_pem,
-        },
-    )
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    engine, template = _template(kind)
+    check_dbt_payload(template, engine)
+    values = {
+        "workspace_id": fabric["workspace_id"],
+        "lakehouse_id": fabric["items"]["lakehouse"]["id"],
+        "lakehouse_name": LAKEHOUSE,
+        "vault_url": f"https://{vault}.vault.azure.net/",
+        "bucket": target.bucket,
+        "s3_endpoint": s3_endpoint,
+        "s3_region": target.s3_region,
+        "polaris_uri": polaris_uri,
+        "polaris_catalog": POLARIS_CATALOG,
+        "polaris_secret_name": POLARIS_SECRET_NAME,
+        "ca_pem": target.ca_pem,
+    }
+    if engine == SPARK:
+        values["environment_id"] = fabric["items"]["environment"]["id"]
+    notebook = bind(template, values, engine)
     for cell in notebook["cells"]:
         if cell.get("cell_type") == "code" and (
             cell.get("outputs") != [] or "execution_count" not in cell or cell["execution_count"] is not None
@@ -578,6 +699,7 @@ def _item_details(kind: str) -> tuple[str, str]:
         "lakehouse": (LAKEHOUSE, "Lakehouse"),
         "environment": (ENVIRONMENT, "Environment"),
         "notebook": (NOTEBOOK, "Notebook"),
+        "notebook_polars": (POLARS_NOTEBOOK, "Notebook"),
     }[kind]
 
 
@@ -609,7 +731,7 @@ def _created_response(lab: Lab, state: dict[str, Any], kind: str, endpoint: str,
         operation = canonical_id(pending["operation_id"])
     else:
         fabric["pending"] = {"kind": kind}
-        if kind == "notebook" and isinstance(body.get("definition"), dict):
+        if kind in ("environment", *NOTEBOOK_KINDS) and isinstance(body.get("definition"), dict):
             fabric["pending"]["definition_hash"] = _definition_hash(body["definition"])
         _save(lab, state)
         response = fabric_api.request("post", endpoint, body)
@@ -634,10 +756,17 @@ def _definition_hash(definition: dict[str, Any]) -> str:
     return sha256(content).hexdigest()
 
 
-def _complete_notebook_update(lab: Lab, state: dict[str, Any], *, wait: bool) -> None:
+def _update_item_kind(pending: dict[str, Any]) -> str:
+    """Return the state item an update record targets; v2.2 notebook updates have no "notebook" key."""
+    if pending.get("kind") == "environment-update":
+        return "environment"
+    return pending.get("notebook", "notebook")
+
+
+def _complete_update(lab: Lab, state: dict[str, Any], *, wait: bool) -> None:
     fabric = state["fabric"]
     pending = fabric["pending"]
-    item = fabric["items"]["notebook"]
+    item = fabric["items"][_update_item_kind(pending)]
     if wait:
         try:
             _wait_pending(lab, state)
@@ -651,56 +780,183 @@ def _complete_notebook_update(lab: Lab, state: dict[str, Any], *, wait: bool) ->
     _save(lab, state)
 
 
-def _valid_notebook_update(pending: Any, item_id: str) -> bool:
+def _complete_notebook_update(lab: Lab, state: dict[str, Any], *, wait: bool) -> None:
+    _complete_update(lab, state, wait=wait)
+
+
+def _valid_update(pending: Any, item_id: str, kind: str) -> bool:
     if not isinstance(pending, dict):
         return False
     digest = pending.get("definition_hash")
     if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
         return False
     return (
-        pending.get("kind") == "notebook-update"
+        pending.get("kind") == ("environment-update" if kind == "environment" else "notebook-update")
+        and _update_item_kind(pending) == kind
         and pending.get("item_id") == item_id
         and bool(pending.get("operation_id"))
     )
 
 
-def _ensure_notebook_definition(
-    lab: Lab, state: dict[str, Any], definition: dict[str, Any], *, reconcile: bool
-) -> None:
+def _valid_notebook_update(pending: Any, item_id: str, kind: str = "notebook") -> bool:
+    return _valid_update(pending, item_id, kind)
+
+
+def _recorded_update(fabric: dict[str, Any], pending: Any) -> bool:
+    """Whether an update record matches the item it names."""
+    if not isinstance(pending, dict) or pending.get("kind") not in UPDATE_KINDS:
+        return False
+    kind = _update_item_kind(pending)
+    item = fabric["items"].get(kind) if kind in ("environment", *NOTEBOOK_KINDS) else None
+    return isinstance(item, dict) and _valid_update(pending, item.get("id"), kind)
+
+
+def _submit_update(lab: Lab, state: dict[str, Any], kind: str, definition: dict[str, Any]) -> None:
     fabric = state["fabric"]
-    item = fabric["items"]["notebook"]
-    desired = _definition_hash(definition)
-    pending = fabric.get("pending")
-    resuming = "pending" in fabric
-    if resuming:
-        if not _valid_notebook_update(pending, item["id"]):
-            raise ValueError("A Notebook update has an unknown outcome; inspect it before proceeding.")
-        _complete_notebook_update(lab, state, wait=True)
-    # A recorded hash does not prove that the service still has that definition.
-    if item.get("definition_hash") == desired and (not reconcile or resuming):
-        return
-    fabric["pending"] = {"kind": "notebook-update", "item_id": item["id"], "definition_hash": desired}
+    item = fabric["items"][kind]
+    pending: dict[str, Any] = {
+        "kind": "environment-update" if kind == "environment" else "notebook-update",
+        "item_id": item["id"],
+        "definition_hash": _definition_hash(definition),
+    }
+    if kind != "environment":
+        pending["notebook"] = kind
+    fabric["pending"] = pending
+    if kind == "environment":
+        # The published state describes the old definition: forget it in the same write that
+        # records the update, so no interruption can leave a stale "published" claim behind.
+        superseded = {key: fabric.pop(key) for key in PUBLISH_KEYS if key in fabric}
+        if superseded:
+            fabric.setdefault("superseded_publishes", []).append(superseded)
+        fabric.pop("environment_verified_hash", None)
     _save(lab, state)
-    endpoint = f"workspaces/{fabric['workspace_id']}/items/{item['id']}/updateDefinition"
+    collection = "environments" if kind == "environment" else "items"
+    endpoint = f"workspaces/{fabric['workspace_id']}/{collection}/{item['id']}/updateDefinition"
     response = fabric_api.request("post", endpoint, {"definition": definition})
     if response.status in {200, 204}:
-        _complete_notebook_update(lab, state, wait=False)
+        _complete_update(lab, state, wait=False)
     elif response.status == 202:
         fabric["pending"]["operation_id"] = fabric_api.operation_id(response)
         _record_initial_delay(lab, state, response)
-        _complete_notebook_update(lab, state, wait=True)
+        _complete_update(lab, state, wait=True)
     else:
         if _definitely_rejected(response):
             if response.status == 429:
                 fabric["retry_not_before"] = time.time() + fabric_api.retry_after(response)
             del fabric["pending"]
             _save(lab, state)
-        fabric_api.require(response, {200, 202, 204}, "Update Notebook")
+        fabric_api.require(response, {200, 202, 204}, f"Update {_item_details(kind)[1]}")
 
 
-def _create_item(lab: Lab, state: dict[str, Any], kind: str, definition: dict[str, Any] | None = None) -> None:
+def _ensure_notebook_definition(
+    lab: Lab, state: dict[str, Any], definition: dict[str, Any], *, reconcile: bool, kind: str = "notebook"
+) -> None:
+    fabric = state["fabric"]
+    item = fabric["items"][kind]
+    desired = _definition_hash(definition)
+    pending = fabric.get("pending")
+    resuming = "pending" in fabric
+    if resuming:
+        if not _valid_notebook_update(pending, item["id"], kind):
+            raise ValueError("A Notebook update has an unknown outcome; inspect it before proceeding.")
+        _complete_notebook_update(lab, state, wait=True)
+    # A recorded hash does not prove that the service still has that definition.
+    if item.get("definition_hash") == desired and (not reconcile or resuming):
+        return
+    _submit_update(lab, state, kind, definition)
+
+
+def _ensure_environment_definition(
+    lab: Lab, state: dict[str, Any], definition: dict[str, Any], link: str, *, adopt_published: bool
+) -> set[str]:
+    """Stage the local Environment definition when it differs from the recorded one.
+
+    A v2.2 record has no definition hash, so an upgrade always stages the v2.3 libraries and
+    clears the published claim; the caller then republishes and verifies before any notebook changes.
+    """
+    fabric = state["fabric"]
+    item = fabric["items"]["environment"]
+    desired = _definition_hash(definition)
+    pending = fabric.get("pending")
+    if isinstance(pending, dict) and pending.get("kind") == "environment-update":
+        if not _valid_update(pending, item["id"], "environment"):
+            raise ValueError("An Environment update has an unknown outcome; inspect it before proceeding.")
+        _complete_update(lab, state, wait=True)
+    if item.get("definition_hash") == desired:
+        return set()
+    if isinstance(fabric.get("pending"), dict) and fabric["pending"].get("kind") == "publish":
+        # Settle an interrupted publish of the old definition before replacing it.
+        _publish_environment(lab, state, adopt_published=adopt_published)
+    settled = _settle_late_pending(lab, state, link)
+    if "pending" in fabric:
+        raise ValueError("A Fabric operation has an unknown outcome; inspect it before updating the Environment.")
+    if fabric.get("publish_observation_pending"):
+        raise ValueError("An Environment publish observation was interrupted; inspect it before proceeding.")
+    _submit_update(lab, state, "environment", definition)
+    return settled
+
+
+def _published_libraries(fabric: dict[str, Any]) -> list[dict[str, Any]]:
+    endpoint = f"workspaces/{fabric['workspace_id']}/environments/{fabric['items']['environment']['id']}/libraries"
+    endpoint += "?beta=false"
+    libraries: list[dict[str, Any]] = []
+    params = None
+    seen: set[str] = set()
+    while True:
+        body = fabric_api.require(
+            fabric_api.get_with_retries(endpoint, params=params), {200}, "List published Environment libraries"
+        )
+        if not isinstance(body, dict) or not isinstance(body.get("libraries"), list):
+            raise RuntimeError("Fabric returned an invalid published library list.")
+        libraries.extend(library for library in body["libraries"] if isinstance(library, dict))
+        token = body.get("continuationToken")
+        # The documented sample returns the string "null" on the last page.
+        if token in (None, "", "null"):
+            return libraries
+        if not isinstance(token, str) or token in seen or len(seen) >= 1000:
+            raise RuntimeError("Fabric returned an invalid published library continuation token.")
+        seen.add(token)
+        params = {"continuationToken": token}
+
+
+def _verify_environment_libraries(lab: Lab, state: dict[str, Any]) -> None:
+    """Prove the published Environment holds every local pin before a notebook can depend on it."""
+    fabric = state["fabric"]
+    if not fabric.get("environment_published"):
+        raise ValueError("The Environment is not published; the Spark notebook will not be updated.")
+    expected = _local_environment_requirements()
+    published: dict[str, set[str]] = {}
+    for library in _published_libraries(fabric):
+        if library.get("libraryType") == "External" and isinstance(library.get("name"), str):
+            published.setdefault(_library_name(library["name"]), set()).add(str(library.get("version")))
+    missing = sorted(
+        f"{name}=={version}" if version else name
+        for name, version in expected.items()
+        if name not in published or (version is not None and version not in published[name])
+    )
+    if missing:
+        raise ValueError(
+            "The published Environment does not contain " + ", ".join(missing) + "; the Spark notebook was not "
+            "updated. Inspect the Environment publish in Fabric before retrying."
+        )
+    digest = fabric["items"]["environment"].get("definition_hash")
+    if fabric.get("environment_verified_hash") != digest:
+        fabric["environment_verified_hash"] = digest
+        _save(lab, state)
+
+
+def _create_item(
+    lab: Lab,
+    state: dict[str, Any],
+    kind: str,
+    definition: dict[str, Any] | None = None,
+    *,
+    reconcile: bool | None = None,
+) -> None:
     fabric = state["fabric"]
     already_present = kind in fabric["items"]
+    if reconcile is None:
+        reconcile = already_present
     if already_present:
         _check_item(fabric, kind)
     else:
@@ -710,7 +966,7 @@ def _create_item(lab: Lab, state: dict[str, Any], kind: str, definition: dict[st
             body["creationPayload"] = {"enableSchemas": True}
         if definition is not None:
             body["definition"] = definition
-        endpoint = f"workspaces/{fabric['workspace_id']}/{kind}s"
+        endpoint = f"workspaces/{fabric['workspace_id']}/{item_type.lower()}s"
         result = _created_response(lab, state, kind, endpoint, body)
         if (
             not isinstance(result, dict)
@@ -720,15 +976,15 @@ def _create_item(lab: Lab, state: dict[str, Any], kind: str, definition: dict[st
         ):
             raise RuntimeError(f"Fabric returned an unexpected {item_type}; inspect before retrying.")
         item = {"id": canonical_id(result.get("id"))}
-        if kind == "notebook" and fabric["pending"].get("definition_hash"):
+        if fabric["pending"].get("definition_hash"):
             item["definition_hash"] = fabric["pending"]["definition_hash"]
+        if any(other.get("id") == item["id"] for other in fabric["items"].values() if isinstance(other, dict)):
+            raise RuntimeError(f"Fabric returned an already recorded item ID for the {name}; inspect it.")
         fabric["items"][kind] = item
         del fabric["pending"]
         _save(lab, state)
-    if kind == "notebook":
-        if definition is None:
-            raise ValueError("A bound Notebook definition is required.")
-        _ensure_notebook_definition(lab, state, definition, reconcile=already_present)
+    if kind in NOTEBOOK_KINDS and definition is not None:
+        _ensure_notebook_definition(lab, state, definition, reconcile=reconcile, kind=kind)
 
 
 def _publish_target_after_wait(lab: Lab, state: dict[str, Any]) -> str | None:
@@ -1179,6 +1435,7 @@ def deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) -> 
         raise ValueError(
             "The isolated throwaway Fabric test must verify both target FQDNs before deploying the Polaris notebook."
         )
+    check_local_sources()
     with _state_lock(lab):
         try:
             _deploy(lab, target, adopt_published=adopt_published)
@@ -1221,17 +1478,55 @@ def _deploy(lab: Lab, target: FabricTarget, *, adopt_published: bool = False) ->
     if fabric is None:
         fabric = _start_workspace(lab, state, target.workspace_name, target.capacity_id)
     _create_item(lab, state, "lakehouse")
-    _create_item(lab, state, "environment", _environment_definition())
+    environment = _environment_definition()
+    _create_item(lab, state, "environment", environment)
+    settled = _ensure_environment_definition(lab, state, environment, link, adopt_published=adopt_published)
     _publish_environment(lab, state, adopt_published=adopt_published)
+    _verify_environment_libraries(lab, state)
     _create_private_endpoint(lab, state, link)
-    _create_item(
-        lab,
-        state,
-        "notebook",
-        _notebook_definition(fabric, vault, target, polaris_uri, _s3_endpoint(lab)),
-    )
+    pending = fabric.get("pending")
+    if isinstance(pending, dict) and pending.get("kind") == "notebook-update":
+        # Finish an interrupted update of either notebook before the other one may use the pending slot.
+        settled |= _settle_late_pending(lab, state, link)
+    for kind in NOTEBOOK_KINDS:
+        if kind == "notebook" and fabric.get("environment_verified_hash") != _definition_hash(environment):
+            raise RuntimeError("The Spark notebook requires the verified v2.3 Environment; it was not updated.")
+        _create_item(
+            lab,
+            state,
+            kind,
+            _notebook_definition(fabric, vault, target, polaris_uri, _s3_endpoint(lab), kind),
+            reconcile=None if kind not in settled else False,
+        )
     print(f"Fabric workspace and items are created: {target.workspace_name}")
     print("Approve the private endpoint, register the gateway, create S3 identities and shortcuts before running.")
+
+
+def _settle_late_pending(lab: Lab, state: dict[str, Any], link: str) -> set[str]:
+    """Record an interrupted later-stage operation before an Environment update may use the pending slot.
+
+    A v2.2 record can hold a pending endpoint or notebook operation while its Environment is already
+    published; the v2.3 Environment upgrade must not overwrite that record. Returns the notebook kinds
+    whose definition was just settled, so the caller does not submit the same definition twice.
+    """
+    fabric = state["fabric"]
+    pending = fabric.get("pending")
+    if not isinstance(pending, dict):
+        return set()
+    if pending.get("kind") == "notebook-update":
+        if not _recorded_update(fabric, pending):
+            raise ValueError("A Notebook update has an unknown outcome; inspect it before proceeding.")
+        kind = _update_item_kind(pending)
+        _complete_notebook_update(lab, state, wait=True)
+        return {kind}
+    if pending.get("kind") in NOTEBOOK_KINDS:
+        # Resumes the recorded creation only; a creation pending record never issues a new POST.
+        kind = pending["kind"]
+        _create_item(lab, state, kind)
+        return {kind} if "definition_hash" in fabric["items"][kind] else set()
+    if pending.get("kind") == "private_endpoint":
+        _create_private_endpoint(lab, state, link)
+    return set()
 
 
 def _check_private_endpoint(fabric: dict[str, Any], link: str, target_fqdns: list[str]) -> None:
@@ -1257,10 +1552,9 @@ def _check_private_endpoint(fabric: dict[str, Any], link: str, target_fqdns: lis
 
 def _check_workspace_contents(fabric: dict[str, Any], link: str, target_fqdns: list[str]) -> None:
     workspace_id = fabric["workspace_id"]
-    allowed = {"lakehouse", "environment", "notebook", "private_endpoint"}
-    if not isinstance(fabric.get("items"), dict) or set(fabric["items"]) - allowed:
+    if not isinstance(fabric.get("items"), dict) or set(fabric["items"]) - CREATION_KINDS:
         raise ValueError("The recorded Fabric item inventory is invalid.")
-    for kind in ("lakehouse", "environment", "notebook"):
+    for kind in ("lakehouse", "environment", *NOTEBOOK_KINDS):
         if kind in fabric["items"]:
             _check_item(fabric, kind)
     items = fabric_api.list_all(f"workspaces/{workspace_id}/items")
@@ -1284,10 +1578,10 @@ def _check_workspace_contents(fabric: dict[str, Any], link: str, target_fqdns: l
 def _clear_failed_pending(lab: Lab, state: dict[str, Any]) -> None:
     fabric = state["fabric"]
     pending = fabric.get("pending")
-    kinds = {"lakehouse", "environment", "notebook", "private_endpoint", "publish", "notebook-update"}
+    kinds = CREATION_KINDS | UPDATE_KINDS | {"publish"}
     if not isinstance(pending, dict) or pending.get("kind") not in kinds or pending.get("status") != "failed":
         raise ValueError("The failed Fabric operation record is invalid.")
-    if pending["kind"] in {"lakehouse", "environment", "notebook", "private_endpoint"}:
+    if pending["kind"] in CREATION_KINDS:
         raise ValueError(
             "The failed Fabric creation may have left a partial item, even if inventory is empty. "
             "Inspect and reconcile it manually before retrying or cleanup; the pending record was retained."
@@ -1298,11 +1592,10 @@ def _clear_failed_pending(lab: Lab, state: dict[str, Any]) -> None:
         canonical_id(pending["operation_id"])
     elif pending["kind"] != "publish" or not pending.get("target_version"):
         raise ValueError("The failed Fabric operation has no verifiable operation ID.")
-    if pending["kind"] == "notebook-update":
-        item = fabric["items"].get("notebook")
-        if not isinstance(item, dict) or not _valid_notebook_update(pending, item.get("id")):
-            raise ValueError("The failed Notebook update does not match the recorded item.")
-        item.pop("definition_hash", None)
+    if pending["kind"] in UPDATE_KINDS:
+        if not _recorded_update(fabric, pending):
+            raise ValueError("The failed Notebook or Environment update does not match the recorded item.")
+        fabric["items"][_update_item_kind(pending)].pop("definition_hash", None)
     _, link = _target(state, lab)
     _check_workspace(lab, fabric)
     _check_workspace_contents(fabric, link, _target_fqdns(lab, require_polaris=False))
@@ -1333,11 +1626,10 @@ def _finish_pending_for_teardown(lab: Lab, state: dict[str, Any], pending: dict[
             _save(lab, state)
             raise
         _record_published(lab, state, target)
-    elif kind == "notebook-update":
-        item = fabric["items"].get("notebook")
-        if not isinstance(item, dict) or not _valid_notebook_update(pending, item.get("id")):
-            raise ValueError("The Notebook update does not match the recorded item.")
-        _complete_notebook_update(lab, state, wait=False)
+    elif kind in UPDATE_KINDS:
+        if not _recorded_update(fabric, pending):
+            raise ValueError("The Notebook or Environment update does not match the recorded item.")
+        _complete_update(lab, state, wait=False)
     else:
         raise ValueError("The Fabric creation succeeded; resume deployment to record its exact item ID before cleanup.")
 
@@ -1347,7 +1639,7 @@ def _settle_pending_for_teardown(lab: Lab, state: dict[str, Any]) -> None:
     if not isinstance(pending, dict):
         raise ValueError("A Fabric operation has an unknown outcome; inspect it before deleting the workspace.")
     kind = pending.get("kind")
-    if kind not in {"lakehouse", "environment", "notebook", "private_endpoint", "publish", "notebook-update"}:
+    if kind not in CREATION_KINDS | UPDATE_KINDS | {"publish"}:
         raise ValueError("A Fabric operation has an unknown outcome; inspect it before deleting the workspace.")
     if pending.get("status") is None:
         if not pending.get("operation_id") and not (kind == "publish" and pending.get("target_version")):
@@ -1482,9 +1774,16 @@ def main(argv: list[str] | None = None) -> int:
             if not re.fullmatch(r"[a-z0-9-]{1,40}", args.s3_region):
                 raise ValueError("Use an explicit lowercase S3 region.")
             print(f"Fabric target: new workspace {name} on capacity {capacity}.")
-            print("Creates a Lakehouse, Environment and private endpoint; creates or updates the bound notebook.")
+            print(
+                f"Creates a Lakehouse, Environment and private endpoint; creates or updates the bound {NOTEBOOK} "
+                f"(Spark) and {POLARS_NOTEBOOK} (polars) notebooks."
+            )
             print(
                 "Redeploying replaces the remote notebook definition, including any saved outputs, from local source."
+            )
+            print(
+                "A changed Environment definition is staged, republished and verified before the Spark notebook "
+                "is updated."
             )
             print("Publishing uses capacity.")
             print(EXCLUSIVITY_WARNING)

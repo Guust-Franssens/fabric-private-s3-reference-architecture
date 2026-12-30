@@ -9,6 +9,7 @@ import base64
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
@@ -18,9 +19,39 @@ import pytest
 
 from scripts import deploy_fabric, deploy_lab, fabric_api, provision_rustfs
 from tests.support import public_certificate, write_lab_record
+from tests.test_bind_notebook import polars_notebook, spark_notebook
 
 _real_publish_wait = deploy_fabric._wait_publish_operation  # pylint: disable=protected-access
 _real_operation_wait = fabric_api.wait_operation
+V22_REQUIREMENTS = ["pyiceberg[pyarrow]==0.12.0", "pyarrow>=19,<26", "cryptography>=42"]
+V23_REQUIREMENTS = [*V22_REQUIREMENTS, *deploy_fabric.SPARK_REQUIRED_PINS]
+
+
+def _environment_yml(requirements: list[str]) -> str:
+    return "dependencies:\n  - pip:\n" + "".join(f"      - {line}\n" for line in requirements)
+
+
+def _write_sources(root: Path, monkeypatch: pytest.MonkeyPatch, requirements: list[str] | None = None) -> None:
+    """Point deploy at synthetic v2.3 notebooks and Environment sources under `root`."""
+    templates = root / "templates"
+    templates.mkdir(parents=True, exist_ok=True)
+    for name, notebook in (("spark.ipynb", spark_notebook()), ("polars.ipynb", polars_notebook())):
+        (templates / name).write_text(json.dumps(notebook), encoding="utf-8")
+    environment = root / "environment"
+    (environment / "Libraries" / "PublicLibraries").mkdir(parents=True, exist_ok=True)
+    (environment / "Setting").mkdir(parents=True, exist_ok=True)
+    (environment / "Libraries" / "PublicLibraries" / "environment.yml").write_text(
+        _environment_yml(requirements or V23_REQUIREMENTS), encoding="utf-8"
+    )
+    (environment / "Setting" / "Sparkcompute.yml").write_text(
+        (
+            deploy_fabric.ROOT / "fabric" / "environments" / deploy_fabric.ENVIRONMENT / "Setting" / "Sparkcompute.yml"
+        ).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(deploy_fabric, "TEMPLATE", templates / "spark.ipynb")
+    monkeypatch.setattr(deploy_fabric, "POLARS_TEMPLATE", templates / "polars.ipynb")
+    monkeypatch.setattr(deploy_fabric, "ENVIRONMENT_ROOT", environment)
 
 
 @pytest.mark.parametrize("conflict", ["nested-state", "nested-target", "status", "location"])
@@ -252,6 +283,7 @@ def _fabric_inputs(
     monkeypatch.setattr(deploy_lab, "ROOT", tmp_path)
     monkeypatch.setattr(deploy_lab, "_safe_output", lambda path: path)
     monkeypatch.setattr(deploy_fabric, "_safe_output", lambda path: path)
+    _write_sources(tmp_path / "sources", monkeypatch)
     subscription = str(uuid4())
     lab = deploy_lab.Lab(
         lab_id=uuid4().hex,
@@ -302,17 +334,26 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
                 "lakehouse",
                 "environment",
                 "notebook",
+                "notebook_polars",
                 "mpe",
                 "sql",
                 "op",
                 "version",
                 "notebook_op",
+                "notebook_polars_op",
                 "update_op",
+                "notebook_polars_update_op",
+                "environment_update_op",
             )
         }
         self.items: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str, Any]] = []
         self.notebook_definition: dict[str, Any] | None = None
+        self.polars_definition: dict[str, Any] | None = None
+        self.staged_environment: dict[str, Any] | None = None
+        self.published_environment: dict[str, Any] | None = None
+        self.libraries: list[dict[str, Any]] | None = None
+        self.async_environment_update = False
         self.workspace_created = False
         self.timeout_next = False
         self.unknown_workspace = False
@@ -368,8 +409,10 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
             return fabric_api.Response(202, {"x-ms-operation-id": self.ids["op"]}, None)
         if endpoint.endswith("/environments"):
             assert payload and "definition" in payload
+            self.staged_environment = payload["definition"]
             return fabric_api.Response(201, {}, self._item("environment", deploy_fabric.ENVIRONMENT, "Environment"))
         if endpoint.endswith("/staging/publish?beta=false"):
+            self.published_environment = self.staged_environment
             return fabric_api.Response(
                 200, {}, {"publishDetails": {"state": "Running", "targetVersion": self.ids["version"]}}
             )
@@ -384,21 +427,52 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
             return fabric_api.Response(201, {}, body)
         if endpoint.endswith("/notebooks"):
             assert payload and "definition" in payload
-            self.notebook_definition = payload["definition"]
-            item = self._item("notebook", deploy_fabric.NOTEBOOK, "Notebook")
+            name = "notebook" if payload["displayName"] == deploy_fabric.NOTEBOOK else "notebook_polars"
+            self._set_notebook(name, payload["definition"])
+            item = self._item(name, payload["displayName"], "Notebook")
             if self.async_notebook_create:
-                return fabric_api.Response(202, {"x-ms-operation-id": self.ids["notebook_op"]}, None)
+                return fabric_api.Response(202, {"x-ms-operation-id": self.ids[f"{name}_op"]}, None)
             return fabric_api.Response(201, {}, item)
         if endpoint.endswith("/updateDefinition"):
             assert payload and "definition" in payload
-            self.notebook_definition = payload["definition"]
+            if "/environments/" in endpoint:
+                self.staged_environment = payload["definition"]
+                if self.async_environment_update:
+                    return fabric_api.Response(202, {"x-ms-operation-id": self.ids["environment_update_op"]}, None)
+                return fabric_api.Response(200, {}, None)
+            name = "notebook" if f"/items/{self.ids['notebook']}/" in endpoint else "notebook_polars"
+            self._set_notebook(name, payload["definition"])
             if self.async_notebook_update:
-                return fabric_api.Response(202, {"x-ms-operation-id": self.ids["update_op"]}, None)
+                operation = self.ids["update_op" if name == "notebook" else "notebook_polars_update_op"]
+                return fabric_api.Response(202, {"x-ms-operation-id": operation}, None)
             return fabric_api.Response(200, {}, None)
         raise AssertionError(f"Unexpected POST endpoint: {endpoint}")
 
+    def _set_notebook(self, name: str, definition: dict[str, Any]) -> None:
+        if name == "notebook":
+            self.notebook_definition = definition
+        else:
+            self.polars_definition = definition
+
+    def published_libraries(self) -> list[dict[str, Any]]:
+        """Libraries Fabric reports for the last published Environment definition."""
+        if self.libraries is not None:
+            return self.libraries
+        # Tests that script the publish themselves never reach the fake publish POST.
+        published = self.published_environment or self.staged_environment
+        if published is None:
+            return []
+        parts = {part["path"]: part["payload"] for part in published["parts"]}
+        text = base64.b64decode(parts["Libraries/PublicLibraries/environment.yml"]).decode("utf-8")
+        return [
+            {"name": name, "libraryType": "External", "version": version or "1.0.0"}
+            for name, version in deploy_fabric.environment_requirements(text).items()
+        ]
+
     def _get(self, endpoint: str) -> fabric_api.Response:  # pylint: disable=too-many-return-statements
         workspace = f"workspaces/{self.ids['workspace']}"
+        if endpoint == f"{workspace}/environments/{self.ids['environment']}/libraries?beta=false":
+            return fabric_api.Response(200, {}, {"libraries": self.published_libraries(), "continuationToken": "null"})
         if endpoint == workspace:
             if self.workspace_created:
                 return fabric_api.Response(200, {}, self._workspace())
@@ -407,6 +481,8 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
             return fabric_api.Response(200, {}, self.items["lakehouse"])
         if endpoint == f"operations/{self.ids['notebook_op']}/result":
             return fabric_api.Response(200, {}, self.items["notebook"])
+        if endpoint == f"operations/{self.ids['notebook_polars_op']}/result":
+            return fabric_api.Response(200, {}, self.items["notebook_polars"])
         if endpoint.startswith(f"{workspace}/items/"):
             identifier = endpoint.rsplit("/", 1)[1]
             return fabric_api.Response(200, {}, next(item for item in self.items.values() if item["id"] == identifier))
@@ -609,7 +685,15 @@ def test_creates_bound_local_first_items(
     state = json.loads(lab.state_path.read_text(encoding="utf-8"))
     assert state["fabric_workspace_id"] == fabric_service.ids["workspace"]
     assert state["fabric"]["environment_published"] is True
-    assert set(state["fabric"]["items"]) == {"lakehouse", "environment", "notebook", "private_endpoint"}
+    assert set(state["fabric"]["items"]) == {
+        "lakehouse",
+        "environment",
+        "notebook",
+        "notebook_polars",
+        "private_endpoint",
+    }
+    environment_hash = state["fabric"]["items"]["environment"]["definition_hash"]
+    assert state["fabric"]["environment_verified_hash"] == environment_hash
     assert "pending" not in state["fabric"]
     env_body = next(payload for method, endpoint, payload in fabric_service.calls if endpoint.endswith("/environments"))
     env_parts = {
@@ -859,6 +943,20 @@ def test_async_workspace_creation_resumes_without_a_second_post(
     assert len([call for call in fabric_service.calls if call[:2] == ("post", "workspaces")]) == 1
 
 
+def _updates(service: _FabricService, name: str = "notebook") -> int:
+    """Definition updates sent to one notebook item."""
+    suffix = f"/items/{service.ids[name]}/updateDefinition"
+    return sum(endpoint.endswith(suffix) for _, endpoint, _ in service.calls)
+
+
+def _creates(service: _FabricService, name: str = deploy_fabric.NOTEBOOK) -> int:
+    """Creation requests for one notebook display name."""
+    return sum(
+        method == "post" and endpoint.endswith("/notebooks") and payload["displayName"] == name
+        for method, endpoint, payload in service.calls
+    )
+
+
 def _bound_parameters(definition: dict[str, Any]) -> dict[str, str]:
     notebook = json.loads(base64.b64decode(definition["parts"][0]["payload"]))
     source = "".join(next(cell for cell in notebook["cells"] if cell["id"] == "parameters")["source"])
@@ -883,12 +981,11 @@ def test_redeploy_updates_changed_bucket_and_region_without_creating_another_not
     parameters = _bound_parameters(fabric_service.notebook_definition)
     assert parameters["S3_BUCKET"] == changed.bucket
     assert parameters["S3_REGION"] == changed.s3_region
-    assert len([call for call in fabric_service.calls if call[0] == "post" and call[1].endswith("/notebooks")]) == 1
-    updates = [call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]
-    assert len(updates) == 1
+    assert _creates(fabric_service) == 1
+    assert _updates(fabric_service) == 1
     deploy_fabric.deploy(lab, changed)
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 2
-    assert len([call for call in fabric_service.calls if call[0] == "post" and call[1].endswith("/notebooks")]) == 1
+    assert _updates(fabric_service) == 2
+    assert _creates(fabric_service) == 1
 
 
 def test_redeploy_reconciles_out_of_band_notebook_target_drift(
@@ -908,7 +1005,7 @@ def test_redeploy_reconciles_out_of_band_notebook_target_drift(
     deploy_fabric.deploy(lab, target)
     assert fabric_service.notebook_definition is not None
     assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == target.bucket
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _updates(fabric_service) == 1
 
 
 @pytest.mark.parametrize("changed_input", ["ca", "vault", "template"])
@@ -937,7 +1034,7 @@ def test_other_notebook_definition_changes_trigger_redeploy(
         monkeypatch.setattr(deploy_fabric, "TEMPLATE", template)
     deploy_fabric.deploy(lab, target)
     assert fabric_service.notebook_definition != initial
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _updates(fabric_service) == 1
     assert fabric_service.notebook_definition is not None
     parameters = _bound_parameters(fabric_service.notebook_definition)
     if changed_input == "ca":
@@ -975,8 +1072,8 @@ def test_interrupted_notebook_creation_with_changed_target_is_rebound(
     deploy_fabric.deploy(lab, changed)
     assert fabric_service.notebook_definition is not None
     assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == changed.bucket
-    assert len([call for call in fabric_service.calls if call[0] == "post" and call[1].endswith("/notebooks")]) == 1
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _creates(fabric_service) == 1
+    assert _updates(fabric_service) == 1
 
 
 def test_interrupted_notebook_update_resumes_without_duplicate_update(
@@ -1005,7 +1102,7 @@ def test_interrupted_notebook_update_resumes_without_duplicate_update(
     deploy_fabric.deploy(lab, changed)
     assert fabric_service.notebook_definition is not None
     assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == changed.bucket
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _updates(fabric_service) == 1
 
 
 def test_changed_target_during_notebook_update_is_applied_after_resume(
@@ -1033,7 +1130,7 @@ def test_changed_target_during_notebook_update_is_applied_after_resume(
     deploy_fabric.deploy(lab, newest)
     assert fabric_service.notebook_definition is not None
     assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == newest.bucket
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 2
+    assert _updates(fabric_service) == 2
 
 
 def test_terminal_notebook_update_failure_forces_reapplication(
@@ -1062,7 +1159,7 @@ def test_terminal_notebook_update_failure_forces_reapplication(
     deploy_fabric.deploy(lab, target)
     assert fabric_service.notebook_definition is not None
     assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == target.bucket
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 2
+    assert _updates(fabric_service) == 2
 
 
 @pytest.mark.parametrize("status", [403, 408, 500])
@@ -1099,7 +1196,7 @@ def test_notebook_update_distinguishes_rejection_from_ambiguous_outcome(
         with pytest.raises(ValueError, match="unknown outcome"):
             deploy_fabric.deploy(lab, changed)
         expected = 1
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == expected
+    assert _updates(fabric_service) == expected
 
 
 def test_notebook_update_without_operation_id_stays_blocked(
@@ -1126,7 +1223,7 @@ def test_notebook_update_without_operation_id_stays_blocked(
         deploy_fabric.deploy(lab, changed)
     with pytest.raises(ValueError, match="unknown outcome"):
         deploy_fabric.teardown(lab)
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _updates(fabric_service) == 1
 
 
 def test_unfingerprinted_existing_notebook_is_not_assumed_current(
@@ -1139,7 +1236,7 @@ def test_unfingerprinted_existing_notebook_is_not_assumed_current(
     state["fabric"]["items"]["notebook"].pop("definition_hash", None)
     lab.state_path.write_text(json.dumps(state), encoding="utf-8")
     deploy_fabric.deploy(lab, target)
-    assert len([call for call in fabric_service.calls if call[1].endswith("/updateDefinition")]) == 1
+    assert _updates(fabric_service) == 1
 
 
 @pytest.mark.parametrize("names", [["stale.example.com"], [], None, ["s3.example.com", "unexpected.example.com"]])
@@ -3181,8 +3278,8 @@ def _state(lab: deploy_lab.Lab) -> dict[str, Any]:
 def _counts(service: _FabricService) -> tuple[int, int, int]:
     return (
         sum(endpoint.endswith("/staging/publish?beta=false") for _, endpoint, _ in service.calls),
-        sum(endpoint.endswith("/notebooks") for _, endpoint, _ in service.calls),
-        sum(endpoint.endswith("/updateDefinition") for _, endpoint, _ in service.calls),
+        _creates(service),
+        _updates(service),
     )
 
 
@@ -4018,6 +4115,8 @@ def test_interrupted_validated_poll_delay_can_resume(
         if kind == "publish" and endpoint.endswith("/staging/publish?beta=false"):
             fabric_service.calls.append((method, endpoint, payload))
             return fabric_api.Response(202, {"x-ms-operation-id": operation}, None)
+        if endpoint == f"operations/{fabric_service.ids['notebook_polars_update_op']}":
+            return fabric_api.Response(200, {}, {"status": "Succeeded"})
         if endpoint == f"operations/{operation}":
             polls += 1
             if stage == "read" and polls == 1:
@@ -4086,3 +4185,328 @@ def test_creation_result_contradiction_remains_guarded(
     with pytest.raises(ValueError):
         deploy_fabric.deploy(lab, target)
     assert _state(lab)["pending"]["status"] == "invalid"
+
+
+def _notebook(definition: dict[str, Any] | None) -> dict[str, Any]:
+    assert definition is not None
+    return json.loads(base64.b64decode(definition["parts"][0]["payload"]))
+
+
+def test_both_notebooks_are_bound_for_their_engine(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService
+) -> None:
+    """Spark binds the Environment and Lakehouse; polars binds only the Lakehouse and keeps its kernel."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    items = _state(lab)["items"]
+    assert items["notebook"]["id"] == fabric_service.ids["notebook"]
+    assert items["notebook_polars"]["id"] == fabric_service.ids["notebook_polars"]
+    assert items["notebook"]["definition_hash"] != items["notebook_polars"]["definition_hash"]
+    assert _creates(fabric_service) == 1 and _creates(fabric_service, deploy_fabric.POLARS_NOTEBOOK) == 1
+    spark, polars = _notebook(fabric_service.notebook_definition), _notebook(fabric_service.polars_definition)
+    assert spark["metadata"]["dependencies"]["environment"]["environmentId"] == fabric_service.ids["environment"]
+    assert polars["metadata"]["dependencies"] == {
+        "lakehouse": {
+            "default_lakehouse": fabric_service.ids["lakehouse"],
+            "default_lakehouse_name": deploy_fabric.LAKEHOUSE,
+            "default_lakehouse_workspace_id": fabric_service.ids["workspace"],
+        }
+    }
+    template = polars_notebook()
+    for key in ("kernel_info", "kernelspec", "language_info"):
+        assert polars["metadata"][key] == template["metadata"][key]
+    for definition in (fabric_service.notebook_definition, fabric_service.polars_definition):
+        parameters = _bound_parameters(definition)
+        assert parameters["S3_BUCKET"] == target.bucket
+        assert parameters["ONELAKE_TIMEOUT_SECONDS"] == "600"
+        assert "OUTPUT_PREFIX" not in parameters
+
+
+def test_interrupted_polars_update_resumes_without_duplicate_update(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second notebook's update record is distinct from the Spark one and resumes without reposting."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    fabric_service.async_notebook_update = True
+    interrupted = False
+
+    def wait(identifier: str, **_kwargs: Any) -> None:
+        nonlocal interrupted
+        if identifier == fabric_service.ids["notebook_polars_update_op"] and not interrupted:
+            interrupted = True
+            raise TimeoutError("Interrupted polars update")
+
+    monkeypatch.setattr(fabric_api, "wait_operation", wait)
+    changed = replace(target, bucket="different-demo-bucket")
+    with pytest.raises(TimeoutError, match="polars"):
+        deploy_fabric.deploy(lab, changed)
+    pending = _state(lab)["pending"]
+    assert pending["kind"] == "notebook-update" and pending["notebook"] == "notebook_polars"
+    assert pending["item_id"] == fabric_service.ids["notebook_polars"]
+    assert _updates(fabric_service, "notebook_polars") == 1
+    deploy_fabric.deploy(lab, changed)
+    assert "pending" not in _state(lab)
+    assert _updates(fabric_service, "notebook_polars") == 1
+    assert _bound_parameters(fabric_service.polars_definition)["S3_BUCKET"] == changed.bucket
+    assert _bound_parameters(fabric_service.notebook_definition)["S3_BUCKET"] == changed.bucket
+    assert _creates(fabric_service, deploy_fabric.POLARS_NOTEBOOK) == 1
+
+
+def _v22_environment() -> dict[str, Any]:
+    definition = deploy_fabric._environment_definition()  # pylint: disable=protected-access
+    for part in definition["parts"]:
+        if part["path"] == "Libraries/PublicLibraries/environment.yml":
+            part["payload"] = base64.b64encode(_environment_yml(V22_REQUIREMENTS).encode("utf-8")).decode("ascii")
+    return definition
+
+
+def _as_v22_deployment(lab: deploy_lab.Lab, service: _FabricService, pending: bool = False) -> int:
+    """Rewrite a v2.3 deployment into the state a v2.2 deploy leaves behind; returns the call watermark."""
+    state = json.loads(lab.state_path.read_text(encoding="utf-8"))
+    fabric = state["fabric"]
+    del fabric["items"]["notebook_polars"]
+    del fabric["items"]["environment"]["definition_hash"]
+    del fabric["environment_verified_hash"]
+    if pending:
+        fabric["pending"] = {
+            "kind": "notebook-update",
+            "item_id": fabric["items"]["notebook"]["id"],
+            "definition_hash": "a" * 64,
+            "operation_id": service.ids["update_op"],
+        }
+    lab.state_path.write_text(json.dumps(state), encoding="utf-8")
+    del service.items["notebook_polars"]
+    service.polars_definition = None
+    service.staged_environment = service.published_environment = _v22_environment()
+    return len(service.calls)
+
+
+def _first_call(service: _FabricService, start: int, suffix: str) -> int:
+    return next(index for index, call in enumerate(service.calls) if index >= start and call[1].endswith(suffix))
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_v22_deployment_upgrades_environment_before_spark_notebook(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    pending: bool,
+) -> None:
+    """A v2.2 record republishes and verifies the dbt pins before the Spark notebook switches."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    start = _as_v22_deployment(lab, fabric_service, pending)
+    spark_updates = _updates(fabric_service)
+    deploy_fabric.deploy(lab, target)
+    environment = fabric_service.ids["environment"]
+    staged = _first_call(fabric_service, start, f"/environments/{environment}/updateDefinition")
+    published = _first_call(fabric_service, start, "/staging/publish?beta=false")
+    verified = _first_call(fabric_service, start, f"/environments/{environment}/libraries?beta=false")
+    switched = _first_call(fabric_service, start, f"/items/{fabric_service.ids['notebook']}/updateDefinition")
+    assert staged < published < verified < switched
+    assert _updates(fabric_service) == spark_updates + 1
+    assert _creates(fabric_service, deploy_fabric.POLARS_NOTEBOOK) == 2
+    fabric = _state(lab)
+    assert "pending" not in fabric
+    assert fabric["environment_verified_hash"] == fabric["items"]["environment"]["definition_hash"]
+    assert fabric["items"]["notebook_polars"]["id"] == fabric_service.ids["notebook_polars"]
+    assert len(fabric["superseded_publishes"]) == 1
+    assert fabric["superseded_publishes"][0]["environment_published"] is True
+
+
+@pytest.mark.parametrize("published", ["missing", "version"])
+def test_unverified_published_libraries_keep_the_old_spark_notebook(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService, published: str
+) -> None:
+    """A publish that does not show the dbt pins refuses the Spark switch until the libraries are verified."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    start = _as_v22_deployment(lab, fabric_service)
+    spark_updates = _updates(fabric_service)
+    # "version" keeps every package but publishes an older dbt-core under a non-normalized name.
+    requirements = (
+        V22_REQUIREMENTS if published == "missing" else [*V22_REQUIREMENTS, "dbt_core==1.11.0", *V23_REQUIREMENTS[4:]]
+    )
+    fabric_service.libraries = [
+        {"name": name, "libraryType": "External", "version": version or "1.0.0"}
+        for name, version in deploy_fabric.environment_requirements(_environment_yml(requirements)).items()
+    ]
+    with pytest.raises(ValueError, match="dbt-core==1.12.8.*Spark notebook was not updated"):
+        deploy_fabric.deploy(lab, target)
+    assert _updates(fabric_service) == spark_updates
+    assert _creates(fabric_service, deploy_fabric.POLARS_NOTEBOOK) == 1
+    assert "environment_verified_hash" not in _state(lab)
+    fabric_service.libraries = None
+    deploy_fabric.deploy(lab, target)
+    assert _updates(fabric_service) == spark_updates + 1
+    assert (
+        sum(
+            call[1].endswith("/updateDefinition") and "/environments/" in call[1]
+            for call in fabric_service.calls[start:]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("settle", ["deploy", "teardown"])
+def test_interrupted_environment_update_resumes_before_spark_switch(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    monkeypatch: pytest.MonkeyPatch,
+    settle: str,
+) -> None:
+    """An interrupted Environment staging is awaited, not reposted, and no notebook switches meanwhile."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    start = _as_v22_deployment(lab, fabric_service)
+    spark_updates = _updates(fabric_service)
+    fabric_service.async_environment_update = True
+    interrupted = False
+
+    def wait(identifier: str, **_kwargs: Any) -> None:
+        nonlocal interrupted
+        if identifier == fabric_service.ids["environment_update_op"] and not interrupted:
+            interrupted = True
+            raise TimeoutError("Interrupted Environment update")
+
+    monkeypatch.setattr(fabric_api, "wait_operation", wait)
+    with pytest.raises(TimeoutError, match="Environment update"):
+        deploy_fabric.deploy(lab, target)
+    fabric = _state(lab)
+    assert fabric["pending"]["kind"] == "environment-update"
+    assert "environment_published" not in fabric and "environment_verified_hash" not in fabric
+    assert _updates(fabric_service) == spark_updates
+    with pytest.raises(ValueError, match="Notebook update has an unknown outcome|Environment update"):
+        deploy_fabric._ensure_notebook_definition(  # pylint: disable=protected-access
+            lab, json.loads(lab.state_path.read_text(encoding="utf-8")), {}, reconcile=False
+        )
+    if settle == "teardown":
+        with pytest.raises(RuntimeError, match="deletion is disabled"):
+            deploy_fabric.teardown(lab)
+        fabric = _state(lab)
+        assert "pending" not in fabric and "environment_published" not in fabric
+        assert fabric["items"]["environment"]["definition_hash"] == deploy_fabric._definition_hash(  # pylint: disable=protected-access
+            fabric_service.staged_environment
+        )
+    deploy_fabric.deploy(lab, target)
+    environment_updates = [
+        call
+        for call in fabric_service.calls[start:]
+        if call[1].endswith(f"/environments/{fabric_service.ids['environment']}/updateDefinition")
+    ]
+    assert len(environment_updates) == 1
+    assert _updates(fabric_service) == spark_updates + 1
+    assert _state(lab)["environment_published"] is True
+
+
+def test_interrupted_republish_resumes_before_spark_switch(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted publish of the upgraded Environment is resumed and verified before the Spark switch."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    start = _as_v22_deployment(lab, fabric_service)
+    spark_updates = _updates(fabric_service)
+    original = fabric_service.request
+    interrupted = False
+
+    def dispatch(method: str, endpoint: str, payload: dict[str, Any] | None = None) -> fabric_api.Response:
+        if endpoint.endswith("/staging/publish?beta=false"):
+            fabric_service.calls.append((method, endpoint, payload))
+            fabric_service.published_environment = fabric_service.staged_environment
+            return fabric_api.Response(202, {"x-ms-operation-id": OPERATION}, None)
+        if endpoint == f"operations/{OPERATION}/result":
+            return fabric_api.Response(
+                200, {}, {"publishDetails": {"state": "Success", "targetVersion": fabric_service.ids["version"]}}
+            )
+        return original(method, endpoint, payload)
+
+    def wait(identifier: str, **_kwargs: Any) -> None:
+        nonlocal interrupted
+        if identifier == OPERATION and not interrupted:
+            interrupted = True
+            raise TimeoutError("Interrupted republish")
+
+    monkeypatch.setattr(fabric_api, "request", dispatch)
+    monkeypatch.setattr(fabric_api, "wait_operation", wait)
+    with pytest.raises(TimeoutError, match="republish"):
+        deploy_fabric.deploy(lab, target)
+    fabric = _state(lab)
+    assert fabric["pending"] == {"kind": "publish", "operation_id": OPERATION} | {
+        key: value for key, value in fabric["pending"].items() if key not in ("kind", "operation_id")
+    }
+    assert "environment_published" not in fabric
+    assert _updates(fabric_service) == spark_updates
+    deploy_fabric.deploy(lab, target)
+    assert sum(call[1].endswith("/staging/publish?beta=false") for call in fabric_service.calls[start:]) == 1
+    assert _updates(fabric_service) == spark_updates + 1
+    fabric = _state(lab)
+    assert fabric["environment_verified_hash"] == fabric["items"]["environment"]["definition_hash"]
+
+
+def _replace_payload(notebook: dict[str, Any], source: str) -> dict[str, Any]:
+    cell = next(cell for cell in notebook["cells"] if cell["id"] == "dbt-project")
+    cell["source"] = source.splitlines(keepends=True)
+    return notebook
+
+
+@pytest.mark.parametrize("engine", ["spark", "polars"])
+@pytest.mark.parametrize("problem", ["placeholder", "stale", "base64", "extra"])
+def test_deploy_refuses_unusable_dbt_payload_before_fabric_calls(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    problem: str,
+) -> None:
+    """A placeholder, stale or malformed embedded dbt project never reaches Fabric (I2)."""
+    lab, target = fabric_inputs
+    notebook = spark_notebook() if engine == "spark" else polars_notebook()
+    payload = next(cell for cell in notebook["cells"] if cell["id"] == "dbt-project")
+    source = "".join(payload["source"])
+    if problem == "placeholder":
+        source = 'DBT_PROJECT_ZIP_B64 = ""\nDBT_PROJECT_SHA256 = ""\n'
+    elif problem == "stale":
+        source = re.sub(r'DBT_PROJECT_SHA256 = "[0-9a-f]{64}"', f'DBT_PROJECT_SHA256 = "{"0" * 64}"', source)
+    elif problem == "base64":
+        source = source.replace('DBT_PROJECT_ZIP_B64 = "', 'DBT_PROJECT_ZIP_B64 = "!', 1)
+    else:
+        source += 'DBT_PROJECT_ZIP_B64 = ""\n'
+    path = tmp_path / f"{engine}-broken.ipynb"
+    path.write_text(json.dumps(_replace_payload(notebook, source)), encoding="utf-8")
+    monkeypatch.setattr(deploy_fabric, "TEMPLATE" if engine == "spark" else "POLARS_TEMPLATE", path)
+    with pytest.raises(ValueError, match="dbt"):
+        deploy_fabric.deploy(lab, target)
+    assert not fabric_service.calls
+
+
+def test_deploy_refuses_environment_without_dbt_pins_before_fabric_calls(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Spark notebook has no %pip fallback, so a v2.2 environment.yml is refused locally."""
+    lab, target = fabric_inputs
+    _write_sources(tmp_path / "old", monkeypatch, V22_REQUIREMENTS)
+    with pytest.raises(ValueError, match="must pin dbt-core==1.12.8"):
+        deploy_fabric.deploy(lab, target)
+    assert not fabric_service.calls
+
+
+def test_spark_notebook_guard_requires_verified_environment(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if verification were skipped, the Spark notebook is not created against an unverified Environment."""
+    lab, target = fabric_inputs
+    monkeypatch.setattr(deploy_fabric, "_verify_environment_libraries", lambda *_args: None)
+    with pytest.raises(RuntimeError, match="verified v2.3 Environment"):
+        deploy_fabric.deploy(lab, target)
+    assert _creates(fabric_service) == 0
