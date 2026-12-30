@@ -31,7 +31,8 @@ Pick the notebook that fits your workload:
 
 Both engines produce the same results and publish dbt artifacts plus [OpenLineage](https://openlineage.io/) events
 for every run. Their lineage uses the same dataset names, so the two graphs merge at the shared raw files. See the
-[architecture notes](docs/architecture.md#v23-one-dbt-project-two-engines) for the differences.
+[architecture notes](docs/architecture.md#v23-one-dbt-project-two-engines) for the differences, and
+[lineage and data quality](docs/lineage.md) for the graphs and test results in Marquez, OpenMetadata and dbt docs.
 
 Each notebook carries the project as an embedded zip, so a run needs no upload step. After editing `dbt/` or
 `lineage/inventory_lineage.py`, run `uv run python -m scripts.sync_dbt_payload` to regenerate both notebooks;
