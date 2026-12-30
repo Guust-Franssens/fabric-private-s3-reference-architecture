@@ -416,8 +416,11 @@ shortcuts survive a reset and replay.
 **Upgrading a v2.2 lab:** keep the six existing shortcuts. `deploy_fabric deploy` upgrades the Environment first:
 it publishes the dbt packages and checks the published versions before it switches the Spark notebook, then it
 creates the Polars notebook. If the published versions cannot be verified, the Spark notebook keeps its v2.2
-definition and deploy stops. The first Spark run rebuilds the five v2.2 tables in place. After the first Polars run,
-add the five `_polars` shortcuts.
+definition and deploy stops. In the lab, Fabric's publish operation finished without a result
+(`OperationHasNoResult`), so deploy stopped after a successful publish. If that happens, confirm in Fabric that the
+Environment shows a successful publish, then rerun the same command with `--adopt-published-environment` (see
+above). The first Spark run rebuilds the five v2.2 tables in place. After the first Polars run, add the five
+`_polars` shortcuts.
 
 ## Bind and import the notebooks
 

@@ -303,6 +303,10 @@ def _environment_definition() -> dict[str, Any]:
     return {"parts": [_part(path, local.read_bytes()) for path, local in files]}
 
 
+_REQUIREMENT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?\s*(.*)")
+_EXACT_PIN = re.compile(r"==\s*([A-Za-z0-9][A-Za-z0-9.+_-]*)")
+
+
 def _library_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -314,15 +318,36 @@ def environment_requirements(text: str) -> dict[str, str | None]:
         match = re.fullmatch(r"\s*-\s+(\S.*?)\s*", line)
         if not match or match.group(1) == "pip:":
             continue
-        spec = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?\s*(.*)", match.group(1))
+        spec = _REQUIREMENT.fullmatch(match.group(1))
         if not spec:
             raise ValueError(f"Unsupported environment.yml requirement: {match.group(1)!r}.")
         name = _library_name(spec.group(1))
         if name in requirements:
             raise ValueError(f"The environment.yml lists {spec.group(1)} more than once.")
-        pinned = re.fullmatch(r"==\s*([A-Za-z0-9][A-Za-z0-9.+_-]*)", spec.group(2))
+        pinned = _EXACT_PIN.fullmatch(spec.group(2))
         requirements[name] = pinned.group(1) if pinned else None
     return requirements
+
+
+def _published_requirement(library: dict[str, Any]) -> tuple[str, str | None] | None:
+    """Recover (package, exact pin or None) from one entry of Fabric's published library list.
+
+    Fabric splits each environment.yml requirement at its first run of "=": it lists ``pyarrow>=19,<26``
+    as name ``pyarrow>`` with version ``19,<26``, and ``pyiceberg[pyarrow]==0.12.0`` as name
+    ``pyiceberg[pyarrow]`` with version ``0.12.0``. Rejoined, the entry parses like the local requirement,
+    so a published range never counts as an exact pin.
+    """
+    name, version = library.get("name"), library.get("version")
+    if not isinstance(name, str):
+        return None
+    text = name
+    if isinstance(version, str) and version:
+        text += ("=" if name.endswith(("<", ">", "!", "~")) else "==") + version
+    spec = _REQUIREMENT.fullmatch(text)
+    if not spec:
+        return None
+    pinned = _EXACT_PIN.fullmatch(spec.group(2))
+    return _library_name(spec.group(1)), pinned.group(1) if pinned else None
 
 
 def _local_environment_requirements() -> dict[str, str | None]:
@@ -933,10 +958,11 @@ def _verify_environment_libraries(lab: Lab, state: dict[str, Any]) -> None:
     if not fabric.get("environment_published"):
         raise ValueError("The Environment is not published; the Spark notebook will not be updated.")
     expected = _local_environment_requirements()
-    published: dict[str, set[str]] = {}
+    published: dict[str, set[str | None]] = {}
     for library in _published_libraries(fabric):
-        if library.get("libraryType") == "External" and isinstance(library.get("name"), str):
-            published.setdefault(_library_name(library["name"]), set()).add(str(library.get("version")))
+        requirement = _published_requirement(library) if library.get("libraryType") == "External" else None
+        if requirement:
+            published.setdefault(requirement[0], set()).add(requirement[1])
     missing = sorted(
         f"{name}=={version}" if version else name
         for name, version in expected.items()

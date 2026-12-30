@@ -32,6 +32,15 @@ def _environment_yml(requirements: list[str]) -> str:
     return "dependencies:\n  - pip:\n" + "".join(f"      - {line}\n" for line in requirements)
 
 
+def _fabric_libraries(requirements: list[str]) -> list[dict[str, Any]]:
+    """Fabric's published library list: each requirement split at its first run of "=" (seen on a live publish)."""
+    libraries = []
+    for requirement in requirements:
+        name, separator, version = re.fullmatch(r"([^=]*)(=*)(.*)", requirement).groups()
+        libraries.append({"name": name, "libraryType": "External", "version": version if separator else None})
+    return libraries
+
+
 def _write_payload_sources(root: Path) -> bytes:
     """A synthetic dbt/ and lineage/ tree; returns the payload zip the sync script would embed from it."""
     for name, text in PAYLOAD_SOURCES.items():
@@ -475,10 +484,8 @@ class _FabricService:  # pylint: disable=too-many-instance-attributes
             return []
         parts = {part["path"]: part["payload"] for part in published["parts"]}
         text = base64.b64decode(parts["Libraries/PublicLibraries/environment.yml"]).decode("utf-8")
-        return [
-            {"name": name, "libraryType": "External", "version": version or "1.0.0"}
-            for name, version in deploy_fabric.environment_requirements(text).items()
-        ]
+        lines = [re.fullmatch(r"\s*-\s+(\S.*?)\s*", line) for line in text.splitlines()]
+        return _fabric_libraries([line.group(1) for line in lines if line and line.group(1) != "pip:"])
 
     def _get(self, endpoint: str) -> fabric_api.Response:  # pylint: disable=too-many-return-statements
         workspace = f"workspaces/{self.ids['workspace']}"
@@ -4340,10 +4347,7 @@ def test_unverified_published_libraries_keep_the_old_spark_notebook(
     requirements = (
         V22_REQUIREMENTS if published == "missing" else [*V22_REQUIREMENTS, "dbt_core==1.11.0", *V23_REQUIREMENTS[4:]]
     )
-    fabric_service.libraries = [
-        {"name": name, "libraryType": "External", "version": version or "1.0.0"}
-        for name, version in deploy_fabric.environment_requirements(_environment_yml(requirements)).items()
-    ]
+    fabric_service.libraries = _fabric_libraries(requirements)
     with pytest.raises(ValueError, match="dbt-core==1.12.8.*Spark notebook was not updated"):
         deploy_fabric.deploy(lab, target)
     assert _updates(fabric_service) == spark_updates
@@ -4359,6 +4363,40 @@ def test_unverified_published_libraries_keep_the_old_spark_notebook(
         )
         == 1
     )
+
+
+# The published list Fabric returned for this repository's environment.yml on a live v2.2 to v2.3 upgrade.
+OBSERVED_PUBLISHED_LIBRARIES = [
+    {"libraryType": "External", "name": "pyiceberg[pyarrow]", "version": "0.12.0"},
+    {"libraryType": "External", "name": "pyarrow>", "version": "19,<26"},
+    {"libraryType": "External", "name": "cryptography>", "version": "42"},
+    {"libraryType": "External", "name": "dbt-core", "version": "1.12.8"},
+    {"libraryType": "External", "name": "dbt-spark", "version": "1.11.1"},
+    {"libraryType": "External", "name": "openlineage-dbt", "version": "1.56.0"},
+]
+
+
+@pytest.mark.parametrize("published", ["observed", "dbt-core range"])
+def test_published_libraries_are_read_in_the_shape_fabric_reports(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService, published: str
+) -> None:
+    """Fabric's split names (pyarrow> with 19,<26) verify; a published range never satisfies an exact pin."""
+    lab, target = fabric_inputs
+    deploy_fabric.deploy(lab, target)
+    _as_v22_deployment(lab, fabric_service)
+    spark_updates = _updates(fabric_service)
+    fabric_service.libraries = [
+        {**library, "name": "dbt-core>"} if published != "observed" and library["name"] == "dbt-core" else library
+        for library in OBSERVED_PUBLISHED_LIBRARIES
+    ]
+    if published == "observed":
+        deploy_fabric.deploy(lab, target)
+        assert _updates(fabric_service) == spark_updates + 1
+        assert _state(lab)["environment_verified_hash"] == _state(lab)["items"]["environment"]["definition_hash"]
+        return
+    with pytest.raises(ValueError, match=r"does not contain dbt-core==1\.12\.8;"):
+        deploy_fabric.deploy(lab, target)
+    assert _updates(fabric_service) == spark_updates
 
 
 @pytest.mark.parametrize("settle", ["deploy", "teardown"])
