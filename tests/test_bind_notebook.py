@@ -1,5 +1,7 @@
 """Verify local binding leaves the public templates and secrets untouched."""
 
+# pylint: disable=too-many-lines
+
 import ast
 import base64
 import copy

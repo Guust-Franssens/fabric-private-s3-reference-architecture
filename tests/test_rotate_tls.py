@@ -119,7 +119,12 @@ def test_trusted_bundle_keeps_valid_cas_once_and_drops_expired_ones() -> None:
         ("swap", None, True, "Run trust"),
         ("retire", None, False, "Run trust"),
         ("swap", {"phase": "trusted", "ca_sha256": "other"}, True, "Run trust"),
-        ("swap", {"phase": "trusted", "ca_sha256": "ca"}, False, "Rebind the notebook"),
+        (
+            "swap",
+            {"phase": "trusted", "ca_sha256": "ca"},
+            False,
+            "Rebind both notebooks .inventory_nb_000_medallion and inventory_nb_000_medallion_polars.",
+        ),
         ("retire", {"phase": "trusted", "ca_sha256": "ca"}, False, "Swap the server certificates"),
         ("retire", {"phase": "swapped", "ca_sha256": "ca", "swap_attempted": True}, False, "did not finish"),
         ("trust", {"phase": "swapped", "ca_sha256": "other"}, False, "Finish the current rollover"),
@@ -128,7 +133,7 @@ def test_trusted_bundle_keeps_valid_cas_once_and_drops_expired_ones() -> None:
 )
 def test_phases_run_in_order(action: str, rotation: Any, flag: bool, error: str) -> None:
     with pytest.raises(ValueError, match=error):
-        rotate_tls.check_phase(action, rotation, "ca", notebook_trusts_ca=flag)
+        rotate_tls.check_phase(action, rotation, "ca", notebooks_trust_ca=flag)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +146,7 @@ def test_phases_run_in_order(action: str, rotation: Any, flag: bool, error: str)
     ],
 )
 def test_allowed_phase_transitions(action: str, rotation: Any, flag: bool) -> None:
-    rotate_tls.check_phase(action, rotation, "ca", notebook_trusts_ca=flag)
+    rotate_tls.check_phase(action, rotation, "ca", notebooks_trust_ca=flag)
 
 
 @pytest.fixture(name="lab")
@@ -301,7 +306,7 @@ def test_rollover_never_leaves_a_client_without_trust(
 
     assert rotate_tls.main(_confirmed("swap")) == 1
     fake.commands.clear()
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 0
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 0
     for host, secret in ((S3, "minio-tls"), (POLARIS, "polaris-tls")):
         leaf = rotate_tls._served_leaf(fake.secrets[f"{secret}-cert"])
         rotate_tls.verify_leaf(leaf, [ca], host)
@@ -330,18 +335,18 @@ def test_rollover_never_leaves_a_client_without_trust(
 def test_failed_swap_is_recorded_and_blocks_retire(lab: deploy_lab.Lab, fake: _FakeLab) -> None:
     assert rotate_tls.main(_confirmed("trust")) == 0
     fake.fail_storage = True
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 1
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 1
     rotation = deploy_lab._read_state(lab)["tls_rotation"]
     assert rotation["swap_attempted"] is True and rotation["phase"] == "trusted"
     assert rotate_tls.main(_confirmed("retire")) == 1
     fake.fail_storage = False
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 0
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 0
     assert "swap_attempted" not in deploy_lab._read_state(lab)["tls_rotation"]
 
 
 def test_renewal_under_an_unchanged_ca_is_swap_only(lab: deploy_lab.Lab, fake: _FakeLab) -> None:
     for action in ("trust", "swap", "retire"):
-        extra = ("--notebook-trusts-ca",) if action == "swap" else ()
+        extra = ("--notebooks-trust-ca",) if action == "swap" else ()
         assert rotate_tls.main(_confirmed(action, *extra)) == 0
     fake.commands.clear()
     assert rotate_tls.main(_confirmed("swap")) == 0
@@ -393,7 +398,7 @@ def test_an_expired_chain_needs_explicit_recovery_and_the_key_is_needed_only_to_
     assert rotate_tls.main(_confirmed("trust", "--current-expired")) == 0
     assert "clients are already broken" in capsys.readouterr().out
     assert not [name for name, _, _ in fake.commands if name == "inventory-minio"]
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 0
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 0
     rotate_tls.ca_paths(lab)[1].unlink()
     fake.commands.clear()
     assert rotate_tls.main(_confirmed("retire")) == 0
@@ -426,7 +431,7 @@ def test_a_failed_swap_restores_every_touched_secret(
     assert rotate_tls.main(_confirmed("trust")) == 0
     before = dict(fake.secrets)
     fake.fail_puts = set(fail_puts)
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 1
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 1
     assert message in capsys.readouterr().err
     if "+" not in fail_puts:
         assert fake.secrets == before
@@ -449,7 +454,7 @@ def test_swap_and_retire_stop_on_a_failed_check(
     old_leaf = fake.secrets["minio-tls-cert"]
     assert rotate_tls.main(_confirmed("trust")) == 0
     if action == "retire":
-        assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 0
+        assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 0
     if breakage == "bundle":
         fake.secrets["polaris-ca-bundle"] = rotate_tls.to_pem(fake.old_cas)
     elif breakage == "leaf":
@@ -458,7 +463,7 @@ def test_swap_and_retire_stop_on_a_failed_check(
         fake.fail_script = breakage
     before = dict(fake.secrets)
     phase = deploy_lab._read_state(lab)["tls_rotation"]["phase"]
-    assert rotate_tls.main(_confirmed(action, "--notebook-trusts-ca") if action == "swap" else _confirmed(action)) == 1
+    assert rotate_tls.main(_confirmed(action, "--notebooks-trust-ca") if action == "swap" else _confirmed(action)) == 1
     assert deploy_lab._read_state(lab)["tls_rotation"]["phase"] == phase
     if action == "swap":
         assert fake.secrets == before
@@ -473,7 +478,7 @@ def test_trust_needs_only_the_ca_certificate(lab: deploy_lab.Lab, fake: _FakeLab
 
 def test_a_trust_rerun_after_swap_keeps_the_previous_cas_for_retire(fake: _FakeLab) -> None:
     for action in ("trust", "swap", "trust"):
-        assert rotate_tls.main(_confirmed(action, *(["--notebook-trusts-ca"] if action == "swap" else []))) == 0
+        assert rotate_tls.main(_confirmed(action, *(["--notebooks-trust-ca"] if action == "swap" else []))) == 0
     fake.commands.clear()
     assert rotate_tls.main(_confirmed("retire")) == 0
     removal = next(script for _, script, _ in fake.commands if "Remove-Item" in script)
@@ -482,7 +487,7 @@ def test_a_trust_rerun_after_swap_keeps_the_previous_cas_for_retire(fake: _FakeL
 
 def test_retire_removes_only_lab_cas_from_the_gateway(lab: deploy_lab.Lab, fake: _FakeLab) -> None:
     assert rotate_tls.main(_confirmed("trust")) == 0
-    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 0
+    assert rotate_tls.main(_confirmed("swap", "--notebooks-trust-ca")) == 0
     lab_ca, _ = rotate_tls.create_ca(lab.lab_id, datetime.now(timezone.utc))
     other = x509.load_pem_x509_certificate(public_certificate().encode())
     fake.secrets["polaris-ca-bundle"] += rotate_tls.to_pem([lab_ca, other])
@@ -546,3 +551,18 @@ def test_storage_script_restarts_rustfs_safely(tmp_path: Path, lab: deploy_lab.L
     assert code != 0 and "systemctl stop inventory-rustfs.service" not in log
     code, log = _run_storage(tmp_path, lab, "inactive", 100)
     assert code == 1 and log[-1] == "systemctl start --no-block inventory-rustfs.service"
+
+
+def test_trust_hint_and_swap_attestation_cover_both_notebooks(
+    lab: deploy_lab.Lab, fake: _FakeLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    capsys.readouterr()
+    assert rotate_tls.main(_confirmed("trust")) == 0
+    hint = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Rebind"))
+    assert "both notebooks (inventory_nb_000_medallion and inventory_nb_000_medallion_polars)" in hint
+    assert "scripts.deploy_fabric deploy" in hint
+    fake.commands.clear()
+    assert rotate_tls.main(_confirmed("swap", "--notebook-trusts-ca")) == 1
+    assert "replaced by --notebooks-trust-ca" in capsys.readouterr().err
+    assert not fake.commands
+    assert "swap_attempted" not in deploy_lab._read_state(lab)["tls_rotation"]

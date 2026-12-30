@@ -4465,6 +4465,7 @@ def test_deploy_refuses_unusable_dbt_payload_before_fabric_calls(
     problem: str,
 ) -> None:
     """A placeholder, stale or malformed embedded dbt project never reaches Fabric (I2)."""
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
     lab, target = fabric_inputs
     notebook = spark_notebook() if engine == "spark" else polars_notebook()
     payload = next(cell for cell in notebook["cells"] if cell["id"] == "dbt-project")
