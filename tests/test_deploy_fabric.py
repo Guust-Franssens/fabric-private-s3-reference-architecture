@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from scripts import deploy_fabric, deploy_lab, fabric_api, provision_rustfs
+from scripts import deploy_fabric, deploy_lab, fabric_api, provision_rustfs, sync_dbt_payload
 from tests.support import public_certificate, write_lab_record
 from tests.test_bind_notebook import polars_notebook, spark_notebook
 
@@ -25,17 +25,27 @@ _real_publish_wait = deploy_fabric._wait_publish_operation  # pylint: disable=pr
 _real_operation_wait = fabric_api.wait_operation
 V22_REQUIREMENTS = ["pyiceberg[pyarrow]==0.12.0", "pyarrow>=19,<26", "cryptography>=42"]
 V23_REQUIREMENTS = [*V22_REQUIREMENTS, *deploy_fabric.SPARK_REQUIRED_PINS]
+PAYLOAD_SOURCES = {"dbt/dbt_project.yml": "name: inventory\n", "lineage/inventory_lineage.py": "EMITTER = True\n"}
 
 
 def _environment_yml(requirements: list[str]) -> str:
     return "dependencies:\n  - pip:\n" + "".join(f"      - {line}\n" for line in requirements)
 
 
+def _write_payload_sources(root: Path) -> bytes:
+    """A synthetic dbt/ and lineage/ tree; returns the payload zip the sync script would embed from it."""
+    for name, text in PAYLOAD_SOURCES.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    return sync_dbt_payload.build_zip(sync_dbt_payload.payload_files(root))
+
+
 def _write_sources(root: Path, monkeypatch: pytest.MonkeyPatch, requirements: list[str] | None = None) -> None:
-    """Point deploy at synthetic v2.3 notebooks and Environment sources under `root`."""
+    """Point deploy at synthetic v2.3 notebooks, their dbt payload sources and Environment sources under `root`."""
+    archive = _write_payload_sources(root / "payload")
     templates = root / "templates"
     templates.mkdir(parents=True, exist_ok=True)
-    for name, notebook in (("spark.ipynb", spark_notebook()), ("polars.ipynb", polars_notebook())):
+    for name, notebook in (("spark.ipynb", spark_notebook(archive)), ("polars.ipynb", polars_notebook(archive))):
         (templates / name).write_text(json.dumps(notebook), encoding="utf-8")
     environment = root / "environment"
     (environment / "Libraries" / "PublicLibraries").mkdir(parents=True, exist_ok=True)
@@ -51,6 +61,7 @@ def _write_sources(root: Path, monkeypatch: pytest.MonkeyPatch, requirements: li
     )
     monkeypatch.setattr(deploy_fabric, "TEMPLATE", templates / "spark.ipynb")
     monkeypatch.setattr(deploy_fabric, "POLARS_TEMPLATE", templates / "polars.ipynb")
+    monkeypatch.setattr(deploy_fabric, "PAYLOAD_ROOT", root / "payload")
     monkeypatch.setattr(deploy_fabric, "ENVIRONMENT_ROOT", environment)
 
 
@@ -4482,6 +4493,46 @@ def test_deploy_refuses_unusable_dbt_payload_before_fabric_calls(
     path.write_text(json.dumps(_replace_payload(notebook, source)), encoding="utf-8")
     monkeypatch.setattr(deploy_fabric, "TEMPLATE" if engine == "spark" else "POLARS_TEMPLATE", path)
     with pytest.raises(ValueError, match="dbt"):
+        deploy_fabric.deploy(lab, target)
+    assert not fabric_service.calls
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("dbt", "spark notebook dbt payload is stale"),
+        ("lineage", "spark notebook dbt payload is stale"),
+        ("polars-only", "polars notebook dbt payload is stale"),
+        ("stray-profile", "outside the payload allowlist: dbt/profiles.yml"),
+    ],
+)
+def test_deploy_refuses_payload_that_differs_from_its_sources_before_fabric_calls(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    message: str,
+) -> None:
+    """A valid, self-consistent payload built from other dbt/ or lineage/ sources never reaches Fabric (I2)."""
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    lab, target = fabric_inputs
+    sources = deploy_fabric.PAYLOAD_ROOT
+    if change == "dbt":
+        (sources / "dbt" / "dbt_project.yml").write_text("name: changed\n", encoding="utf-8")
+    elif change == "lineage":
+        (sources / "lineage" / "inventory_lineage.py").write_text("EMITTER = False\n", encoding="utf-8")
+    elif change == "polars-only":
+        older = tmp_path / "older"
+        _write_payload_sources(older)
+        (older / "dbt" / "dbt_project.yml").write_text("name: older\n", encoding="utf-8")
+        archive = sync_dbt_payload.build_zip(sync_dbt_payload.payload_files(older))
+        path = tmp_path / "polars-older.ipynb"
+        path.write_text(json.dumps(polars_notebook(archive)), encoding="utf-8")
+        monkeypatch.setattr(deploy_fabric, "POLARS_TEMPLATE", path)
+    else:
+        (sources / "dbt" / "profiles.yml").write_text("inventory: {}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
         deploy_fabric.deploy(lab, target)
     assert not fabric_service.calls
 

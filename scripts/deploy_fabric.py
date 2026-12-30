@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, NoReturn
 from urllib.parse import urlsplit
 
-from scripts import fabric_api
+from scripts import fabric_api, sync_dbt_payload
 from scripts.bind_notebook import (
     POLARS,
     POLARS_TEMPLATE,
@@ -60,6 +60,8 @@ POLARIS_PORT = 8181
 S3_PORT = 9000
 S3_REGION = "us-east-1"
 ENVIRONMENT_ROOT = ROOT / "fabric" / "environments" / ENVIRONMENT
+# The dbt/ and lineage/ sources the embedded notebook payload must match.
+PAYLOAD_ROOT = ROOT
 
 
 class PublishContradiction(RuntimeError):
@@ -377,16 +379,22 @@ def check_dbt_payload(notebook: dict[str, Any], label: str) -> None:
         )
 
 
-def _template(kind: str) -> tuple[str, dict[str, Any]]:
+def _template(kind: str) -> tuple[str, Path, dict[str, Any]]:
     engine, path = (SPARK, TEMPLATE) if kind == "notebook" else (POLARS, POLARS_TEMPLATE)
-    return engine, json.loads(path.read_text(encoding="utf-8"))
+    return engine, path, json.loads(path.read_text(encoding="utf-8"))
 
 
 def check_local_sources() -> None:
     """Validate everything deploy would upload before any Fabric call."""
+    files = sync_dbt_payload.payload_files(PAYLOAD_ROOT)
     for kind in NOTEBOOK_KINDS:
-        engine, notebook = _template(kind)
+        engine, path, notebook = _template(kind)
         check_dbt_payload(notebook, engine)
+        if sync_dbt_payload.notebook_problem(path, files):
+            raise ValueError(
+                f"The {engine} notebook dbt payload is stale: it differs from dbt/ and lineage/; "
+                "run python -m scripts.sync_dbt_payload."
+            )
     _local_environment_requirements()
 
 
@@ -399,7 +407,7 @@ def _notebook_definition(
     kind: str = "notebook",
 ) -> dict[str, Any]:
     # pylint: disable=too-many-arguments,too-many-positional-arguments
-    engine, template = _template(kind)
+    engine, _, template = _template(kind)
     check_dbt_payload(template, engine)
     values = {
         "workspace_id": fabric["workspace_id"],
