@@ -1,0 +1,2 @@
+# Byte-exact: the fixture CSVs are verified against manifest.json sha256.
+*.csv -text
