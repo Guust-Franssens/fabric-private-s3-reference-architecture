@@ -42,8 +42,13 @@ def test_notebook_template_shape() -> None:
     assert notebook["cells"][0]["id"] == "configure" and set(magic) == {"configure", "jvm-trust"}
     (line, body), _ = magic["configure"]
     options = "-Djavax.net.ssl.trustStore=inventory-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit"
+    # The kernel inherits the driver container's environment; dbt needs protobuf's pure-Python implementation there.
     assert line == "%%configure" and json.loads(body) == {
-        "conf": {"spark.driver.defaultJavaOptions": options, "spark.executor.defaultJavaOptions": options}
+        "conf": {
+            "spark.driver.defaultJavaOptions": options,
+            "spark.executor.defaultJavaOptions": options,
+            "spark.yarn.appMasterEnv.PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python",
+        }
     }
     (line, _), metadata = magic["jvm-trust"]
     assert line == "%%spark"

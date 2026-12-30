@@ -100,6 +100,17 @@ deployments. It is a young adapter (0.7.0).
   snapshot, with the same table UUID and location. Reset is a separate, table-scoped step that never drops a shared
   schema.
 
+**protobuf on Fabric Spark Runtime 2.0.** dbt-core 1.12 needs protobuf 6, which the Environment installs with pip.
+The runtime's own protobuf 5.29 (from conda) leaves its version-specific native module
+`google/_upb/_message.cpython-313-x86_64-linux-gnu.so` in place, and Python loads it in preference to the new wheel's
+`_message.abi3.so`. protobuf 6's Python code then cannot parse any dbt event. dbt-common reports that failure as
+another event, which fails the same way, so the kernel recurses until the driver node runs out of memory. In the lab
+the job failed with a dead Spark session after about three minutes and no Python traceback. Fabric imports protobuf
+before the first notebook cell runs, so an environment variable set in a cell comes too late. The Spark notebook's
+`%%configure` therefore sets `spark.yarn.appMasterEnv.PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`, and the kernel
+starts with protobuf's pure-Python implementation. The setup cell parses one dbt event before any other work and
+stops with this explanation if protobuf still cannot. The Python notebook does not have this conflict.
+
 **Lineage.** Each run publishes dbt's own artifacts and OpenLineage run events to the attached Lakehouse:
 
 ```text

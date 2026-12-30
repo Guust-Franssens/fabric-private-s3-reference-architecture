@@ -903,6 +903,28 @@ def fake_dbt_module(holder: dict) -> dict[str, ModuleType]:
     return {"dbt": ModuleType("dbt"), "dbt.cli": ModuleType("dbt.cli"), "dbt.cli.main": main}
 
 
+def fake_protobuf_modules() -> dict[str, ModuleType]:
+    """The protobuf and dbt-common names the notebook's runtime check imports; by default the event parses."""
+    names = (
+        "google.protobuf.json_format",
+        "google.protobuf.internal.api_implementation",
+        "dbt_common.events.types_pb2",
+    )
+    modules = {}
+    for name in names:
+        parts = name.split(".")
+        for depth in range(1, len(parts) + 1):
+            modules.setdefault(".".join(parts[:depth]), ModuleType(".".join(parts[:depth])))
+    for name, module in modules.items():
+        if "." in name:
+            parent, child = name.rsplit(".", 1)
+            setattr(modules[parent], child, module)
+    modules["google.protobuf.json_format"].ParseDict = lambda _data, message: message
+    modules["google.protobuf.internal.api_implementation"].Type = lambda: "python"
+    modules["dbt_common.events.types_pb2"].Note = type("Note", (), {})
+    return modules
+
+
 def cleanup_modules(root: Path) -> None:
     """Forget the extracted lineage module and its sys.path entry."""
     sys.modules.pop("inventory_lineage", None)

@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from .support import cleanup_modules, contract, fake_dbt_module, notebook_run, supplied_fixture
+from .support import cleanup_modules, contract, fake_dbt_module, fake_protobuf_modules, notebook_run, supplied_fixture
 
 
 @pytest.fixture(name="scratch")
@@ -33,7 +33,7 @@ def run_factory_fixture(scratch: Path, monkeypatch: pytest.MonkeyPatch):
     runs, holder = [], {}
     monkeypatch.chdir(scratch)
     monkeypatch.setenv("DBT_SEND_ANONYMOUS_USAGE_STATS", "unset-by-test")
-    for name, module in fake_dbt_module(holder).items():
+    for name, module in (fake_dbt_module(holder) | fake_protobuf_modules()).items():
         monkeypatch.setitem(sys.modules, name, module)
     working_dir = os.getcwd()
 

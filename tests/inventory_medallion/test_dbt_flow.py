@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import zipfile
 
@@ -554,6 +555,37 @@ def test_dbt_must_share_the_notebook_session(make_run) -> None:
     with pytest.raises(namespace["SanitizedError"], match="would not use this notebook's Spark session"):
         execute(namespace, "build")
     assert not namespace["dbt_invocations"]
+
+
+def test_unparseable_dbt_event_stops_setup_before_any_io(make_run, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Runtime 2.0 protobuf mismatch stops setup with its remedy before any read, write or credential use."""
+    namespace = make_run()
+    touched = []
+
+    def record(label: str, result: object = None):
+        def stand_in(*_args):
+            touched.append(label)
+            return result
+
+        return stand_in
+
+    # Working stand-ins, so a setup that skipped the check would run to completion instead of failing elsewhere.
+    namespace.update(
+        configure_tls=record("trust bundle", "bundle.pem"),
+        polaris_credentials=record("key vault", dict(namespace["principal"])),
+        open_catalog=record("catalog"),
+    )
+    monkeypatch.setattr(namespace["files"], "exists", record("exports check", False))
+
+    def stale_native_module(_data, _message):
+        raise AttributeError("'google._upb._message.FieldDescriptor' object has no attribute 'is_repeated'")
+
+    monkeypatch.setattr(sys.modules["google.protobuf.json_format"], "ParseDict", stale_native_module)
+    monkeypatch.setattr(sys.modules["google.protobuf.internal.api_implementation"], "Type", lambda: "upb")
+    expected = r"protobuf \(upb\) cannot parse dbt events \(AttributeError: .*is_repeated.*IMPLEMENTATION=python"
+    with pytest.raises(namespace["SanitizedError"], match=expected):
+        execute(namespace, "setup")
+    assert not touched and not namespace["dbt_invocations"]
 
 
 def test_two_ca_bundle_is_reported(make_run) -> None:
