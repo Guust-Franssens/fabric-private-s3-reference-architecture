@@ -1,0 +1,9 @@
+inventory:
+  target: fabric
+  outputs:
+    fabric:
+      type: spark
+      method: session
+      host: localhost
+      schema: bronze
+      threads: 1
