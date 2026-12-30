@@ -400,3 +400,34 @@ def test_polars_second_snapshot_build(polars_builds) -> None:  # pylint: disable
         "inventory_stock_20261015_000000_001.csv",
         "inventory_stock_20261015_000000_002.csv",
     }
+
+
+def lineage_shape(manifest: dict) -> dict:
+    """The graph lineage events are built from: each node's kind, relation, inputs and declared columns."""
+    nodes = {
+        unique_id: (node["resource_type"], node["schema"], node["alias"], sorted(node["depends_on"]["nodes"]))
+        + (sorted(node["columns"]),)
+        for unique_id, node in manifest["nodes"].items()
+    }
+    sources = {
+        unique_id: ("source", source["schema"], source["identifier"], (source.get("external") or {}).get("location"))
+        + (sorted(source["columns"]),)
+        for unique_id, source in manifest["sources"].items()
+    }
+    return nodes | sources
+
+
+@pytest.mark.toolchain
+@pytest.mark.parametrize("engine", ["spark", "polars"])
+def test_lineage_fixtures_describe_this_project(engine: str, spark_manifests, polars_builds) -> None:  # pylint: disable=redefined-outer-name
+    """tests/fixtures/lineage must describe this project; after a model, test or column change, refresh them.
+
+    Refresh from one lab run per engine: python -m scripts.refresh_lineage_fixtures <engine> <artifacts-dir>.
+    """
+    fresh = spark_manifests[FIXTURE_DATE] if engine == "spark" else polars_builds[FIXTURE_DATE]["manifest"]
+    folder = ROOT / "tests" / "fixtures" / "lineage" / engine
+    fixture = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    run_results = json.loads((folder / "run_results.json").read_text(encoding="utf-8"))
+    assert lineage_shape(fixture) == lineage_shape(fresh)
+    executed = {unique_id for unique_id, node in fresh["nodes"].items() if node["resource_type"] in ("model", "test")}
+    assert {result["unique_id"] for result in run_results["results"]} == executed

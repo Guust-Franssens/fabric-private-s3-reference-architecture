@@ -2,147 +2,25 @@
  "metadata": {
   "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
   "dbt_version": "1.12.8",
-  "invocation_id": "3730f68f-8ea6-4707-a630-06928ea0302a",
-  "adapter_type": "polars",
-  "project_name": "inventory"
+  "invocation_id": "731a1e98-c733-472e-b20e-0821ffdb406d",
+  "project_name": "inventory",
+  "adapter_type": "polars"
  },
  "nodes": {
-  "model.inventory.audit_inventory_rejected": {
-   "unique_id": "model.inventory.audit_inventory_rejected",
-   "resource_type": "model",
-   "package_name": "inventory",
-   "name": "audit_inventory_rejected",
-   "original_file_path": "models/silver/audit_inventory_rejected.sql",
-   "database": "inventory",
-   "schema": "silver",
-   "alias": "audit_inventory_rejected_polars",
-   "config": {
-    "materialized": "table",
-    "pre-hook": []
-   },
-   "tags": [],
-   "meta": {},
-   "description": "",
-   "columns": {
-    "rejection_reason": {
-     "name": "rejection_reason",
-     "description": "",
-     "data_type": null
-    }
-   },
-   "depends_on": {
-    "nodes": [
-     "model.inventory.br_inventory_stock"
-    ]
-   },
-   "compiled_code": "\nwith classified as (\n    select *, \ncase\n    when site_id is null or not regexp_like(trim(site_id), '^[0-9]{1,10}$')\n      or try_cast(trim(site_id) as bigint) not between 1 and 6\n      or product_id is null or not regexp_like(trim(product_id), '^[0-9]{1,10}$')\n      or try_cast(trim(product_id) as bigint) not between 1 and 24 then 'invalid_key'\n    when snapshot_date is null or trim(snapshot_date) <> '2026-09-01'\n      or snapshot_date_id is null or trim(snapshot_date_id) <> '20260901' then 'invalid_snapshot'\n    when\n    \n         coalesce(trim(site_name), '') = ''\n    \n        or coalesce(trim(region_name), '') = ''\n    \n        or coalesce(trim(sku_code), '') = ''\n    \n        or coalesce(trim(product_name), '') = ''\n    \n        or coalesce(trim(family_name), '') = ''\n    \n        or coalesce(trim(unit_name), '') = ''\n    \n        then 'missing_label'\n    when\n    \n         on_hand_units is null\n        or not regexp_like(trim(on_hand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(on_hand_units) as bigint) > 1000000000\n    \n        or daily_demand_units is null\n        or not regexp_like(trim(daily_demand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(daily_demand_units) as bigint) > 1000000000\n    \n        or lead_time_days is null\n        or not regexp_like(trim(lead_time_days), '^[0-9]{1,10}$')\n        or try_cast(trim(lead_time_days) as bigint) > 1000000000\n    \n        or safety_stock_units is null\n        or not regexp_like(trim(safety_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(safety_stock_units) as bigint) > 1000000000\n    \n        or target_stock_units is null\n        or not regexp_like(trim(target_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(target_stock_units) as bigint) > 1000000000\n    \n        then 'invalid_quantity'\n    else ''\nend\n as rejection_reason\n    from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n)\nselect * from classified where rejection_reason <> ''"
-  },
-  "model.inventory.br_inventory_stock": {
-   "unique_id": "model.inventory.br_inventory_stock",
-   "resource_type": "model",
-   "package_name": "inventory",
-   "name": "br_inventory_stock",
-   "original_file_path": "models/bronze/br_inventory_stock.sql",
-   "database": "inventory",
-   "schema": "bronze",
-   "alias": "br_inventory_stock_polars",
-   "config": {
-    "materialized": "table",
-    "pre-hook": []
-   },
-   "tags": [],
-   "meta": {},
-   "description": "Raw inventory exports with load metadata.",
-   "columns": {
-    "_source_file": {
-     "name": "_source_file",
-     "description": "",
-     "data_type": null
-    }
-   },
-   "depends_on": {
-    "nodes": [
-     "source.inventory.stock.stock_001",
-     "source.inventory.stock.stock_002"
-    ]
-   },
-   "compiled_code": "\nwith exports as (\n    \n    \n    select *, 'abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-00000000bbbb/Files/staging/inventory_stock_20260901_000000_001.csv' as _source_file\n    from \"exports\".\"staging\".\"stock_001\"\n    \n    union all\n    select *, 'abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-00000000bbbb/Files/staging/inventory_stock_20260901_000000_002.csv' as _source_file\n    from \"exports\".\"staging\".\"stock_002\"\n    \n)\nselect\n       \n       *,\n       \n       'inventory' as _source_system,\n       cast('2026-12-29T21:03:49.123322+00:00' as timestamptz) as _load_ts,\n       '11111111-2222-4333-8444-555555555555' as _execution_id,\n       'inventory_20260901' as _batch_id\nfrom exports"
-  },
-  "model.inventory.gd_agg_inventory_site": {
-   "unique_id": "model.inventory.gd_agg_inventory_site",
-   "resource_type": "model",
-   "package_name": "inventory",
-   "name": "gd_agg_inventory_site",
-   "original_file_path": "models/gold/gd_agg_inventory_site.sql",
-   "database": "inventory",
-   "schema": "gold",
-   "alias": "gd_agg_inventory_site_polars",
-   "config": {
-    "materialized": "table",
-    "pre-hook": []
-   },
-   "tags": [],
-   "meta": {},
-   "description": "",
-   "columns": {
-    "site_id": {
-     "name": "site_id",
-     "description": "",
-     "data_type": null
-    }
-   },
-   "depends_on": {
-    "nodes": [
-     "model.inventory.sl_inventory"
-    ]
-   },
-   "compiled_code": "\nwith stock as (\n    select *, on_hand_units < daily_demand_units * lead_time_days + safety_stock_units as at_risk\n    from \"inventory\".\"silver\".\"sl_inventory_polars\"\n)\nselect snapshot_date_id, snapshot_date, site_id, site_name, region_name,\n       cast(count(*) as bigint) as inventory_pairs,\n       sum(on_hand_units) as on_hand_units,\n       cast(sum(case when at_risk then 1 else 0 end) as bigint) as at_risk_pairs,\n       sum(case when at_risk then greatest(target_stock_units - on_hand_units, 0) else 0 end) as proposed_units,\n       '11111111-2222-4333-8444-555555555555' as execution_id,\n       cast('2026-12-29T21:03:49.123322+00:00' as timestamptz) as written_at\nfrom stock\ngroup by snapshot_date_id, snapshot_date, site_id, site_name, region_name"
-  },
-  "model.inventory.gd_fct_replenishment": {
-   "unique_id": "model.inventory.gd_fct_replenishment",
-   "resource_type": "model",
-   "package_name": "inventory",
-   "name": "gd_fct_replenishment",
-   "original_file_path": "models/gold/gd_fct_replenishment.sql",
-   "database": "inventory",
-   "schema": "gold",
-   "alias": "gd_fct_replenishment_polars",
-   "config": {
-    "materialized": "table",
-    "pre-hook": []
-   },
-   "tags": [],
-   "meta": {},
-   "description": "",
-   "columns": {
-    "suggested_units": {
-     "name": "suggested_units",
-     "description": "",
-     "data_type": null
-    }
-   },
-   "depends_on": {
-    "nodes": [
-     "model.inventory.sl_inventory"
-    ]
-   },
-   "compiled_code": "\nselect snapshot_date_id, snapshot_date, site_id, product_id, on_hand_units,\n       daily_demand_units * lead_time_days + safety_stock_units as reorder_point_units,\n       target_stock_units, greatest(target_stock_units - on_hand_units, 0) as suggested_units,\n       '11111111-2222-4333-8444-555555555555' as execution_id,\n       cast('2026-12-29T21:03:49.123322+00:00' as timestamptz) as written_at\nfrom \"inventory\".\"silver\".\"sl_inventory_polars\"\nwhere on_hand_units < daily_demand_units * lead_time_days + safety_stock_units"
-  },
   "model.inventory.sl_inventory": {
-   "unique_id": "model.inventory.sl_inventory",
-   "resource_type": "model",
-   "package_name": "inventory",
-   "name": "sl_inventory",
-   "original_file_path": "models/silver/sl_inventory.sql",
    "database": "inventory",
    "schema": "silver",
+   "name": "sl_inventory",
+   "resource_type": "model",
+   "package_name": "inventory",
+   "original_file_path": "models/silver/sl_inventory.sql",
+   "unique_id": "model.inventory.sl_inventory",
    "alias": "sl_inventory_polars",
    "config": {
     "materialized": "table",
     "pre-hook": []
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {
     "on_hand_units": {
@@ -151,6 +29,7 @@
      "data_type": null
     }
    },
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.br_inventory_stock"
@@ -158,129 +37,215 @@
    },
    "compiled_code": "\nselect distinct\n    cast(trim(snapshot_date_id) as bigint) as snapshot_date_id,\n    cast(trim(snapshot_date) as date) as snapshot_date,\n    \n    cast(trim(site_id) as bigint) as site_id,\n    \n    cast(trim(product_id) as bigint) as product_id,\n    \n    cast(trim(on_hand_units) as bigint) as on_hand_units,\n    \n    cast(trim(daily_demand_units) as bigint) as daily_demand_units,\n    \n    cast(trim(lead_time_days) as bigint) as lead_time_days,\n    \n    cast(trim(safety_stock_units) as bigint) as safety_stock_units,\n    \n    cast(trim(target_stock_units) as bigint) as target_stock_units,\n    \n    trim(site_name) as site_name,\n    trim(region_name) as region_name,\n    trim(sku_code) as sku_code,\n    trim(product_name) as product_name,\n    trim(family_name) as family_name,\n    trim(unit_name) as unit_name\nfrom \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\nwhere \ncase\n    when site_id is null or not regexp_like(trim(site_id), '^[0-9]{1,10}$')\n      or try_cast(trim(site_id) as bigint) not between 1 and 6\n      or product_id is null or not regexp_like(trim(product_id), '^[0-9]{1,10}$')\n      or try_cast(trim(product_id) as bigint) not between 1 and 24 then 'invalid_key'\n    when snapshot_date is null or trim(snapshot_date) <> '2026-09-01'\n      or snapshot_date_id is null or trim(snapshot_date_id) <> '20260901' then 'invalid_snapshot'\n    when\n    \n         coalesce(trim(site_name), '') = ''\n    \n        or coalesce(trim(region_name), '') = ''\n    \n        or coalesce(trim(sku_code), '') = ''\n    \n        or coalesce(trim(product_name), '') = ''\n    \n        or coalesce(trim(family_name), '') = ''\n    \n        or coalesce(trim(unit_name), '') = ''\n    \n        then 'missing_label'\n    when\n    \n         on_hand_units is null\n        or not regexp_like(trim(on_hand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(on_hand_units) as bigint) > 1000000000\n    \n        or daily_demand_units is null\n        or not regexp_like(trim(daily_demand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(daily_demand_units) as bigint) > 1000000000\n    \n        or lead_time_days is null\n        or not regexp_like(trim(lead_time_days), '^[0-9]{1,10}$')\n        or try_cast(trim(lead_time_days) as bigint) > 1000000000\n    \n        or safety_stock_units is null\n        or not regexp_like(trim(safety_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(safety_stock_units) as bigint) > 1000000000\n    \n        or target_stock_units is null\n        or not regexp_like(trim(target_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(target_stock_units) as bigint) > 1000000000\n    \n        then 'invalid_quantity'\n    else ''\nend\n = ''"
   },
-  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e": {
-   "unique_id": "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity",
-   "original_file_path": "models/inventory.yml",
+  "model.inventory.audit_inventory_rejected": {
    "database": "inventory",
-   "schema": "dbt_test__audit",
-   "alias": "accepted_values_audit_inventor_e16bb7026d334c883d5d5118d1ef784a",
+   "schema": "silver",
+   "name": "audit_inventory_rejected",
+   "resource_type": "model",
+   "package_name": "inventory",
+   "original_file_path": "models/silver/audit_inventory_rejected.sql",
+   "unique_id": "model.inventory.audit_inventory_rejected",
+   "alias": "audit_inventory_rejected_polars",
    "config": {
-    "materialized": "test",
-    "severity": "ERROR",
-    "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "materialized": "table",
+    "pre-hook": []
    },
    "tags": [],
-   "meta": {},
    "description": "",
-   "columns": {},
+   "columns": {
+    "rejection_reason": {
+     "name": "rejection_reason",
+     "description": "",
+     "data_type": null
+    }
+   },
+   "meta": {},
    "depends_on": {
     "nodes": [
-     "model.inventory.audit_inventory_rejected"
+     "model.inventory.br_inventory_stock"
     ]
    },
-   "compiled_code": "\n    \n    \n\nwith all_values as (\n\n    select\n        rejection_reason as value_field,\n        count(*) as n_records\n\n    from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n    group by rejection_reason\n\n)\n\nselect *\nfrom all_values\nwhere value_field not in (\n    'invalid_quantity'\n)\n\n\n",
-   "test_metadata": {
-    "name": "accepted_values",
-    "kwargs": {
-     "column_name": "rejection_reason",
-     "values": [
-      "invalid_quantity"
-     ],
-     "model": "{{ get_where_subquery(ref('audit_inventory_rejected')) }}"
-    },
-    "namespace": null
-   },
-   "attached_node": "model.inventory.audit_inventory_rejected",
-   "column_name": "rejection_reason"
+   "compiled_code": "\nwith classified as (\n    select *, \ncase\n    when site_id is null or not regexp_like(trim(site_id), '^[0-9]{1,10}$')\n      or try_cast(trim(site_id) as bigint) not between 1 and 6\n      or product_id is null or not regexp_like(trim(product_id), '^[0-9]{1,10}$')\n      or try_cast(trim(product_id) as bigint) not between 1 and 24 then 'invalid_key'\n    when snapshot_date is null or trim(snapshot_date) <> '2026-09-01'\n      or snapshot_date_id is null or trim(snapshot_date_id) <> '20260901' then 'invalid_snapshot'\n    when\n    \n         coalesce(trim(site_name), '') = ''\n    \n        or coalesce(trim(region_name), '') = ''\n    \n        or coalesce(trim(sku_code), '') = ''\n    \n        or coalesce(trim(product_name), '') = ''\n    \n        or coalesce(trim(family_name), '') = ''\n    \n        or coalesce(trim(unit_name), '') = ''\n    \n        then 'missing_label'\n    when\n    \n         on_hand_units is null\n        or not regexp_like(trim(on_hand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(on_hand_units) as bigint) > 1000000000\n    \n        or daily_demand_units is null\n        or not regexp_like(trim(daily_demand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(daily_demand_units) as bigint) > 1000000000\n    \n        or lead_time_days is null\n        or not regexp_like(trim(lead_time_days), '^[0-9]{1,10}$')\n        or try_cast(trim(lead_time_days) as bigint) > 1000000000\n    \n        or safety_stock_units is null\n        or not regexp_like(trim(safety_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(safety_stock_units) as bigint) > 1000000000\n    \n        or target_stock_units is null\n        or not regexp_like(trim(target_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(target_stock_units) as bigint) > 1000000000\n    \n        then 'invalid_quantity'\n    else ''\nend\n as rejection_reason\n    from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n)\nselect * from classified where rejection_reason <> ''"
   },
-  "test.inventory.complete_inventory": {
-   "unique_id": "test.inventory.complete_inventory",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "complete_inventory",
-   "original_file_path": "tests/complete_inventory.sql",
+  "model.inventory.gd_agg_inventory_site": {
    "database": "inventory",
-   "schema": "dbt_test__audit",
-   "alias": "complete_inventory",
+   "schema": "gold",
+   "name": "gd_agg_inventory_site",
+   "resource_type": "model",
+   "package_name": "inventory",
+   "original_file_path": "models/gold/gd_agg_inventory_site.sql",
+   "unique_id": "model.inventory.gd_agg_inventory_site",
+   "alias": "gd_agg_inventory_site_polars",
    "config": {
-    "materialized": "test",
-    "severity": "ERROR",
-    "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "materialized": "table",
+    "pre-hook": []
    },
    "tags": [],
-   "meta": {},
    "description": "",
-   "columns": {},
+   "columns": {
+    "site_id": {
+     "name": "site_id",
+     "description": "",
+     "data_type": null
+    }
+   },
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.sl_inventory"
     ]
    },
-   "compiled_code": "with pairs as (\n    select site_id, product_id, count(*) as copies\n    from \"inventory\".\"silver\".\"sl_inventory_polars\"\n    group by site_id, product_id\n)\nselect * from (select count(*) as pair_count, max(copies) as max_copies from pairs) counts\nwhere pair_count <> 144 or max_copies <> 1"
+   "compiled_code": "\nwith stock as (\n    select *, on_hand_units < daily_demand_units * lead_time_days + safety_stock_units as at_risk\n    from \"inventory\".\"silver\".\"sl_inventory_polars\"\n)\nselect snapshot_date_id, snapshot_date, site_id, site_name, region_name,\n       cast(count(*) as bigint) as inventory_pairs,\n       sum(on_hand_units) as on_hand_units,\n       cast(sum(case when at_risk then 1 else 0 end) as bigint) as at_risk_pairs,\n       sum(case when at_risk then greatest(target_stock_units - on_hand_units, 0) else 0 end) as proposed_units,\n       '11111111-2222-4333-8444-555555555555' as execution_id,\n       cast('2026-12-30T12:50:57.937608+00:00' as timestamptz) as written_at\nfrom stock\ngroup by snapshot_date_id, snapshot_date, site_id, site_name, region_name"
+  },
+  "model.inventory.gd_fct_replenishment": {
+   "database": "inventory",
+   "schema": "gold",
+   "name": "gd_fct_replenishment",
+   "resource_type": "model",
+   "package_name": "inventory",
+   "original_file_path": "models/gold/gd_fct_replenishment.sql",
+   "unique_id": "model.inventory.gd_fct_replenishment",
+   "alias": "gd_fct_replenishment_polars",
+   "config": {
+    "materialized": "table",
+    "pre-hook": []
+   },
+   "tags": [],
+   "description": "",
+   "columns": {
+    "suggested_units": {
+     "name": "suggested_units",
+     "description": "",
+     "data_type": null
+    }
+   },
+   "meta": {},
+   "depends_on": {
+    "nodes": [
+     "model.inventory.sl_inventory"
+    ]
+   },
+   "compiled_code": "\nselect snapshot_date_id, snapshot_date, site_id, product_id, on_hand_units,\n       daily_demand_units * lead_time_days + safety_stock_units as reorder_point_units,\n       target_stock_units, greatest(target_stock_units - on_hand_units, 0) as suggested_units,\n       '11111111-2222-4333-8444-555555555555' as execution_id,\n       cast('2026-12-30T12:50:58.639080+00:00' as timestamptz) as written_at\nfrom \"inventory\".\"silver\".\"sl_inventory_polars\"\nwhere on_hand_units < daily_demand_units * lead_time_days + safety_stock_units"
+  },
+  "model.inventory.br_inventory_stock": {
+   "database": "inventory",
+   "schema": "bronze",
+   "name": "br_inventory_stock",
+   "resource_type": "model",
+   "package_name": "inventory",
+   "original_file_path": "models/bronze/br_inventory_stock.sql",
+   "unique_id": "model.inventory.br_inventory_stock",
+   "alias": "br_inventory_stock_polars",
+   "config": {
+    "materialized": "table",
+    "pre-hook": []
+   },
+   "tags": [],
+   "description": "",
+   "columns": {
+    "_source_file": {
+     "name": "_source_file",
+     "description": "",
+     "data_type": null
+    }
+   },
+   "meta": {},
+   "depends_on": {
+    "nodes": [
+     "source.inventory.stock.stock_001",
+     "source.inventory.stock.stock_002"
+    ]
+   },
+   "compiled_code": "\nwith exports as (\n    \n    \n    select *, 'abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-00000000bbbb/Files/staging/inventory_stock_20260901_000000_001.csv' as _source_file from \"exports\".\"staging\".\"stock_001\"\n    \n    union all\n    select *, 'abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-00000000bbbb/Files/staging/inventory_stock_20260901_000000_002.csv' as _source_file from \"exports\".\"staging\".\"stock_002\"\n    \n)\nselect\n       \n       *,\n       \n       'inventory' as _source_system,\n       cast('2026-12-30T12:50:47.897994+00:00' as timestamptz) as _load_ts,\n       '11111111-2222-4333-8444-555555555555' as _execution_id,\n       'inventory_20260901' as _batch_id\nfrom exports"
   },
   "test.inventory.fixture_totals": {
-   "unique_id": "test.inventory.fixture_totals",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "fixture_totals",
-   "original_file_path": "tests/fixture_totals.sql",
    "database": "inventory",
    "schema": "dbt_test__audit",
+   "name": "fixture_totals",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "tests/fixture_totals.sql",
+   "unique_id": "test.inventory.fixture_totals",
    "alias": "fixture_totals",
    "config": {
     "materialized": "test",
     "severity": "ERROR",
+    "fail_calc": "count(*)",
     "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "error_if": "!= 0"
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {},
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.br_inventory_stock",
      "model.inventory.audit_inventory_rejected",
      "model.inventory.gd_agg_inventory_site",
-     "model.inventory.gd_fct_replenishment"
+     "model.inventory.gd_fct_replenishment",
+     "model.inventory.sl_inventory"
     ]
    },
-   "compiled_code": "\nwith raw as (\n    select count(*) as received from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n), audit as (\n    select count(*) as rejected from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n), sites as (\n    select count(*) as site_count, sum(inventory_pairs) as pairs,\n           sum(at_risk_pairs) as at_risk, sum(proposed_units) as proposed\n    from \"inventory\".\"gold\".\"gd_agg_inventory_site_polars\"\n), orders as (\n    select count(*) as proposals, sum(suggested_units) as units from \"inventory\".\"gold\".\"gd_fct_replenishment_polars\"\n)\nselect * from raw cross join audit cross join sites cross join orders\nwhere received <> 146 or rejected <> 1 or received - rejected - pairs <> 1\n   or site_count <> 6 or pairs <> 144 or at_risk <> proposals or proposed <> units\n   or proposals <> 7 or units <> 373"
+   "compiled_code": "\n\nwith raw as (\n    select count(*) as received from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n), audit as (\n    select count(*) as rejected from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n), sites as (\n    select count(*) as site_count, sum(inventory_pairs) as pairs,\n           sum(at_risk_pairs) as at_risk, sum(proposed_units) as proposed\n    from \"inventory\".\"gold\".\"gd_agg_inventory_site_polars\"\n), orders as (\n    select count(*) as proposals, sum(suggested_units) as units from \"inventory\".\"gold\".\"gd_fct_replenishment_polars\"\n), silver as (\n    select count(*) as silver_rows from \"inventory\".\"silver\".\"sl_inventory_polars\"\n), reasons as (\n    select count(*) as quantity_rejections from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n    where rejection_reason = 'invalid_quantity'\n)\nselect * from raw cross join audit cross join sites cross join orders cross join silver cross join reasons\nwhere received <> 146 or rejected <> 1 or quantity_rejections <> 1 or received - rejected - pairs <> 1\n   or silver_rows <> 144\n   or site_count <> 6 or pairs <> 144 or at_risk <> proposals or proposed <> units\n   or proposals <> 7 or units <> 373"
   },
-  "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae": {
-   "unique_id": "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "not_null_br_inventory_stock__source_file",
-   "original_file_path": "models/inventory.yml",
+  "test.inventory.complete_inventory": {
    "database": "inventory",
    "schema": "dbt_test__audit",
+   "name": "complete_inventory",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "tests/complete_inventory.sql",
+   "unique_id": "test.inventory.complete_inventory",
+   "alias": "complete_inventory",
+   "config": {
+    "materialized": "test",
+    "severity": "ERROR",
+    "fail_calc": "count(*)",
+    "warn_if": "!= 0",
+    "error_if": "!= 0"
+   },
+   "tags": [],
+   "description": "",
+   "columns": {},
+   "meta": {},
+   "depends_on": {
+    "nodes": [
+     "model.inventory.br_inventory_stock",
+     "model.inventory.sl_inventory",
+     "model.inventory.audit_inventory_rejected"
+    ]
+   },
+   "compiled_code": "\nwith accepted as (\n    select distinct cast(trim(site_id) as bigint) as site_id, cast(trim(product_id) as bigint) as product_id\n    from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n    where \ncase\n    when site_id is null or not regexp_like(trim(site_id), '^[0-9]{1,10}$')\n      or try_cast(trim(site_id) as bigint) not between 1 and 6\n      or product_id is null or not regexp_like(trim(product_id), '^[0-9]{1,10}$')\n      or try_cast(trim(product_id) as bigint) not between 1 and 24 then 'invalid_key'\n    when snapshot_date is null or trim(snapshot_date) <> '2026-09-01'\n      or snapshot_date_id is null or trim(snapshot_date_id) <> '20260901' then 'invalid_snapshot'\n    when\n    \n         coalesce(trim(site_name), '') = ''\n    \n        or coalesce(trim(region_name), '') = ''\n    \n        or coalesce(trim(sku_code), '') = ''\n    \n        or coalesce(trim(product_name), '') = ''\n    \n        or coalesce(trim(family_name), '') = ''\n    \n        or coalesce(trim(unit_name), '') = ''\n    \n        then 'missing_label'\n    when\n    \n         on_hand_units is null\n        or not regexp_like(trim(on_hand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(on_hand_units) as bigint) > 1000000000\n    \n        or daily_demand_units is null\n        or not regexp_like(trim(daily_demand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(daily_demand_units) as bigint) > 1000000000\n    \n        or lead_time_days is null\n        or not regexp_like(trim(lead_time_days), '^[0-9]{1,10}$')\n        or try_cast(trim(lead_time_days) as bigint) > 1000000000\n    \n        or safety_stock_units is null\n        or not regexp_like(trim(safety_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(safety_stock_units) as bigint) > 1000000000\n    \n        or target_stock_units is null\n        or not regexp_like(trim(target_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(target_stock_units) as bigint) > 1000000000\n    \n        then 'invalid_quantity'\n    else ''\nend\n = ''\n), silver as (\n    select site_id, product_id, count(*) as copies\n    from \"inventory\".\"silver\".\"sl_inventory_polars\"\n    group by site_id, product_id\n), received as (\n    select count(*) as received from \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\n), rejected as (\n    select count(*) as rejected from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n), accepted_rows as (\n    select count(*) as accepted_rows from \"inventory\".\"bronze\".\"br_inventory_stock_polars\" where \ncase\n    when site_id is null or not regexp_like(trim(site_id), '^[0-9]{1,10}$')\n      or try_cast(trim(site_id) as bigint) not between 1 and 6\n      or product_id is null or not regexp_like(trim(product_id), '^[0-9]{1,10}$')\n      or try_cast(trim(product_id) as bigint) not between 1 and 24 then 'invalid_key'\n    when snapshot_date is null or trim(snapshot_date) <> '2026-09-01'\n      or snapshot_date_id is null or trim(snapshot_date_id) <> '20260901' then 'invalid_snapshot'\n    when\n    \n         coalesce(trim(site_name), '') = ''\n    \n        or coalesce(trim(region_name), '') = ''\n    \n        or coalesce(trim(sku_code), '') = ''\n    \n        or coalesce(trim(product_name), '') = ''\n    \n        or coalesce(trim(family_name), '') = ''\n    \n        or coalesce(trim(unit_name), '') = ''\n    \n        then 'missing_label'\n    when\n    \n         on_hand_units is null\n        or not regexp_like(trim(on_hand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(on_hand_units) as bigint) > 1000000000\n    \n        or daily_demand_units is null\n        or not regexp_like(trim(daily_demand_units), '^[0-9]{1,10}$')\n        or try_cast(trim(daily_demand_units) as bigint) > 1000000000\n    \n        or lead_time_days is null\n        or not regexp_like(trim(lead_time_days), '^[0-9]{1,10}$')\n        or try_cast(trim(lead_time_days) as bigint) > 1000000000\n    \n        or safety_stock_units is null\n        or not regexp_like(trim(safety_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(safety_stock_units) as bigint) > 1000000000\n    \n        or target_stock_units is null\n        or not regexp_like(trim(target_stock_units), '^[0-9]{1,10}$')\n        or try_cast(trim(target_stock_units) as bigint) > 1000000000\n    \n        then 'invalid_quantity'\n    else ''\nend\n = ''\n), rows_seen as (\n    select * from received cross join rejected cross join accepted_rows\n)\nselect 'duplicate_pair' as failure, site_id, product_id from silver where copies > 1\nunion all\nselect 'missing_in_silver' as failure, a.site_id, a.product_id\nfrom accepted a left join silver s on a.site_id = s.site_id and a.product_id = s.product_id\nwhere s.site_id is null\nunion all\nselect 'not_accepted_in_bronze' as failure, s.site_id, s.product_id\nfrom silver s left join accepted a on a.site_id = s.site_id and a.product_id = s.product_id\nwhere a.site_id is null\nunion all\nselect 'unreconciled_rows' as failure, cast(null as bigint) as site_id, cast(null as bigint) as product_id\nfrom rows_seen where received - rejected <> accepted_rows"
+  },
+  "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae": {
+   "database": "inventory",
+   "schema": "dbt_test__audit",
+   "name": "not_null_br_inventory_stock__source_file",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae",
    "alias": "not_null_br_inventory_stock__source_file",
    "config": {
     "materialized": "test",
     "severity": "ERROR",
+    "fail_calc": "count(*)",
     "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "error_if": "!= 0"
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {},
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.br_inventory_stock"
     ]
    },
    "compiled_code": "\n    \n    \n\n\n\nselect _source_file\nfrom \"inventory\".\"bronze\".\"br_inventory_stock_polars\"\nwhere _source_file is null\n\n\n",
+   "column_name": "_source_file",
+   "attached_node": "model.inventory.br_inventory_stock",
    "test_metadata": {
     "name": "not_null",
     "kwargs": {
@@ -288,110 +253,79 @@
      "model": "{{ get_where_subquery(ref('br_inventory_stock')) }}"
     },
     "namespace": null
-   },
-   "attached_node": "model.inventory.br_inventory_stock",
-   "column_name": "_source_file"
+   }
   },
-  "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8": {
-   "unique_id": "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "not_null_gd_agg_inventory_site_site_id",
-   "original_file_path": "models/inventory.yml",
+  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23": {
    "database": "inventory",
    "schema": "dbt_test__audit",
-   "alias": "not_null_gd_agg_inventory_site_site_id",
+   "name": "accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23",
+   "alias": "accepted_values_audit_inventor_16978696bef4df7ae8c4a5893cda2a16",
    "config": {
     "materialized": "test",
     "severity": "ERROR",
+    "fail_calc": "count(*)",
     "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "error_if": "!= 0"
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {},
-   "depends_on": {
-    "nodes": [
-     "model.inventory.gd_agg_inventory_site"
-    ]
-   },
-   "compiled_code": "\n    \n    \n\n\n\nselect site_id\nfrom \"inventory\".\"gold\".\"gd_agg_inventory_site_polars\"\nwhere site_id is null\n\n\n",
-   "test_metadata": {
-    "name": "not_null",
-    "kwargs": {
-     "column_name": "site_id",
-     "model": "{{ get_where_subquery(ref('gd_agg_inventory_site')) }}"
-    },
-    "namespace": null
-   },
-   "attached_node": "model.inventory.gd_agg_inventory_site",
-   "column_name": "site_id"
-  },
-  "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050": {
-   "unique_id": "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "not_null_gd_fct_replenishment_suggested_units",
-   "original_file_path": "models/inventory.yml",
-   "database": "inventory",
-   "schema": "dbt_test__audit",
-   "alias": "not_null_gd_fct_replenishment_suggested_units",
-   "config": {
-    "materialized": "test",
-    "severity": "ERROR",
-    "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
-   },
-   "tags": [],
    "meta": {},
-   "description": "",
-   "columns": {},
    "depends_on": {
     "nodes": [
-     "model.inventory.gd_fct_replenishment"
+     "model.inventory.audit_inventory_rejected"
     ]
    },
-   "compiled_code": "\n    \n    \n\n\n\nselect suggested_units\nfrom \"inventory\".\"gold\".\"gd_fct_replenishment_polars\"\nwhere suggested_units is null\n\n\n",
+   "compiled_code": "\n    \n    \n\nwith all_values as (\n\n    select\n        rejection_reason as value_field,\n        count(*) as n_records\n\n    from \"inventory\".\"silver\".\"audit_inventory_rejected_polars\"\n    group by rejection_reason\n\n)\n\nselect *\nfrom all_values\nwhere value_field not in (\n    'invalid_key','invalid_snapshot','missing_label','invalid_quantity'\n)\n\n\n",
+   "column_name": "rejection_reason",
+   "attached_node": "model.inventory.audit_inventory_rejected",
    "test_metadata": {
-    "name": "not_null",
+    "name": "accepted_values",
     "kwargs": {
-     "column_name": "suggested_units",
-     "model": "{{ get_where_subquery(ref('gd_fct_replenishment')) }}"
+     "column_name": "rejection_reason",
+     "values": [
+      "invalid_key",
+      "invalid_snapshot",
+      "missing_label",
+      "invalid_quantity"
+     ],
+     "model": "{{ get_where_subquery(ref('audit_inventory_rejected')) }}"
     },
     "namespace": null
-   },
-   "attached_node": "model.inventory.gd_fct_replenishment",
-   "column_name": "suggested_units"
+   }
   },
   "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59": {
-   "unique_id": "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "not_null_sl_inventory_on_hand_units",
-   "original_file_path": "models/inventory.yml",
    "database": "inventory",
    "schema": "dbt_test__audit",
+   "name": "not_null_sl_inventory_on_hand_units",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59",
    "alias": "not_null_sl_inventory_on_hand_units",
    "config": {
     "materialized": "test",
     "severity": "ERROR",
+    "fail_calc": "count(*)",
     "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "error_if": "!= 0"
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {},
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.sl_inventory"
     ]
    },
    "compiled_code": "\n    \n    \n\n\n\nselect on_hand_units\nfrom \"inventory\".\"silver\".\"sl_inventory_polars\"\nwhere on_hand_units is null\n\n\n",
+   "column_name": "on_hand_units",
+   "attached_node": "model.inventory.sl_inventory",
    "test_metadata": {
     "name": "not_null",
     "kwargs": {
@@ -399,36 +333,36 @@
      "model": "{{ get_where_subquery(ref('sl_inventory')) }}"
     },
     "namespace": null
-   },
-   "attached_node": "model.inventory.sl_inventory",
-   "column_name": "on_hand_units"
+   }
   },
   "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f": {
-   "unique_id": "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f",
-   "resource_type": "test",
-   "package_name": "inventory",
-   "name": "unique_gd_agg_inventory_site_site_id",
-   "original_file_path": "models/inventory.yml",
    "database": "inventory",
    "schema": "dbt_test__audit",
+   "name": "unique_gd_agg_inventory_site_site_id",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f",
    "alias": "unique_gd_agg_inventory_site_site_id",
    "config": {
     "materialized": "test",
     "severity": "ERROR",
+    "fail_calc": "count(*)",
     "warn_if": "!= 0",
-    "error_if": "!= 0",
-    "fail_calc": "count(*)"
+    "error_if": "!= 0"
    },
    "tags": [],
-   "meta": {},
    "description": "",
    "columns": {},
+   "meta": {},
    "depends_on": {
     "nodes": [
      "model.inventory.gd_agg_inventory_site"
     ]
    },
    "compiled_code": "\n    \n    \n\nselect\n    site_id as unique_field,\n    count(*) as n_records\n\nfrom \"inventory\".\"gold\".\"gd_agg_inventory_site_polars\"\nwhere site_id is not null\ngroup by site_id\nhaving count(*) > 1\n\n\n",
+   "column_name": "site_id",
+   "attached_node": "model.inventory.gd_agg_inventory_site",
    "test_metadata": {
     "name": "unique",
     "kwargs": {
@@ -436,71 +370,150 @@
      "model": "{{ get_where_subquery(ref('gd_agg_inventory_site')) }}"
     },
     "namespace": null
+   }
+  },
+  "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8": {
+   "database": "inventory",
+   "schema": "dbt_test__audit",
+   "name": "not_null_gd_agg_inventory_site_site_id",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8",
+   "alias": "not_null_gd_agg_inventory_site_site_id",
+   "config": {
+    "materialized": "test",
+    "severity": "ERROR",
+    "fail_calc": "count(*)",
+    "warn_if": "!= 0",
+    "error_if": "!= 0"
    },
+   "tags": [],
+   "description": "",
+   "columns": {},
+   "meta": {},
+   "depends_on": {
+    "nodes": [
+     "model.inventory.gd_agg_inventory_site"
+    ]
+   },
+   "compiled_code": "\n    \n    \n\n\n\nselect site_id\nfrom \"inventory\".\"gold\".\"gd_agg_inventory_site_polars\"\nwhere site_id is null\n\n\n",
+   "column_name": "site_id",
    "attached_node": "model.inventory.gd_agg_inventory_site",
-   "column_name": "site_id"
+   "test_metadata": {
+    "name": "not_null",
+    "kwargs": {
+     "column_name": "site_id",
+     "model": "{{ get_where_subquery(ref('gd_agg_inventory_site')) }}"
+    },
+    "namespace": null
+   }
+  },
+  "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050": {
+   "database": "inventory",
+   "schema": "dbt_test__audit",
+   "name": "not_null_gd_fct_replenishment_suggested_units",
+   "resource_type": "test",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050",
+   "alias": "not_null_gd_fct_replenishment_suggested_units",
+   "config": {
+    "materialized": "test",
+    "severity": "ERROR",
+    "fail_calc": "count(*)",
+    "warn_if": "!= 0",
+    "error_if": "!= 0"
+   },
+   "tags": [],
+   "description": "",
+   "columns": {},
+   "meta": {},
+   "depends_on": {
+    "nodes": [
+     "model.inventory.gd_fct_replenishment"
+    ]
+   },
+   "compiled_code": "\n    \n    \n\n\n\nselect suggested_units\nfrom \"inventory\".\"gold\".\"gd_fct_replenishment_polars\"\nwhere suggested_units is null\n\n\n",
+   "column_name": "suggested_units",
+   "attached_node": "model.inventory.gd_fct_replenishment",
+   "test_metadata": {
+    "name": "not_null",
+    "kwargs": {
+     "column_name": "suggested_units",
+     "model": "{{ get_where_subquery(ref('gd_fct_replenishment')) }}"
+    },
+    "namespace": null
+   }
   }
  },
  "sources": {
   "source.inventory.stock.stock_001": {
-   "unique_id": "source.inventory.stock.stock_001",
-   "resource_type": "source",
-   "package_name": "inventory",
-   "source_name": "stock",
-   "name": "stock_001",
-   "original_file_path": "models/inventory.yml",
    "database": "exports",
    "schema": "staging",
+   "name": "stock_001",
+   "resource_type": "source",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "source.inventory.stock.stock_001",
+   "source_name": "stock",
    "identifier": "stock_001",
    "external": {
-    "location": "inventory_stock_20260901_000000_001.csv"
+    "location": "inventory_stock_20260901_000000_001.csv",
+    "file_format": null,
+    "row_format": null,
+    "tbl_properties": null,
+    "partitions": null
    },
+   "description": "",
+   "columns": {},
+   "meta": {},
+   "tags": [],
    "config": {
     "file_format": "csv",
     "read_options": {
      "infer_schema": false,
      "empty_string_is_null": false
     }
-   },
-   "tags": [],
-   "meta": {},
-   "description": "",
-   "columns": {}
+   }
   },
   "source.inventory.stock.stock_002": {
-   "unique_id": "source.inventory.stock.stock_002",
-   "resource_type": "source",
-   "package_name": "inventory",
-   "source_name": "stock",
-   "name": "stock_002",
-   "original_file_path": "models/inventory.yml",
    "database": "exports",
    "schema": "staging",
+   "name": "stock_002",
+   "resource_type": "source",
+   "package_name": "inventory",
+   "original_file_path": "models/inventory.yml",
+   "unique_id": "source.inventory.stock.stock_002",
+   "source_name": "stock",
    "identifier": "stock_002",
    "external": {
-    "location": "inventory_stock_20260901_000000_002.csv"
+    "location": "inventory_stock_20260901_000000_002.csv",
+    "file_format": null,
+    "row_format": null,
+    "tbl_properties": null,
+    "partitions": null
    },
+   "description": "",
+   "columns": {},
+   "meta": {},
+   "tags": [],
    "config": {
     "file_format": "csv",
     "read_options": {
      "infer_schema": false,
      "empty_string_is_null": false
     }
-   },
-   "tags": [],
-   "meta": {},
-   "description": "",
-   "columns": {}
+   }
   }
  },
  "exposures": {},
  "parent_map": {
-  "model.inventory.audit_inventory_rejected": [
+  "model.inventory.sl_inventory": [
    "model.inventory.br_inventory_stock"
   ],
-  "model.inventory.br_inventory_stock": [
-   "source.inventory.stock.stock_001",
-   "source.inventory.stock.stock_002"
+  "model.inventory.audit_inventory_rejected": [
+   "model.inventory.br_inventory_stock"
   ],
   "model.inventory.gd_agg_inventory_site": [
    "model.inventory.sl_inventory"
@@ -508,25 +521,33 @@
   "model.inventory.gd_fct_replenishment": [
    "model.inventory.sl_inventory"
   ],
-  "model.inventory.sl_inventory": [
-   "model.inventory.br_inventory_stock"
-  ],
-  "source.inventory.stock.stock_001": [],
-  "source.inventory.stock.stock_002": [],
-  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e": [
-   "model.inventory.audit_inventory_rejected"
-  ],
-  "test.inventory.complete_inventory": [
-   "model.inventory.sl_inventory"
+  "model.inventory.br_inventory_stock": [
+   "source.inventory.stock.stock_001",
+   "source.inventory.stock.stock_002"
   ],
   "test.inventory.fixture_totals": [
    "model.inventory.audit_inventory_rejected",
    "model.inventory.br_inventory_stock",
    "model.inventory.gd_agg_inventory_site",
-   "model.inventory.gd_fct_replenishment"
+   "model.inventory.gd_fct_replenishment",
+   "model.inventory.sl_inventory"
+  ],
+  "test.inventory.complete_inventory": [
+   "model.inventory.audit_inventory_rejected",
+   "model.inventory.br_inventory_stock",
+   "model.inventory.sl_inventory"
   ],
   "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae": [
    "model.inventory.br_inventory_stock"
+  ],
+  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23": [
+   "model.inventory.audit_inventory_rejected"
+  ],
+  "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59": [
+   "model.inventory.sl_inventory"
+  ],
+  "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f": [
+   "model.inventory.gd_agg_inventory_site"
   ],
   "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8": [
    "model.inventory.gd_agg_inventory_site"
@@ -534,23 +555,21 @@
   "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050": [
    "model.inventory.gd_fct_replenishment"
   ],
-  "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59": [
-   "model.inventory.sl_inventory"
-  ],
-  "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f": [
-   "model.inventory.gd_agg_inventory_site"
-  ]
+  "source.inventory.stock.stock_001": [],
+  "source.inventory.stock.stock_002": []
  },
  "child_map": {
-  "model.inventory.audit_inventory_rejected": [
-   "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e",
-   "test.inventory.fixture_totals"
-  ],
-  "model.inventory.br_inventory_stock": [
-   "model.inventory.audit_inventory_rejected",
-   "model.inventory.sl_inventory",
+  "model.inventory.sl_inventory": [
+   "model.inventory.gd_agg_inventory_site",
+   "model.inventory.gd_fct_replenishment",
+   "test.inventory.complete_inventory",
    "test.inventory.fixture_totals",
-   "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae"
+   "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59"
+  ],
+  "model.inventory.audit_inventory_rejected": [
+   "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23",
+   "test.inventory.complete_inventory",
+   "test.inventory.fixture_totals"
   ],
   "model.inventory.gd_agg_inventory_site": [
    "test.inventory.fixture_totals",
@@ -561,25 +580,26 @@
    "test.inventory.fixture_totals",
    "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050"
   ],
-  "model.inventory.sl_inventory": [
-   "model.inventory.gd_agg_inventory_site",
-   "model.inventory.gd_fct_replenishment",
+  "model.inventory.br_inventory_stock": [
+   "model.inventory.audit_inventory_rejected",
+   "model.inventory.sl_inventory",
    "test.inventory.complete_inventory",
-   "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59"
+   "test.inventory.fixture_totals",
+   "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae"
   ],
+  "test.inventory.fixture_totals": [],
+  "test.inventory.complete_inventory": [],
+  "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae": [],
+  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23": [],
+  "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59": [],
+  "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f": [],
+  "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8": [],
+  "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050": [],
   "source.inventory.stock.stock_001": [
    "model.inventory.br_inventory_stock"
   ],
   "source.inventory.stock.stock_002": [
    "model.inventory.br_inventory_stock"
-  ],
-  "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e": [],
-  "test.inventory.complete_inventory": [],
-  "test.inventory.fixture_totals": [],
-  "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae": [],
-  "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8": [],
-  "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050": [],
-  "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59": [],
-  "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f": []
+  ]
  }
 }

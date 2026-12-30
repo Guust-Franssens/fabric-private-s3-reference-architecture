@@ -2,220 +2,246 @@
  "metadata": {
   "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json",
   "dbt_version": "1.12.8",
-  "invocation_id": "7513fdd5-a7d1-4369-96b0-6c8c3a1e8783",
-  "generated_at": "2026-12-30T07:08:24.352394Z"
+  "generated_at": "2026-12-30T13:35:47.481415Z",
+  "invocation_id": "e551f496-d8fb-4672-b4b1-d236a3fd062f"
  },
  "results": [
   {
-   "unique_id": "model.inventory.br_inventory_stock",
    "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:33:39.996506Z",
+     "completed_at": "2026-12-30T13:33:48.011971Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 8.030491590499878,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": "OK",
    "failures": null,
+   "unique_id": "model.inventory.br_inventory_stock"
+  },
+  {
+   "status": "pass",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:27.079965Z",
-     "completed_at": "2026-12-30T07:04:29.849071Z"
+     "started_at": "2026-12-30T13:33:48.027045Z",
+     "completed_at": "2026-12-30T13:34:09.338682Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 2.8505699634552,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae",
-   "status": "pass",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 21.323514223098755,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": null,
    "failures": 0,
+   "unique_id": "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae"
+  },
+  {
+   "status": "success",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:29.885963Z",
-     "completed_at": "2026-12-30T07:04:30.266976Z"
+     "started_at": "2026-12-30T13:34:09.346043Z",
+     "completed_at": "2026-12-30T13:34:16.571307Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.40405964851379395,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "model.inventory.audit_inventory_rejected",
-   "status": "success",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 7.230132341384888,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": "OK",
    "failures": null,
+   "unique_id": "model.inventory.audit_inventory_rejected"
+  },
+  {
+   "status": "success",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:30.296354Z",
-     "completed_at": "2026-12-30T07:04:30.851853Z"
+     "started_at": "2026-12-30T13:34:16.583325Z",
+     "completed_at": "2026-12-30T13:34:21.817552Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.5712428092956543,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "model.inventory.sl_inventory",
-   "status": "success",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 5.244665622711182,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": "OK",
    "failures": null,
+   "unique_id": "model.inventory.sl_inventory"
+  },
+  {
+   "status": "pass",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:30.869055Z",
-     "completed_at": "2026-12-30T07:04:31.732239Z"
+     "started_at": "2026-12-30T13:34:21.836000Z",
+     "completed_at": "2026-12-30T13:34:37.746125Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.8803863525390625,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_quantity.bef347733e",
-   "status": "pass",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 15.925617694854736,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": null,
    "failures": 0,
+   "unique_id": "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23"
+  },
+  {
+   "status": "pass",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:31.765178Z",
-     "completed_at": "2026-12-30T07:04:31.966343Z"
+     "started_at": "2026-12-30T13:34:37.755682Z",
+     "completed_at": "2026-12-30T13:35:01.804742Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.21970224380493164,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "test.inventory.complete_inventory",
-   "status": "pass",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 24.056614637374878,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": null,
    "failures": 0,
+   "unique_id": "test.inventory.complete_inventory"
+  },
+  {
+   "status": "pass",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:31.983427Z",
-     "completed_at": "2026-12-30T07:04:32.088630Z"
+     "started_at": "2026-12-30T13:35:01.821926Z",
+     "completed_at": "2026-12-30T13:35:03.258443Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.12228727340698242,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59",
-   "status": "pass",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.451293706893921,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": null,
    "failures": 0,
-   "timing": [
-    {
-     "name": "execute",
-     "started_at": "2026-12-30T07:04:32.112523Z",
-     "completed_at": "2026-12-30T07:04:32.195821Z"
-    }
-   ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.1010439395904541,
-   "adapter_response": {}
+   "unique_id": "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59"
   },
   {
-   "unique_id": "model.inventory.gd_agg_inventory_site",
    "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:03.267203Z",
+     "completed_at": "2026-12-30T13:35:08.150685Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 4.88998818397522,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": "OK",
    "failures": null,
+   "unique_id": "model.inventory.gd_agg_inventory_site"
+  },
+  {
+   "status": "success",
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:32.216456Z",
-     "completed_at": "2026-12-30T07:04:32.598113Z"
+     "started_at": "2026-12-30T13:35:08.160237Z",
+     "completed_at": "2026-12-30T13:35:12.233511Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.3980839252471924,
-   "adapter_response": {}
-  },
-  {
-   "unique_id": "model.inventory.gd_fct_replenishment",
-   "status": "success",
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 4.08022141456604,
+   "adapter_response": {
+    "_message": "OK"
+   },
    "message": "OK",
    "failures": null,
-   "timing": [
-    {
-     "name": "execute",
-     "started_at": "2026-12-30T07:04:32.616952Z",
-     "completed_at": "2026-12-30T07:04:33.097964Z"
-    }
-   ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.4969475269317627,
-   "adapter_response": {}
+   "unique_id": "model.inventory.gd_fct_replenishment"
   },
   {
-   "unique_id": "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8",
    "status": "pass",
-   "message": null,
-   "failures": 0,
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:33.130686Z",
-     "completed_at": "2026-12-30T07:04:33.295130Z"
+     "started_at": "2026-12-30T13:35:12.243536Z",
+     "completed_at": "2026-12-30T13:35:27.794571Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.1931931972503662,
-   "adapter_response": {}
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 15.559464931488037,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8"
   },
   {
-   "unique_id": "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f",
    "status": "pass",
-   "message": null,
-   "failures": 0,
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:33.316459Z",
-     "completed_at": "2026-12-30T07:04:33.500854Z"
+     "started_at": "2026-12-30T13:35:27.808353Z",
+     "completed_at": "2026-12-30T13:35:29.344457Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.20028924942016602,
-   "adapter_response": {}
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.5487017631530762,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f"
   },
   {
-   "unique_id": "test.inventory.fixture_totals",
    "status": "pass",
-   "message": null,
-   "failures": 0,
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:33.518774Z",
-     "completed_at": "2026-12-30T07:04:33.834478Z"
+     "started_at": "2026-12-30T13:35:29.356552Z",
+     "completed_at": "2026-12-30T13:35:46.386619Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.33362412452697754,
-   "adapter_response": {}
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 17.03906512260437,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.fixture_totals"
   },
   {
-   "unique_id": "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050",
    "status": "pass",
-   "message": null,
-   "failures": 0,
    "timing": [
     {
      "name": "execute",
-     "started_at": "2026-12-30T07:04:33.863930Z",
-     "completed_at": "2026-12-30T07:04:34.014612Z"
+     "started_at": "2026-12-30T13:35:46.398525Z",
+     "completed_at": "2026-12-30T13:35:47.473591Z"
     }
    ],
-   "thread_id": "Thread-1",
-   "execution_time": 0.17444968223571777,
-   "adapter_response": {}
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.0846099853515625,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050"
   }
  ],
- "elapsed_time": 0.3282599449157715,
+ "elapsed_time": 129.11685156822205,
  "args": {
   "which": "build"
  }

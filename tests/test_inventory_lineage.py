@@ -1,12 +1,13 @@
 """Tests for lineage/inventory_lineage.py (spec interface I5).
 
-Fixtures (tests/fixtures/lineage/<engine>/) were produced from a v2.3-shaped copy of the inventory dbt project
-(schemas bronze/silver/gold, polars aliases `*_polars`, CSV sources with `external.location`):
-- polars: a real `dbt build` with dbt-core 1.12.8 + dbt-polars 0.6.2 against a local sqlite Iceberg catalog and
-  the CSV fixtures; profiles.yml then names the REST Polaris catalog (lab placeholder host) the notebook uses.
-- spark: a real `dbt compile` with dbt-core 1.12.8 + dbt-spark 1.11.1 (`method: session`, pyspark stubbed), with
-  run_results reshaped to the `build` outcome Fabric Spark produced (models success, tests pass).
-Both were minimized to the keys openlineage-dbt reads; paths, hostnames and ids are placeholders.
+Fixtures (tests/fixtures/lineage/<engine>/) are the artifacts of one real `dbt build` per engine in the Fabric lab,
+on the 2026-09-01 snapshot (5 models and 8 tests, all passing):
+- spark: dbt-core 1.12.8 + dbt-spark 1.11.1 (`method: session`) in the Spark notebook.
+- polars: dbt-core 1.12.8 + dbt-polars 0.7.0 in the Python notebook; profiles.yml names the Polaris REST catalog
+  (placeholder host) the notebook uses.
+scripts/refresh_lineage_fixtures.py trimmed them to the keys openlineage-dbt reads and replaced the workspace,
+lakehouse and execution ids with placeholders; the dbt invocation ids are dbt's own random ones. When the project
+changes, test_dbt_project.py::test_lineage_fixtures_describe_this_project fails until they are refreshed.
 
 Tests marked `toolchain` need openlineage-dbt 1.56.0. They skip without it, unless INVENTORY_REQUIRE_TOOLCHAIN=1
 (the Linux CI job), where a missing toolchain is a failure.
