@@ -1,6 +1,7 @@
 # Fabric private S3 medallion demo
 
-Fabric Spark writes synthetic inventory data to private S3-compatible storage and commits Iceberg metadata to
+One dbt project transforms synthetic inventory data in Microsoft Fabric, with either Spark or a Spark-free Python
+notebook running Polars. Both write Apache Iceberg tables to private S3-compatible storage and commit them to
 Apache Polaris. OneLake reads the same files through a separate gateway connection.
 
 <p align="center">
@@ -17,6 +18,25 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 > left the virtual Delta tables pointing at RustFS files. A fresh RustFS deployment has not been run live.
 > See the [rehearsal results](docs/setup.md#v22-rehearsal-results) before attempting a switch.
 
+## Two engines, one dbt project
+
+V2.3 runs the Bronze, Silver and Gold transformations as one [dbt](https://docs.getdbt.com/) project (`dbt/`).
+Pick the notebook that fits your workload:
+
+- **Spark** (`inventory_nb_000_medallion`, [dbt-spark](https://pypi.org/project/dbt-spark/)): the established
+  adapter with the larger community; Spark scales to very large data.
+- **Polars** (`inventory_nb_000_medallion_polars`, [dbt-polars](https://pypi.org/project/dbt-polars/)): a Fabric
+  Python notebook without a Spark session. It suits small data, cost-sensitive runs, pure Python and simple
+  on-premises deployments. The adapter is young (0.7.0).
+
+Both engines produce the same results and publish dbt artifacts plus [OpenLineage](https://openlineage.io/) events
+for every run. Their lineage uses the same dataset names, so the two graphs merge at the shared raw files. See the
+[architecture notes](docs/architecture.md#v23-one-dbt-project-two-engines) for the differences.
+
+Each notebook carries the project as an embedded zip, so a run needs no upload step. After editing `dbt/` or
+`lineage/inventory_lineage.py`, run `uv run python -m scripts.sync_dbt_payload` to regenerate both notebooks;
+`--check` reports a stale notebook, and deploy refuses one.
+
 ## Version boundary and data paths
 
 The tags preserve `v1.0.0` (Delta), `v2.0.0` (Iceberg and Polaris) and `v2.1.0` (stable reader with a Key Vault
@@ -27,12 +47,13 @@ Checking out another version does not migrate data. There is no runtime storage-
 V2 uses a Windows VM for the on-premises data gateway and a separate TCP forwarder, plus a Linux VM
 running RustFS, Polaris and private PostgreSQL. The data and catalog paths are distinct:
 
-1. **Write data:** Fabric Spark/PyIceberg → managed private endpoint → Private Link Service → load balancer →
-   TCP forwarder → RustFS on port `9000`, using short-lived S3 credentials that Polaris vends through RustFS STS.
-   The notebook holds no static S3 key and reads the raw CSVs through the `Files/staging` shortcut.
-2. **Commit catalog metadata:** PyIceberg → Polaris REST Catalog on port `8181`; Polaris uses PostgreSQL on the
-   private Linux service network. Setting `polaris_fqdn` routes `8181` through the same Private Link Service
-   and TCP forwarder in a new, isolated v2 lab.
+1. **Write data:** dbt-spark in Fabric Spark, or dbt-polars with PyIceberg in a Fabric Python notebook →
+   managed private endpoint → Private Link Service → load balancer → TCP forwarder → RustFS on port `9000`, using
+   short-lived S3 credentials that Polaris vends through RustFS STS. The notebooks hold no static S3 key and read
+   the raw CSVs through the `Files/staging` shortcut.
+2. **Commit catalog metadata:** both engines commit through the Polaris REST Catalog on port `8181`; Polaris uses
+   PostgreSQL on the private Linux service network. Setting `polaris_fqdn` routes `8181` through the same Private
+   Link Service and TCP forwarder in a new, isolated v2 lab.
 3. **Read through OneLake:** an Iceberg table shortcut reads the RustFS storage path independently. It does not
    consult Polaris or inherit Polaris authorization.
 
@@ -51,18 +72,19 @@ the v1 baseline from the v2 catalog path.
 The dedicated `fabric-inventory-demo` bucket contains:
 
 ```text
-staging/    two synthetic inventory CSV files
-iceberg/bronze/     br_inventory_stock
-iceberg/silver/     sl_inventory, audit_inventory_rejected
-iceberg/gold/       gd_agg_inventory_site, gd_fct_replenishment
+staging/            two synthetic inventory CSV files
+iceberg/bronze/     br_inventory_stock, br_inventory_stock_polars
+iceberg/silver/     sl_inventory, audit_inventory_rejected, and their _polars twins
+iceberg/gold/       gd_agg_inventory_site, gd_fct_replenishment, and their _polars twins
 ```
 
-One schema-enabled Lakehouse exposes `Files/staging` and five individual Iceberg table shortcuts.
-For the supplied snapshot, expect 146 raw/Bronze rows, 144 clean Silver rows, one rejected row, one removed
-duplicate, six site summaries and seven proposals totaling 373 units.
+One schema-enabled Lakehouse exposes `Files/staging` and ten individual Iceberg table shortcuts, five per engine.
+For the supplied snapshot, each engine produces 146 raw/Bronze rows, 144 clean Silver rows, one rejected row, one
+removed duplicate, six site summaries and seven proposals totaling 373 units. Each run also writes its dbt
+artifacts and OpenLineage events under `Files/exports/` in the Lakehouse.
 
 **Reader:** keep `inventory-reader` and its [password-only Key Vault reference](docs/setup.md#v21-key-vault-backed-gateway-reader).
-The same connection serves all six shortcuts. The notebook uses a separate Polaris principal.
+The same connection serves all eleven shortcuts. Both notebooks use a separate Polaris principal.
 
 ## Getting started
 
@@ -83,8 +105,10 @@ If your network requires a trusted package mirror, use the [mirror install steps
 to retain the public lockfile and verify package hashes.
 
 The RustFS setup helper uploads only the two generated CSV files to `staging/`, not the local manifest.
-The output directory must not already exist. The local binder creates an ignored notebook copy
-with your Lakehouse, Environment, Key Vault reference and public CA certificate:
+The output directory must not already exist. The local binder creates an ignored copy of each notebook
+with your Lakehouse, Key Vault reference and public CA certificate; the Spark notebook also gets your
+Environment. Choose the notebook with `--notebook spark` (the default), `polars` or `all`. The Polars notebook
+binds only the Lakehouse, so `--environment-id` is required for `spark` and `all` and refused for `polars`.
 
 ```powershell
 uv run python -m scripts.bind_notebook --help
@@ -92,8 +116,8 @@ uv run python -m scripts.bind_notebook --help
 
 It does not embed credentials or change Fabric. Publish the bound copy only after configuring the prerequisites.
 The lab's private TLS certificates expire; [renew or rotate them](docs/setup.md#renew-or-rotate-tls-certificates)
-with `scripts.rotate_tls`. Each step restarts both servers briefly; the notebook rebind between steps is
-yours to do, and the tool takes your word for it (`--notebook-trusts-ca`).
+with `scripts.rotate_tls`. Each step restarts both servers briefly; rebinding both notebooks between steps is
+yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
 
 ## Boundaries
 
@@ -104,7 +128,10 @@ yours to do, and the tool takes your word for it (`--notebook-trusts-ca`).
   unverified. Local tests do not replace an environment-specific rehearsal.
 - Fabric authenticates to Polaris with a Polaris client ID and secret held in Key Vault. Entra ID or Active
   Directory federation for Polaris is not implemented.
-- The notebook reads each stage through Polaris. OneLake conversion is asynchronous, and a successful
+- dbt-polars 0.7.0 writes every Iceberg field as optional, while the Spark tables keep required fields; the same
+  data tests run on both. The Polars notebook was rehearsed on the demo's small synthetic data only.
+- Each notebook re-reads its five committed tables with a separate PyIceberg client through Polaris, using vended
+  credentials, rather than through its own engine. OneLake conversion is asynchronous, and a successful
   conversion log alone does not establish that the current Delta files are readable.
 - Customer-managed keys and a Power BI report are not implemented as part of this demo.
 - VM compute, disks, networking, Key Vault and Fabric capacity can incur charges. Stopping a VM does not remove every
@@ -115,9 +142,15 @@ yours to do, and the tool takes your word for it (`--notebook-trusts-ca`).
 ```powershell
 uv run ruff format --check .
 uv run ruff check .
-uv run pylint scripts tests
+uv run pylint scripts tests lineage
 uv run pytest
 ```
+
+The `dbt-toolchain` CI job installs the runtime pins of both notebooks (dbt-spark, dbt-polars with its Iceberg
+stack, and openlineage-dbt) in an isolated Python 3.12 environment on Linux and runs the tests marked `toolchain`:
+dbt-polars builds of the fixture and of a second snapshot date, dbt-spark parses of both, and the OpenLineage
+conversion with the real SQL parser. Locally these tests skip when the packages are missing; set
+`INVENTORY_REQUIRE_TOOLCHAIN=1` to make a missing package fail instead.
 
 The offline notebook tests use SQLite and a real PyIceberg SQL catalog with local files. The
 [opt-in Docker check](docs/setup.md#local-rustfs-compatibility-check) exercises RustFS and Polaris over TLS.
