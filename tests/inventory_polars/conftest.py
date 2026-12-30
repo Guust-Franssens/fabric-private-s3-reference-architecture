@@ -31,6 +31,7 @@ def harness_fixture(raw: dict[str, bytes], tmp_path: Path, monkeypatch: pytest.M
         "DBT_POLARIS_SCOPE",
         "DBT_POLARIS_REALM",
         "DBT_SEND_ANONYMOUS_USAGE_STATS",
+        "POLARS_ICEBERG_PLANNER",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in ("dbt", "dbt.cli"):
@@ -41,3 +42,4 @@ def harness_fixture(raw: dict[str, bytes], tmp_path: Path, monkeypatch: pytest.M
     for name in ("inventory_lineage", "inventory_iceberg_io"):
         sys.modules.pop(name, None)
     assert not any(name.startswith("DBT_ENV_SECRET") for name in os.environ)
+    assert "POLARS_ICEBERG_PLANNER" not in os.environ
