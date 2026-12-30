@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,18 @@ def test_secret_scan_refuses_known_secrets_jwts_and_bearer_headers(defined: dict
             check(text, "the probe")
         assert check(sanitize(text), "the probe") == sanitize(text)
     assert check('{"rows": 146}', "the probe") == '{"rows": 146}'
+
+
+def test_secret_scan_refuses_the_json_escaped_form(defined: dict) -> None:
+    """A secret with a quote or backslash appears escaped in serialized JSON; that form is refused and masked."""
+    secret = 'pa"ss\\word-1'
+    defined["remember"](secret)
+    serialized = json.dumps({"facet": f"x {secret} y"})
+    assert secret not in serialized
+    with pytest.raises(PermissionError, match="Refusing to write the artifact"):
+        defined["check_no_secrets"](serialized, "the artifact")
+    masked = defined["sanitize"](serialized)
+    assert json.loads(masked) == {"facet": "x *** y"}
 
 
 def test_errors_are_sanitized_and_bounded(defined: dict) -> None:

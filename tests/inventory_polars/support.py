@@ -66,9 +66,11 @@ MUTATIONS = {
     "env-clear": ("dbt-tools", "os.environ.pop(name, None)", "pass"),
     "secret-scan": (
         "secret-tools",
-        "if any(secret in text for secret in known_secrets) or JWT.search(text) or BEARER.search(text):",
+        "if any(secret in text for secret in secret_forms()) or JWT.search(text) or BEARER.search(text):",
         "if False:",
     ),
+    "secret-escaped": ("secret-tools", "(secret, json.dumps(secret)[1:-1])", "(secret,)"),
+    "planner": ("dbt-tools", '"POLARS_ICEBERG_PLANNER",', '"POLARS_ICEBERG_PLANNER_UNUSED",'),
     "sanitize": ("secret-tools", 'text = text.replace(secret, "***")', "text = text"),
     "profile-secret": (
         "dbt-tools",
@@ -323,7 +325,10 @@ class FakeDbt:
                 "vars": json.loads(options["--vars"]),
                 "profile": profile,
                 "exports": sorted(path.name for path in Path(exports_root).iterdir()),
-                "env": {key: os.environ.get(key) for key in ("DBT_ENV_SECRET_POLARIS_CREDENTIAL", "DBT_POLARIS_SCOPE")},
+                "env": {
+                    key: os.environ.get(key)
+                    for key in ("DBT_ENV_SECRET_POLARIS_CREDENTIAL", "DBT_POLARIS_SCOPE", "POLARS_ICEBERG_PLANNER")
+                },
             }
         )
         if self.mode == "raise":

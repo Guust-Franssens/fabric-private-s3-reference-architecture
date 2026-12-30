@@ -48,6 +48,7 @@ def test_successful_run(harness: Harness, capsys: pytest.CaptureFixture) -> None
     assert "--target-path" not in build["options"]
     assert build["exports"] == sorted(namespace["FIXTURE_SHA256"])
     assert build["env"]["DBT_ENV_SECRET_POLARIS_CREDENTIAL"] == f"{CLIENT_ID}:{CLIENT_SECRET}"
+    assert build["env"]["POLARS_ICEBERG_PLANNER"] == docs["env"]["POLARS_ICEBERG_PLANNER"] == "pyiceberg"
     assert docs["options"]["--target-path"].endswith("docs")
     assert docs["options"]["--target-path"] != build["options"]["--project-dir"] + os.sep + "target"
 
