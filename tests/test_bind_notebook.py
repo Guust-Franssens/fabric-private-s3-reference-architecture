@@ -24,8 +24,8 @@ import pytest
 from scripts import bind_notebook
 from tests.support import public_certificate
 
-# Synthetic v2.3 templates (spec I2/I3). The real notebooks are owned by other packages and change in parallel, so
-# the binder and deploy tests use these; test_deploy_fabric imports the builders below.
+# Synthetic v2.3 templates (spec I2/I3) keep the binder and deploy tests independent of notebook edits;
+# test_committed_template_has_the_shared_parameter_cell_and_binds checks the real notebooks against them.
 PARAMETER_SOURCE = """RAW_SHORTCUT_PATH = "Files/staging"
 SNAPSHOT_DATE = "2026-09-01"
 S3_BUCKET = "fabric-inventory-demo"
@@ -301,6 +301,18 @@ def test_parameter_cell_must_define_exactly_the_v23_names(engine: str, edit: str
         cell["source"].append(f"{edit}\n")
     with pytest.raises(ValueError, match=message):
         bind_notebook.bind(notebook, _values())
+
+
+@pytest.mark.parametrize("engine", ENGINE_TEMPLATES)
+def test_committed_template_has_the_shared_parameter_cell_and_binds(engine: str) -> None:
+    """The real notebooks define the I3 parameter names and defaults in order, and pass the binder's cell grammar."""
+    path = bind_notebook.TEMPLATE if engine == "spark" else bind_notebook.POLARS_TEMPLATE
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    assert list(_parameters(notebook).items()) == list(_parameters(_template(engine)).items())
+    values = _values()
+    parameters = _parameters(bind_notebook.bind(notebook, values, engine))
+    assert parameters["POLARIS_URI"] == values["polaris_uri"]
+    assert parameters["PUBLIC_CA_PEM"] == values["ca_pem"]
 
 
 def test_engine_is_detected_from_kernel_metadata() -> None:

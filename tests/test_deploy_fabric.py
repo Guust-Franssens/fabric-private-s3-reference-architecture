@@ -4497,6 +4497,11 @@ def test_deploy_refuses_unusable_dbt_payload_before_fabric_calls(
     assert not fabric_service.calls
 
 
+def test_committed_sources_pass_the_local_deploy_gate() -> None:
+    """The committed notebooks carry the current dbt payload and the Environment pins the Spark dbt stack."""
+    deploy_fabric.check_local_sources()
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

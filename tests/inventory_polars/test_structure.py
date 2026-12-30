@@ -92,11 +92,10 @@ def test_parameter_names_follow_the_shared_v23_contract() -> None:
     assert 'ONELAKE_TIMEOUT_SECONDS = "600"' in _source(polars)
 
 
-def test_dbt_project_cell_is_a_placeholder_until_the_sync_script_runs() -> None:
-    """The committed template carries no payload; scripts/sync_dbt_payload.py fills it."""
+def test_dbt_project_cell_assigns_only_the_payload_names() -> None:
+    """scripts/sync_dbt_payload.py fills these two names; the deploy gate checks they match dbt/ and lineage/."""
     cell = next(cell for cell in _notebook()["cells"] if cell["id"] == "dbt-project")
     assert _assigned(cell) == ["DBT_PROJECT_ZIP_B64", "DBT_PROJECT_SHA256"]
-    assert 'DBT_PROJECT_ZIP_B64 = ""' in _source(cell) and 'DBT_PROJECT_SHA256 = ""' in _source(cell)
 
 
 def test_overview_states_the_trade_offs() -> None:
