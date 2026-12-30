@@ -94,10 +94,13 @@ def build_zip(files: dict[str, bytes]) -> bytes:
 
 
 def cell_source(payload: bytes) -> str:
-    """The exact source of the generated dbt-project cell."""
+    """The exact source of the generated dbt-project cell.
+
+    Like every notebook cell, its last line has no trailing newline, so `ruff format --check` accepts it.
+    """
     encoded = base64.b64encode(payload).decode("ascii")
     digest = hashlib.sha256(payload).hexdigest()
-    return f'{HEADER}\n{ZIP_NAME} = "{encoded}"\n{SHA_NAME} = "{digest}"\n'
+    return f'{HEADER}\n{ZIP_NAME} = "{encoded}"\n{SHA_NAME} = "{digest}"'
 
 
 def read_cell(source: str) -> tuple[str, str]:

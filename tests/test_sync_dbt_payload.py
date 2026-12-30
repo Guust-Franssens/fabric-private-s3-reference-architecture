@@ -195,11 +195,11 @@ def test_check_verifies_the_sha_and_the_archive(root: Path, capsys) -> None:
     "edit",
     [
         lambda source: source.replace(sync.HEADER + "\n", ""),
-        lambda source: source + "import os\n",
+        lambda source: source + "\nimport os",
         lambda source: source.replace(f'{sync.SHA_NAME} = "', f'{sync.SHA_NAME} = str("') + ")",
         lambda source: source.replace(sync.SHA_NAME, "OTHER_NAME"),
-        lambda source: source + f'{sync.SHA_NAME} = ""\n',
-        lambda source: source + next(line for line in source.splitlines() if line.startswith(sync.SHA_NAME)) + "\n",
+        lambda source: source + f'\n{sync.SHA_NAME} = ""',
+        lambda source: source + "\n" + next(line for line in source.splitlines() if line.startswith(sync.SHA_NAME)),
     ],
 )
 def test_check_refuses_hand_edited_cells(root: Path, edit) -> None:
@@ -210,6 +210,15 @@ def test_check_refuses_hand_edited_cells(root: Path, edit) -> None:
     assert sync.main(["--check"], root) == 1
     assert sync.main([], root) == 0
     assert sync.main(["--check"], root) == 0
+
+
+def test_generated_cell_ends_without_a_newline(root: Path) -> None:
+    """A notebook cell's last line has no newline; with one, `ruff format --check` rejects both notebooks."""
+    sync.main([], root)
+    data, _ = payload(root)
+    assert not sync.cell_source(data).endswith("\n")
+    assert cell(root)["source"][-1].startswith(f'{sync.SHA_NAME} = "')
+    assert not cell(root)["source"][-1].endswith("\n")
 
 
 def test_a_notebook_without_the_cell_is_an_error(root: Path) -> None:
