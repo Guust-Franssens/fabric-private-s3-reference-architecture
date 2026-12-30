@@ -1,0 +1,138 @@
+"""Helper contracts executed from the notebook's own cells: payload, raw checks, parameters, outputs, secrets."""
+
+import base64
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from .support import CLIENT_SECRET, STORAGE_TOKEN, Harness, make_payload
+
+
+@pytest.fixture(name="defined")
+def defined_fixture(harness: Harness) -> dict:
+    """Every definition cell executed, no run cell."""
+    return harness.define()
+
+
+def test_placeholder_payload_is_refused_before_anything_runs(harness: Harness) -> None:
+    """The committed placeholder fails setup with the sync instruction, before Key Vault or OneLake are touched."""
+    namespace = harness.define()
+    namespace.update(DBT_PROJECT_ZIP_B64="", DBT_PROJECT_SHA256="")
+    with pytest.raises(ValueError, match="still a placeholder; run python -m scripts.sync_dbt_payload"):
+        harness.run("setup")
+    assert "principal" not in namespace
+
+
+def test_payload_hash_and_encoding_are_verified(defined: dict) -> None:
+    """A payload that differs from its recorded digest, or is not strict base64, is refused."""
+    encoded, digest = make_payload()
+    assert defined["verified_payload"](encoded, digest) == base64.b64decode(encoded)
+    with pytest.raises(ValueError, match="does not match DBT_PROJECT_SHA256"):
+        defined["verified_payload"](encoded, hashlib.sha256(b"other").hexdigest())
+    with pytest.raises(ValueError, match="not valid base64"):
+        defined["verified_payload"](encoded + "!", digest)
+    with pytest.raises(ValueError, match="lowercase SHA-256"):
+        defined["verified_payload"](encoded, digest.upper())
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../escape.sql", "dbt/profiles.yml", "dbt/models/../../x.sql", "lineage/other.py", "dbt/target/manifest.json"],
+)
+def test_payload_extraction_refuses_entries_outside_the_allowlist(defined: dict, tmp_path: Path, name: str) -> None:
+    """Only dbt project sources and the lineage module are extracted; a profile in the payload is refused."""
+    encoded, _ = make_payload({"dbt/dbt_project.yml": "name: x\n", "lineage/inventory_lineage.py": "", name: "x"})
+    with pytest.raises(ValueError, match="disallowed entry"):
+        defined["extract_payload"](base64.b64decode(encoded), tmp_path / "payload")
+    assert not (tmp_path / "escape.sql").exists()
+
+
+def test_payload_requires_project_and_lineage_module(defined: dict, tmp_path: Path) -> None:
+    """A payload without the lineage module is incomplete."""
+    encoded, _ = make_payload({"dbt/dbt_project.yml": "name: x\n"})
+    with pytest.raises(ValueError, match="lacks dbt/dbt_project.yml or lineage/inventory_lineage.py"):
+        defined["extract_payload"](base64.b64decode(encoded), tmp_path / "payload")
+
+
+def test_raw_export_checks(defined: dict, raw: dict[str, bytes]) -> None:
+    """Exact header, arity, data rows and byte bound of one export."""
+    name, data = next(iter(raw.items()))
+    assert defined["parse_export"](data, name) == data.count(b"\n") - 1
+    header, _, body = data.partition(b"\n")
+    with pytest.raises(ValueError, match="CSV header/order differs"):
+        defined["parse_export"](header.replace(b"site_id", b"site") + b"\n" + body, name)
+    with pytest.raises(ValueError, match="arity"):
+        defined["parse_export"](header + b"\n1,2\n", name)
+    with pytest.raises(ValueError, match="has no data rows"):
+        defined["parse_export"](header + b"\n", name)
+    with pytest.raises(ValueError, match="byte bound"):
+        defined["parse_export"](data + b"x" * defined["MAX_FILE_BYTES"], name)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        ({"EXECUTION_ID": "not-a-uuid"}, "canonical lowercase UUID"),
+        ({"SNAPSHOT_DATE": "2026-9-1"}, "exact explicit ISO snapshot date"),
+        ({"S3_BUCKET": "Bad.Bucket"}, "DNS-style S3 bucket"),
+        ({"ONELAKE_TIMEOUT_SECONDS": "3601"}, "ONELAKE_TIMEOUT_SECONDS"),
+        ({"RAW_SHORTCUT_PATH": "Files/staging/sub"}, "Files/staging shortcut"),
+        ({"POLARIS_URI": "http://polaris.local.test:8181/api/catalog"}, "unambiguous HTTPS URL"),
+        ({"S3_ENDPOINT": "https://private.example.test"}, "S3_ENDPOINT"),
+        ({"KEY_VAULT_URL": "https://example.com"}, "Key Vault URL"),
+    ],
+)
+def test_parameter_validation(harness: Harness, parameters: dict, message: str) -> None:
+    """Setup refuses malformed bound parameters before reading any secret."""
+    harness.define(**parameters)
+    with pytest.raises(ValueError, match=message):
+        harness.run("setup")
+    assert "principal" not in harness.namespace
+
+
+def test_platform_job_id_must_differ_from_execution_id(harness: Harness) -> None:
+    """The caller's execution identity is not the platform job identity."""
+    same = "0f3e6a5c-7b1d-4e2a-9c8f-1a2b3c4d5e6f"
+    harness.define(EXECUTION_ID=same, PLATFORM_JOB_ID=same)
+    with pytest.raises(ValueError, match="distinct from platform job ID"):
+        harness.run("setup")
+
+
+def test_existing_output_folder_is_refused_in_setup(harness: Harness) -> None:
+    """Outputs are keyed by EXECUTION_ID and never overwritten; a reused ID fails before any work."""
+    execution_id = "0f3e6a5c-7b1d-4e2a-9c8f-1a2b3c4d5e6f"
+    harness.fs.dirs.add(f"{harness.root}/Files/exports/dbt/polars/{execution_id}")
+    harness.define(EXECUTION_ID=execution_id)
+    with pytest.raises(FileExistsError, match="supply a fresh EXECUTION_ID"):
+        harness.run("setup")
+    assert not harness.dbt.calls
+
+
+def test_publish_never_overwrites(harness: Harness) -> None:
+    """Uploads use overwrite=False, so a file created meanwhile is not replaced."""
+    namespace = harness.define()
+    harness.run("setup")
+    target = f"{namespace['outputs']['artifacts']}/manifest.json"
+    harness.fs.files[target] = b"{}"
+    with pytest.raises(FileExistsError):
+        namespace["publish_outputs"]({"manifest.json": "{}"}, None)
+    assert harness.fs.files[target] == b"{}"
+
+
+def test_secret_scan_refuses_known_secrets_jwts_and_bearer_headers(defined: dict) -> None:
+    """Known principal values, JWT-shaped tokens and Bearer headers are refused; sanitize masks them."""
+    check, sanitize = defined["check_no_secrets"], defined["sanitize"]
+    defined["remember"](CLIENT_SECRET)
+    for text in (f"x {CLIENT_SECRET} y", f"token {STORAGE_TOKEN}", "Authorization: Bearer abc.def-123"):
+        with pytest.raises(PermissionError, match="Refusing to write the probe"):
+            check(text, "the probe")
+        assert check(sanitize(text), "the probe") == sanitize(text)
+    assert check('{"rows": 146}', "the probe") == '{"rows": 146}'
+
+
+def test_errors_are_sanitized_and_bounded(defined: dict) -> None:
+    """Python notebooks keep no separate driver log: errors are masked and bounded before they are shown."""
+    defined["remember"](CLIENT_SECRET)
+    text = defined["safe_error"](RuntimeError(f"boom {CLIENT_SECRET} " + "x" * 3000))
+    assert CLIENT_SECRET not in text and "***" in text and len(text) == defined["MAX_ERROR_TEXT"]
