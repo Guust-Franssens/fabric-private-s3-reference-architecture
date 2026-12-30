@@ -382,3 +382,25 @@ def test_onelake_failure_is_not_fatal(harness: Harness) -> None:
     receipt = json.loads(harness.exits[0])
     assert receipt["onelake_interop"]["status"] == "failed"
     assert {item["status"] for item in receipt["onelake_interop"]["tables"].values()} == {"check_error"}
+
+
+@pytest.mark.parametrize("tail", ["", "\nnext line"])
+def test_onelake_error_with_a_signed_url_keeps_the_receipt(
+    harness: Harness, capsys: pytest.CaptureFixture, tail: str
+) -> None:
+    """The masked signature in a OneLake error is not a value, so the receipt, scanned as JSON, is still written."""
+    harness.define()
+
+    def broken(*_args, **_kwargs):
+        raise OSError(f"403 for https://b.s3.test/k?X-Amz-Signature=abc123{tail}")
+
+    harness.run("setup", "build", "verify", "publish")
+    harness.namespace["onelake_delta_rows"] = broken
+    harness.run("onelake", "finish")
+    assert len(harness.exits) == 1
+    tables = json.loads(harness.exits[0])["onelake_interop"]["tables"]
+    expected = f"403 for https://b.s3.test/k?X-Amz-Signature=***{tail}"
+    assert {item.get("error_details") for item in tables.values()} == {expected}
+    output = capsys.readouterr()
+    written = b"".join(harness.fs.files.values()).decode("utf-8", "replace")
+    assert "abc123" not in harness.exits[0] + output.out + output.err + written

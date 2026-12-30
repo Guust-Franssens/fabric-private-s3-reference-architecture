@@ -11,12 +11,14 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 import zipfile
 
 import pytest
 
+from ..inventory_polars.support import execute as polars_execute
 from .support import (
     CLIENT_ID,
     CLIENT_SECRET,
@@ -483,6 +485,67 @@ def test_secret_is_refused_in_its_json_escaped_form(helpers: dict, secret: str) 
         with pytest.raises(helpers["SanitizedError"], match="Refusing to write label"):
             helpers["scan_for_secrets"](serialized, "label")
         assert "***" in helpers["scrub_text"](serialized)
+
+
+SIGNED_NAMES = ("X-Amz-Security-Token", "X-Amz-Credential", "X-Amz-Signature", "Signature", "sig")
+SERIALIZED = (
+    str,
+    json.dumps,
+    lambda text: json.dumps({"error": text}, indent=1),
+    lambda text: json.dumps({"error": text}, indent=2, ensure_ascii=False),
+)
+
+
+@pytest.fixture(name="engine", params=["spark", "polars"])
+def engine_fixture(request: pytest.FixtureRequest, helpers: dict) -> tuple:
+    """(scrub, scan) of either notebook, from its own committed secret cell: both must honour one contract."""
+    if request.param == "spark":
+        return helpers["scrub_text"], helpers["scan_for_secrets"]
+    namespace = {"re": re, "json": json}
+    polars_execute(namespace, "secret-tools")
+    return namespace["sanitize"], namespace["check_no_secrets"]
+
+
+def _refused(scan, text: str) -> bool:
+    try:
+        scan(text, "label")
+    except (PermissionError, RuntimeError) as error:
+        assert str(error) == "Refusing to write label: it contains credential or token material."
+        return True
+    return False
+
+
+@pytest.mark.parametrize("name", SIGNED_NAMES + ("x-amz-signature", "SIG"))
+@pytest.mark.parametrize("separator", ["?", "&"])
+def test_signed_query_value_is_refused_raw_or_serialized(engine: tuple, name: str, separator: str) -> None:
+    """Any value but the mask itself is refused, also after json.dumps; the mask, however it is followed, is not."""
+    scrub, scan = engine
+    url = f"https://b.s3.test/k?a=1&{name}=" if separator == "&" else f"https://b.s3.test/k?{name}="
+    for value in ("abc123", "***abc", "****"):
+        for suffix in ("", "\n", " ", "&b=2", '"'):
+            for serialize in SERIALIZED:
+                assert _refused(scan, serialize(f"403 for {url}{value}{suffix}")), (value, suffix, serialize)
+    for suffix in ("", "\n", "\r\n", "\t", " ", "\u2028", "&b=2", '"', "'", "\\", "\x01", "/x"):
+        raw = f"403 for {url}abc123{suffix}next"
+        masked = scrub(raw)
+        assert f"{separator}{name}=***" in masked and "abc123" not in masked, masked
+        for serialize in SERIALIZED:
+            assert not _refused(scan, serialize(masked)), (suffix, serialize(masked))
+    for escape in ("\\n", '\\"', "\\\\", "\\t", "\\u0026", "\\/"):
+        assert not _refused(scan, f'{{"e": "{url}***{escape}x"}}'), escape
+
+
+def test_signed_values_are_masked_in_every_form_and_plain_text_passes(engine: tuple) -> None:
+    """The SigV4 Authorization header has no query separator; it is masked, and text like design=1 is not refused."""
+    scrub, scan = engine
+    header = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260901/s3, SignedHeaders=host, Signature=fe5f80f77d5f"
+    assert scrub(header).endswith(", Signature=***")
+    for name in SIGNED_NAMES:
+        assert scrub(f"{name}=abc123 rest") == f"{name}=*** rest"
+    for text in ("select 1 as design=2", "-- Signature=checked in docs", "config(sig=1)", "Bearer of bad news"):
+        refused = _refused(scan, text) or _refused(scan, json.dumps({"q": text}))
+        # The prose false positive of the Bearer shape is deliberate: the scan fails closed.
+        assert refused == text.startswith("Bearer"), text
 
 
 def test_build_failure_scrubs_whatever_it_is_given(make_run) -> None:

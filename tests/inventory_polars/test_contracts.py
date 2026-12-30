@@ -178,26 +178,6 @@ def test_secret_scan_refuses_known_secrets_jwts_and_bearer_headers(defined: dict
     assert check('{"rows": 146}', "the probe") == '{"rows": 146}'
 
 
-def test_secret_scan_refuses_signed_query_parameters_like_the_spark_notebook(defined: dict) -> None:
-    """A presigned or SAS-style query parameter is refused as in the Spark scan; its mask and plain text pass."""
-    check, sanitize = defined["check_no_secrets"], defined["sanitize"]
-    for text in (
-        "https://bucket.s3.test/key?X-Amz-Signature=0a1b2c3d",
-        '{"url": "https://x.test/k?a=1&X-Amz-Security-Token=FwoGZX"}',
-        "https://store.test/c/blob?sv=2024&sig=AbC%2Bd",
-    ):
-        with pytest.raises(PermissionError, match="Refusing to write the probe"):
-            check(text, "the probe")
-        assert "=***" in sanitize(text) and check(sanitize(text), "the probe") == sanitize(text)
-    with pytest.raises(PermissionError, match="Refusing to write the probe"):
-        check("https://x.test/k?sig=***abc", "the probe")
-    # A SigV4 Authorization header carries Signature= outside a query; sanitize masks it there too.
-    header = "Credential=AKIDEXAMPLE/20260901/us-east-1/s3/aws4_request, Signature=fe5f80f77d5f"
-    assert sanitize(header).endswith(", Signature=***")
-    for text in ("select 1 as design=2", "-- Signature=checked in docs", "config(sig=1)"):
-        assert check(text, "the probe") == text
-
-
 def test_only_values_of_eight_or_more_characters_are_scanned_for(defined: dict) -> None:
     """As in the Spark notebook: a shorter value would match ordinary text, so it is not remembered."""
     defined["remember"]("1234567")

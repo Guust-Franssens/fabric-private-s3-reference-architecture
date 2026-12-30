@@ -3,6 +3,7 @@
 The local catalog stands in for Polaris and FakeOneLake for the virtual Delta log; neither is live STS or OneLake.
 """
 
+import json
 import threading
 
 import pytest
@@ -209,6 +210,28 @@ def test_onelake_read_error_is_evidence_not_failure(make_run) -> None:
     assert (result["status"], result["error_type"], len(result["error_details"])) == ("check_error", "OSError", 500)
     assert all(result["status"] == "passed" for key, result in interop["tables"].items() if key != GOLD)
     assert len(namespace["exits"]) == 1
+
+
+@pytest.mark.parametrize("tail", ["", "\nnext line"])
+def test_onelake_error_with_a_signed_url_keeps_the_receipt(make_run, capsys: pytest.CaptureFixture, tail: str) -> None:
+    """The scan accepts the mask it left in a OneLake error, so the receipt, scanned as JSON, is still written."""
+    namespace = make_run()
+    head = namespace["notebookutils"].fs.head
+
+    def broken(path: str, max_bytes: int) -> str:
+        if "/gold/gd_fct_replenishment/" in path:
+            raise OSError(f"403 for https://b.s3.test/k?X-Amz-Signature=abc123{tail}")
+        return head(path, max_bytes)
+
+    namespace["notebookutils"].fs.head = broken
+    run_flow(namespace)
+    assert len(namespace["exits"]) == 1
+    result = json.loads(namespace["exits"][0])["onelake_interop"]["tables"][GOLD]
+    assert result["status"] == "check_error"
+    assert result["error_details"] == f"403 for https://b.s3.test/k?X-Amz-Signature=***{tail}"
+    output = capsys.readouterr()
+    written = "".join(namespace["notebookutils"].fs.files.values())
+    assert "abc123" not in namespace["exits"][0] + output.out + output.err + written
 
 
 def test_onelake_unexpected_error_never_fails_the_etl(make_run, capsys: pytest.CaptureFixture) -> None:
