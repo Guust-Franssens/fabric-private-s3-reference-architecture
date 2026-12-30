@@ -19,7 +19,7 @@ def raw_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
 @pytest.fixture(name="harness")
 def harness_fixture(raw: dict[str, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Fakes installed in sys.modules; TLS bundle in tmp_path; env, sys.path and imported modules restored."""
-    harness = Harness(raw)
+    harness = Harness(raw, tmp_path / "lakehouse-default")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
     for name in (

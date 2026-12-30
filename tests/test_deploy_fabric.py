@@ -4240,6 +4240,23 @@ def test_both_notebooks_are_bound_for_their_engine(
         assert "OUTPUT_PREFIX" not in parameters
 
 
+def test_created_item_reusing_a_recorded_id_is_never_recorded(
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService
+) -> None:
+    """A creation result naming an item the lab already owns stays pending; it never shadows the Spark notebook."""
+    lab, target = fabric_inputs
+    fabric_service.ids["notebook_polars"] = fabric_service.ids["notebook"]
+    with pytest.raises(RuntimeError, match="already recorded item ID for the"):
+        deploy_fabric.deploy(lab, target)
+    state = _state(lab)
+    assert "notebook_polars" not in state["items"]
+    assert state["items"]["notebook"]["id"] == fabric_service.ids["notebook"]
+    assert state["pending"]["kind"] == "notebook_polars"
+    assert _updates(fabric_service) == 0
+    assert "returned success" not in _try_deploy(lab, target)
+    assert _creates(fabric_service, deploy_fabric.POLARS_NOTEBOOK) == 1 and _updates(fabric_service) == 0
+
+
 def test_interrupted_polars_update_resumes_without_duplicate_update(
     fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
     fabric_service: _FabricService,

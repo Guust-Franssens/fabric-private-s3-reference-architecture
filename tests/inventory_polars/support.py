@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from types import ModuleType, SimpleNamespace
 from uuid import uuid4
@@ -101,6 +102,14 @@ MUTATIONS = {
         "notebookutils.fs.put(path, text, False)",
         "notebookutils.fs.put(path, text, True)",
     ),
+    "mount-listing": (
+        "dbt-tools",
+        "found = sorted(os.listdir(LAKEHOUSE_MOUNT / RAW_SHORTCUT_PATH))",
+        "found = sorted(entry.name for entry in notebookutils.fs.ls(source_uri))",
+    ),
+    "bearer-setup": ("setup", "remember_token(open_catalog())", "open_catalog()"),
+    "bearer-verify": ("verify", "remember_token(verification_catalog)", "None"),
+    "other-date-tests": ("dbt-tools", 'expected[("test", "pass")] -= 1', "pass"),
 }
 FAKE_LINEAGE = """
 import json
@@ -253,13 +262,20 @@ class FakeFs:
         self.puts: list[tuple[str, bool]] = []
 
     def ls(self, path: str) -> list:
-        """Direct children only, with the FileInfo fields the notebook reads."""
-        prefix = path.rstrip("/") + "/"
-        return [
-            SimpleNamespace(name=key[len(prefix) :], path=key, size=len(data), isDir=False, isFile=True)
-            for key, data in self.files.items()
-            if key.startswith(prefix) and "/" not in key[len(prefix) :]
-        ]
+        """Like a Python notebook: a file lists itself, but the S3 shortcut folder lists only itself, as a file."""
+        if path in self.files:
+            return [self._info(path)]
+        folder = path.rstrip("/")
+        if folder.endswith("/Files/staging"):
+            return [SimpleNamespace(name="staging", path=folder, size=0, isDir=False, isFile=True)]
+        prefix = folder + "/"
+        return [self._info(key) for key in self.files if key.startswith(prefix) and "/" not in key[len(prefix) :]]
+
+    def _info(self, key: str) -> SimpleNamespace:
+        """The FileInfo fields the notebook reads."""
+        return SimpleNamespace(
+            name=key.rsplit("/", 1)[-1], path=key, size=len(self.files[key]), isDir=False, isFile=True
+        )
 
     def cp(self, source: str, target: str) -> None:
         """Copy one OneLake file to the local disk."""
@@ -353,8 +369,10 @@ class FakeDbt:
         if self.mode not in ("no-artifacts", "test-fail"):
             self.harness.publish_tables(synthetic_tables(identity))
         failing = self.mode in ("test-fail", "no-artifacts")
+        # Like the real project: dbt disables the fixture_totals test on every date except the fixture date.
+        tests = 8 if variables["snapshot_date"] == "2026-09-01" else 7
         results = [self.node(f"model_{index}", "model", "success") for index in range(5)]
-        results += [self.node(f"test_{index}", "test", "pass") for index in range(8 - int(failing))]
+        results += [self.node(f"test_{index}", "test", "pass") for index in range(tests - int(failing))]
         results += [self.node("test_failing", "test", "fail", "Got 3 results")] if failing else []
         exception = RuntimeError("compilation failed") if self.mode == "no-artifacts" else None
         return SimpleNamespace(success=not failing, exception=exception, result=SimpleNamespace(results=results))
@@ -411,12 +429,13 @@ class FakeTable:
 
 
 class FakeCatalog:
-    """A PyIceberg REST catalog stand-in that holds a bearer token like the real session does."""
+    """A PyIceberg REST catalog stand-in; each one holds its own bearer token, like a fresh OAuth exchange does."""
 
     def __init__(self, harness: "Harness", properties: dict) -> None:
         self.harness = harness
         self.properties = properties
-        self._session = SimpleNamespace(headers={"Authorization": f"Bearer {BEARER_TOKEN}"})
+        self.bearer = f"{BEARER_TOKEN}-{len(harness.catalogs)}"
+        self._session = SimpleNamespace(headers={"Authorization": f"Bearer {self.bearer}"})
 
     def load_table(self, identifier: tuple[str, str]) -> FakeTable:
         """A table committed by the fake dbt build."""
@@ -426,9 +445,10 @@ class FakeCatalog:
 class Harness:  # pylint: disable=too-many-instance-attributes
     """One notebook run: the namespace, the fakes, and everything they recorded."""
 
-    def __init__(self, raw: dict[str, bytes]) -> None:
+    def __init__(self, raw: dict[str, bytes], mount: Path) -> None:
         self.workspace_id, self.lakehouse_id = str(uuid4()), str(uuid4())
         self.root = f"abfss://{self.workspace_id}@onelake.dfs.fabric.microsoft.com/{self.lakehouse_id}"
+        self.mount = mount
         self.fs = FakeFs()
         for name, data in raw.items():
             self.fs.files[f"{self.root}/Files/staging/{name}"] = data
@@ -524,6 +544,7 @@ class Harness:  # pylint: disable=too-many-instance-attributes
         self.namespace.update(PARAMETERS, PUBLIC_CA_PEM=public_ca(), **parameters)
         execute(self.namespace, *DEFINITIONS)
         self.namespace["load_catalog"] = self.load_catalog
+        self.namespace["LAKEHOUSE_MOUNT"] = self.mount
         execute(self.namespace, "dbt-project")
         encoded, digest = make_payload()
         self.namespace.update(DBT_PROJECT_ZIP_B64=encoded, DBT_PROJECT_SHA256=digest)
@@ -531,8 +552,19 @@ class Harness:  # pylint: disable=too-many-instance-attributes
 
     def run(self, *cell_ids: str) -> dict:
         """Run cells in notebook order; the first raising cell propagates."""
+        self.sync_mount()
         execute(self.namespace, *(cell_ids or RUN_CELLS))
         return self.namespace
+
+    def sync_mount(self) -> None:
+        """Mirror the staging shortcut into the mounted default-Lakehouse view the notebook lists."""
+        staging = self.mount / "Files" / "staging"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        prefix = f"{self.root}/Files/staging/"
+        for key, data in self.fs.files.items():
+            if key.startswith(prefix) and "/" not in key[len(prefix) :]:
+                (staging / key[len(prefix) :]).write_bytes(data)
 
     def published(self) -> dict[str, str]:
         """Uploaded OneLake files by path relative to the lakehouse root."""

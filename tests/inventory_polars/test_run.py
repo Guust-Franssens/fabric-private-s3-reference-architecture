@@ -230,6 +230,25 @@ def test_raw_checks_run_before_dbt(harness: Harness) -> None:
     assert not harness.dbt.calls and not harness.published()
 
 
+def test_an_extra_file_in_the_shortcut_is_refused_before_dbt(harness: Harness) -> None:
+    """The mounted listing must hold exactly the two dated exports; fs.ls on the shortcut folder cannot list it."""
+    harness.define()
+    harness.fs.files[f"{harness.root}/Files/staging/notes.txt"] = b"not an export"
+    harness.run("setup")
+    with pytest.raises(RuntimeError, match="Bind exactly the two dated stock-export CSVs"):
+        harness.run("build")
+    assert not harness.dbt.calls and not harness.published()
+
+
+def test_the_bearer_of_every_opened_catalog_is_remembered(harness: Harness) -> None:
+    """Each load_catalog is its own OAuth exchange, so setup and verification hold different bearers to mask."""
+    harness.define()
+    harness.run()
+    bearers = [catalog.bearer for catalog in harness.catalogs]
+    assert len(bearers) == len(set(bearers)) >= 2
+    assert set(bearers) <= harness.namespace["known_secrets"]
+
+
 def test_raw_header_is_checked_on_non_fixture_dates(harness: Harness) -> None:
     """Without a fixture hash (other dates), the header check still refuses a changed export before dbt."""
     harness.define(SNAPSHOT_DATE="2026-09-02")
@@ -241,6 +260,19 @@ def test_raw_header_is_checked_on_non_fixture_dates(harness: Harness) -> None:
     with pytest.raises(RuntimeError, match="CSV header/order differs"):
         harness.run("build")
     assert not harness.dbt.calls
+
+
+def test_non_fixture_date_build_passes_with_one_test_fewer(harness: Harness) -> None:
+    """dbt disables fixture_totals on any other date, so a clean build there has 5 models and 7 passing tests."""
+    harness.define(SNAPSHOT_DATE="2026-09-02")
+    for path in list(harness.fs.files):
+        if path.endswith(".csv"):
+            harness.fs.files[path.replace("20260901", "20260902")] = harness.fs.files.pop(path)
+    harness.run()
+    (receipt_text,) = harness.exits
+    receipt = json.loads(receipt_text)
+    assert receipt["snapshot_date"] == "2026-09-02"
+    assert receipt["dbt"]["nodes"] == {"model:success": 5, "test:pass": 7}
 
 
 def test_dbt_exception_is_sanitized_and_env_is_cleared(harness: Harness, capsys: pytest.CaptureFixture) -> None:
