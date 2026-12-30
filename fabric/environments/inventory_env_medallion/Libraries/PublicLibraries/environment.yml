@@ -3,3 +3,6 @@ dependencies:
       - pyiceberg[pyarrow]==0.12.0
       - pyarrow>=19,<26
       - cryptography>=42
+      - dbt-core==1.12.8
+      - dbt-spark==1.11.1
+      - openlineage-dbt==1.56.0
