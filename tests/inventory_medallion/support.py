@@ -80,6 +80,8 @@ import json
 import pathlib
 
 CALLS = []
+# The parsed catalog.json the emitter would load from target_dir at call time, or None when absent.
+CATALOGS = []
 
 
 def openlineage_events(project_dir, target_dir, *, engine, catalog_uri, warehouse, raw_namespace, raw_root,
@@ -87,6 +89,8 @@ def openlineage_events(project_dir, target_dir, *, engine, catalog_uri, warehous
     CALLS.append(dict(project_dir=project_dir, target_dir=target_dir, engine=engine, catalog_uri=catalog_uri,
                       warehouse=warehouse, raw_namespace=raw_namespace, raw_root=raw_root,
                       profiles_dir=profiles_dir, target=target))
+    catalog = pathlib.Path(target_dir) / "catalog.json"
+    CATALOGS.append(json.loads(catalog.read_text(encoding="utf-8")) if catalog.is_file() else None)
     manifest = json.loads((pathlib.Path(target_dir) / "manifest.json").read_text(encoding="utf-8"))
     run_id = manifest["metadata"]["invocation_id"]
     return [{"eventType": "COMPLETE", "run": {"runId": run_id}, "job": {"namespace": "fabric-inventory-" + engine}}]
@@ -600,6 +604,8 @@ class FakeDbtRunner:
         invocation = str(uuid4())
         (target / "manifest.json").write_text(json.dumps({"metadata": {"invocation_id": invocation}}), "utf-8")
         if faults.get("docs_fail"):
+            # dbt docs generate can write catalog.json and still report failure (catalog query errors).
+            (target / "catalog.json").write_text(json.dumps({"metadata": {"invocation_id": invocation}}), "utf-8")
             return SimpleNamespace(success=False, exception=RuntimeError(f"docs failed {TOKEN}"), result=None)
         catalog = {"metadata": {"invocation_id": invocation}, "nodes": {"model.inventory.sl_inventory": {}}}
         if faults.get("docs_secret"):

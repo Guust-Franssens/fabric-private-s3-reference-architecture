@@ -351,6 +351,7 @@ def test_failed_node_publishes_evidence_and_raises_sanitized(make_run, capsys: p
         exports["lineage"],
     }
     assert len(namespace["dbt_invocations"]) == 1 and not namespace["exits"] and "receipt" not in namespace
+    assert namespace["inventory_lineage"].CATALOGS == [None]
     failed = next(node for node in namespace["dbt_build"]["nodes"] if node["status"] == "error")
     assert "***" in failed["message"]
     _clean(json.dumps(namespace["dbt_build"]))
@@ -417,14 +418,36 @@ def test_secret_in_build_artifact_refuses_every_upload(make_run) -> None:
 
 @pytest.mark.parametrize("fault", ["docs_fail", "docs_secret"])
 def test_docs_are_best_effort(make_run, fault: str) -> None:
-    """A failed or unsafe catalog.json is skipped; the run still verifies and exits with the receipt."""
+    """A failed or unsafe catalog.json is skipped, for lineage too; the run still verifies and exits."""
     namespace = make_run()
     namespace["dbt_faults"][fault] = True
     run_flow(namespace)
     receipt = namespace["receipt"]
     assert receipt["dbt"]["docs_generated"] is False and len(namespace["exits"]) == 1
     assert not any(path.endswith("/catalog.json") for path in _published(namespace))
+    module = namespace["inventory_lineage"]
+    assert len(module.CALLS) == 1 and module.CATALOGS == [None]
+    assert namespace["lineage_error"] is None and namespace["exports"]["lineage"] in _published(namespace)
     _clean(json.dumps(namespace["dbt_docs"]) + json.dumps(receipt))
+
+
+def test_lineage_reads_the_published_catalog(make_run) -> None:
+    """With docs generated and safe, the emitter's target dir holds exactly the published catalog.json."""
+    namespace = make_run()
+    run_flow(namespace)
+    exports = namespace["exports"]
+    published = json.loads(_published(namespace)[f"{exports['dbt']}/catalog.json"])
+    generated = json.loads((namespace["docs_target_dir"] / "catalog.json").read_text(encoding="utf-8"))
+    assert published == generated
+    assert namespace["inventory_lineage"].CATALOGS == [published]
+    assert set(namespace["frozen_files"]) == set(namespace["FROZEN_ARTIFACTS"])
+    assert set(_published(namespace)) == {
+        f"{exports['dbt']}/manifest.json",
+        f"{exports['dbt']}/run_results.json",
+        f"{exports['dbt']}/catalog.json",
+        exports["lineage"],
+    }
+    assert namespace["receipt"]["dbt"]["docs_generated"] is True and len(namespace["exits"]) == 1
 
 
 @pytest.mark.parametrize("events", [[{"facet": JWT_VALUE}], [{"facet": CLIENT_SECRET}]])
