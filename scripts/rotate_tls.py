@@ -3,9 +3,9 @@ purpose: Renew the lab's private TLS server certificates, or roll over to a new 
 usage:   python -m scripts.rotate_tls status --config .cache\\lab.json
          python -m scripts.rotate_tls new-ca --config .cache\\lab.json [--replace] [--confirm]
          python -m scripts.rotate_tls trust|swap|retire --config .cache\\lab.json
-             [--confirm --exclusive-lab --vault-tunnel-port <port>] [--notebook-trusts-ca] [--current-expired]
+             [--confirm --exclusive-lab --vault-tunnel-port <port>] [--notebooks-trust-ca] [--current-expired]
 
-A CA rollover runs new-ca, trust, swap and retire in that order, rebinding the notebook after trust and retire.
+A CA rollover runs new-ca, trust, swap and retire in that order, rebinding both notebooks after trust and retire.
 A routine renewal under an unchanged CA runs swap only. Each completed phase leaves Key Vault consistent, so a
 VM restart between phases is safe; a failed swap restores the previous server certificates and keys. If the
 current server certificates or their CA have already expired, trust --current-expired starts the rollover without
@@ -46,6 +46,8 @@ MIN_LEAF_DAYS = 30
 BUNDLE_SECRET = "polaris-ca-bundle"
 PHASES = ("trusted", "swapped", "retired")
 LAB_CA_PREFIX = "Inventory Private S3 Lab CA"
+# deploy_fabric rebinds both notebook items, so one deploy run refreshes the CA in each of them.
+NOTEBOOKS = "inventory_nb_000_medallion and inventory_nb_000_medallion_polars"
 MISSING_KEY = (
     "The lab CA private key is missing; restore it from your backup. Without it, trust and retire still run: "
     "before swap, replace the CA with new-ca --replace and rerun trust; after swap, finish with retire, then "
@@ -222,7 +224,7 @@ def trusted_bundle(
     return bundle, dropped
 
 
-def check_phase(action: str, rotation: Any, ca_sha256: str, *, notebook_trusts_ca: bool = False) -> str | None:
+def check_phase(action: str, rotation: Any, ca_sha256: str, *, notebooks_trust_ca: bool = False) -> str | None:
     """Enforce trust, then swap, then retire for one CA; return the recorded phase."""
     if rotation is not None and (not isinstance(rotation, dict) or rotation.get("phase") not in PHASES):
         raise ValueError("The recorded certificate rotation is invalid; inspect the lab record.")
@@ -234,8 +236,10 @@ def check_phase(action: str, rotation: Any, ca_sha256: str, *, notebook_trusts_c
         return phase
     if not same_ca:
         raise ValueError(f"Run trust for the current lab CA before {action}.")
-    if action == "swap" and phase == "trusted" and not notebook_trusts_ca:
-        raise ValueError("Rebind the notebook with the trusted bundle, then confirm swap with --notebook-trusts-ca.")
+    if action == "swap" and phase == "trusted" and not notebooks_trust_ca:
+        raise ValueError(
+            f"Rebind both notebooks ({NOTEBOOKS}) with the trusted bundle, then confirm swap with --notebooks-trust-ca."
+        )
     if action == "retire" and phase == "trusted":
         raise ValueError("Swap the server certificates before retiring the previous CA.")
     if action == "retire" and rotation.get("swap_attempted"):
@@ -467,7 +471,7 @@ def _write_bundle(lab: Lab, pem: str) -> Path:
 def _rebind_hint(state: dict[str, Any], path: Path, config: str, when: str = "") -> str:
     fabric = state.get("fabric") if isinstance(state.get("fabric"), dict) else {}
     return (
-        f"Rebind the notebook{when}: uv run python -m scripts.deploy_fabric deploy --config {config} "
+        f"Rebind both notebooks ({NOTEBOOKS}){when}: uv run python -m scripts.deploy_fabric deploy --config {config} "
         f'--workspace-name "{fabric.get("workspace_name", "<workspace>")}" '
         f"--capacity-id {fabric.get('capacity_id', '<capacity-id>')} --ca-bundle .cache\\{path.name} "
         "--polaris-route-verified --confirm --exclusive-lab (add --bucket or --s3-region if you changed them)."
@@ -553,16 +557,16 @@ def trust(  # pylint: disable=too-many-locals
     print(f"Current server certificates valid until {leaf_end:%Y-%m-%d %H:%M} UTC; swap before then.")
     print(f"Earliest CA expiry in the trusted bundle: {bundle_end:%Y-%m-%d %H:%M} UTC; retire and rebind before then.")
     print(_rebind_hint(state, path, config))
-    print("Then run swap with --notebook-trusts-ca.")
+    print("Then run swap with --notebooks-trust-ca.")
 
 
-def swap(lab: Lab, tunnel_port: int, *, notebook_trusts_ca: bool) -> None:  # pylint: disable=too-many-locals
+def swap(lab: Lab, tunnel_port: int, *, notebooks_trust_ca: bool) -> None:  # pylint: disable=too-many-locals
     """Issue new server certificates from the lab CA, write them to Key Vault and verify every client path."""
     ca, ca_key = load_ca(lab)
     with _state_lock(lab):
         state = _read_state(lab)
         rotation = state.get("tls_rotation")
-        phase = check_phase("swap", rotation, fingerprint(ca), notebook_trusts_ca=notebook_trusts_ca)
+        phase = check_phase("swap", rotation, fingerprint(ca), notebooks_trust_ca=notebooks_trust_ca)
         live = _connect(lab, state, tunnel_port)
         if fingerprint(ca) not in {fingerprint(item) for item in parse_bundle(_get(live, BUNDLE_SECRET))}:
             raise ValueError("Key Vault does not trust the lab CA; run trust first.")
@@ -653,7 +657,7 @@ def retire(lab: Lab, tunnel_port: int, config: str = "<lab-config>") -> None:  #
     if kept:
         print(f"Left non-lab CA(s) in the gateway's Root store; remove them by hand if only the lab used them: {kept}.")
     deadline = min((item.not_valid_after_utc for item in others if item.not_valid_after_utc > _now()), default=None)
-    when = f" before {deadline:%Y-%m-%d %H:%M} UTC, when the notebook would refuse the expired CA" if deadline else ""
+    when = f" before {deadline:%Y-%m-%d %H:%M} UTC, when the notebooks would refuse the expired CA" if deadline else ""
     print(_rebind_hint(state, path, config, when))
 
 
@@ -692,9 +696,13 @@ PLANS = {
 
 def _rotate(args: argparse.Namespace, lab: Lab) -> None:
     ca = load_ca(lab)[0] if args.action == "swap" else load_ca_certificate(lab)
-    notebook = getattr(args, "notebook_trusts_ca", False)
+    if getattr(args, "legacy_notebook_flag", False):
+        raise ValueError(
+            f"--notebook-trusts-ca was replaced by --notebooks-trust-ca: rebind both notebooks ({NOTEBOOKS})."
+        )
+    notebook = getattr(args, "notebooks_trust_ca", False)
     expired = getattr(args, "current_expired", False)
-    check_phase(args.action, _read_state(lab).get("tls_rotation"), fingerprint(ca), notebook_trusts_ca=notebook)
+    check_phase(args.action, _read_state(lab).get("tls_rotation"), fingerprint(ca), notebooks_trust_ca=notebook)
     print(PLANS[args.action])
     if expired:
         print("Recovery: the current certificates must already have expired; the servers are not restarted or checked.")
@@ -709,7 +717,7 @@ def _rotate(args: argparse.Namespace, lab: Lab) -> None:
     if args.action == "trust":
         trust(lab, args.vault_tunnel_port, str(args.config), current_expired=expired)
     elif args.action == "swap":
-        swap(lab, args.vault_tunnel_port, notebook_trusts_ca=notebook)
+        swap(lab, args.vault_tunnel_port, notebooks_trust_ca=notebook)
     else:
         retire(lab, args.vault_tunnel_port, str(args.config))
 
@@ -730,7 +738,10 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--exclusive-lab", action="store_true")
         command.add_argument("--vault-tunnel-port", type=int)
         if name == "swap":
-            command.add_argument("--notebook-trusts-ca", action="store_true")
+            command.add_argument("--notebooks-trust-ca", action="store_true")
+            command.add_argument(
+                "--notebook-trusts-ca", dest="legacy_notebook_flag", action="store_true", help=argparse.SUPPRESS
+            )
         if name == "trust":
             command.add_argument("--current-expired", action="store_true")
     try:
