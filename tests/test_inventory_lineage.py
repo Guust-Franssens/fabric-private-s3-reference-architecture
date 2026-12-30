@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from lineage import inventory_lineage as il
+from tests.inventory_models import MODEL_SCHEMAS
 
 FIXTURES = Path(__file__).parent / "fixtures" / "lineage"
 CATALOG_URI = "https://polaris-b1048abd.lab.test:8181/api/catalog"
@@ -28,20 +29,8 @@ WAREHOUSE = "inventory_v2"
 RAW_NAMESPACE = "abfss://00000000-0000-0000-0000-00000000aaaa@onelake.dfs.fabric.microsoft.com"
 RAW_ROOT = "00000000-0000-0000-0000-00000000bbbb/Files/staging"
 RAW_FILES = [f"{RAW_ROOT}/inventory_stock_20260901_000000_00{i}.csv" for i in (1, 2)]
-MODELS = [
-    "br_inventory_stock",
-    "audit_inventory_rejected",
-    "sl_inventory",
-    "gd_agg_inventory_site",
-    "gd_fct_replenishment",
-]
-SCHEMAS = {
-    "br_inventory_stock": "bronze",
-    "audit_inventory_rejected": "silver",
-    "sl_inventory": "silver",
-    "gd_agg_inventory_site": "gold",
-    "gd_fct_replenishment": "gold",
-}
+MODELS = list(MODEL_SCHEMAS)
+SCHEMAS = MODEL_SCHEMAS
 CREDENTIAL_ENV = "DBT_ENV_SECRET_POLARIS_CREDENTIAL"
 
 

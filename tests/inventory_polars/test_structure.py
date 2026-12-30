@@ -4,6 +4,8 @@ import ast
 import json
 import re
 
+from scripts.bind_notebook import PARAMETERS as PARAMETER_NAMES
+
 from .support import NOTEBOOK
 
 PINS = (
@@ -20,21 +22,6 @@ PINS = (
     "deltalake==1.7.0",
     "openlineage-dbt==1.56.0",
     "sqlglot==30.31.0",
-)
-PARAMETER_NAMES = (
-    "RAW_SHORTCUT_PATH",
-    "SNAPSHOT_DATE",
-    "S3_BUCKET",
-    "EXECUTION_ID",
-    "PLATFORM_JOB_ID",
-    "KEY_VAULT_URL",
-    "S3_ENDPOINT",
-    "S3_REGION",
-    "POLARIS_URI",
-    "POLARIS_CATALOG",
-    "POLARIS_SECRET_NAME",
-    "PUBLIC_CA_PEM",
-    "ONELAKE_TIMEOUT_SECONDS",
 )
 CELL_METADATA = {"microsoft": {"language": "python", "language_group": "jupyter_python"}}
 

@@ -20,6 +20,8 @@ import sys
 
 import pytest
 
+from tests.inventory_models import MODEL_SCHEMAS
+
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "dbt"
 FIXTURES = ROOT / "tests" / "fixtures" / "dbt"
@@ -30,13 +32,7 @@ RAW_URI_ROOT = (
     "abfss://11111111-2222-4333-8444-555555555555@onelake.dfs.fabric.microsoft.com"
     "/66666666-7777-4888-8999-000000000000/Files/staging"
 )
-MODELS = {
-    "br_inventory_stock": "bronze",
-    "audit_inventory_rejected": "silver",
-    "sl_inventory": "silver",
-    "gd_agg_inventory_site": "gold",
-    "gd_fct_replenishment": "gold",
-}
+MODELS = MODEL_SCHEMAS
 TESTS = {
     "complete_inventory",
     "fixture_totals",
