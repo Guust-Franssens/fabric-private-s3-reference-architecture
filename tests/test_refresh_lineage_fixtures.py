@@ -39,6 +39,9 @@ def published_run(engine: str) -> dict[str, dict]:
         source["loader"] = "/tmp/loader"
         source["config"]["x_noise"] = True
     manifest["parent_map"]["macro.inventory.x"] = []
+    # A graph edge to a node the fixtures do not keep (a semantic model built on a gold table) must be dropped.
+    manifest["child_map"]["model.inventory.gd_agg_inventory_site"].append("semantic_model.inventory.x")
+    manifest["parent_map"]["semantic_model.inventory.x"] = ["model.inventory.gd_agg_inventory_site"]
     run_results["args"] = {"which": "build", "profiles_dir": "/tmp/dbt-profiles"}
     for result in run_results["results"]:
         result["compiled_code"] = "select 1"
@@ -105,6 +108,12 @@ def _seed(run):
     )
 
 
+def _exposure(run):
+    run["manifest.json"]["exposures"] = {
+        "exposure.inventory.dashboard": {"name": "dashboard", "depends_on": {"nodes": ["model.inventory.sl_inventory"]}}
+    }
+
+
 def _second_lakehouse(run):
     other = f"abfss://{RUN_WORKSPACE}@{RUN_HOST}/{RUN_EXECUTION}/Files/x.csv"
     _first(run["manifest.json"]["nodes"], "model")["compiled_code"] += f" -- {other}"
@@ -122,6 +131,7 @@ def _other_invocation(run):
         (_address, "10.20.30.40"),
         (_temp_path, "/tmp/"),
         (_seed, "no seed node"),
+        (_exposure, "no exposure"),
         (_second_lakehouse, "more than one lakehouse"),
         (_other_invocation, "same dbt invocation"),
     ],

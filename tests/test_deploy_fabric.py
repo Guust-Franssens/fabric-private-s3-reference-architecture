@@ -4393,17 +4393,24 @@ OBSERVED_PUBLISHED_LIBRARIES = [
 ]
 
 
-@pytest.mark.parametrize("published", ["observed", "dbt-core range"])
+@pytest.mark.parametrize(
+    ("published", "dbt_core"),
+    [("observed", {}), ("dbt-core range", {"name": "dbt-core>"}), ("custom dbt-core", {"libraryType": "Custom"})],
+)
 def test_published_libraries_are_read_in_the_shape_fabric_reports(
-    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget], fabric_service: _FabricService, published: str
+    fabric_inputs: tuple[deploy_lab.Lab, deploy_fabric.FabricTarget],
+    fabric_service: _FabricService,
+    published: str,
+    dbt_core: dict[str, str],
 ) -> None:
-    """Fabric's split names (pyarrow> with 19,<26) verify; a published range never satisfies an exact pin."""
+    """Fabric's split names (pyarrow> with 19,<26) verify; a published range or a non-External library (an uploaded
+    custom wheel) never satisfies a pin."""
     lab, target = fabric_inputs
     deploy_fabric.deploy(lab, target)
     _as_v22_deployment(lab, fabric_service)
     spark_updates = _updates(fabric_service)
     fabric_service.libraries = [
-        {**library, "name": "dbt-core>"} if published != "observed" and library["name"] == "dbt-core" else library
+        {**library, **dbt_core} if library["name"] == "dbt-core" else library
         for library in OBSERVED_PUBLISHED_LIBRARIES
     ]
     if published == "observed":

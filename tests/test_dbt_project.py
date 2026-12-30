@@ -2,11 +2,14 @@
 
 The toolchain tests skip when dbt-core, dbt-spark, dbt-polars, pyspark or the SQLite PyIceberg catalog is missing,
 unless INVENTORY_REQUIRE_TOOLCHAIN=1 makes a missing package a failure (the CI toolchain job sets it). dbt-spark
-cannot build without a Spark runtime, so the Spark side is checked on the parsed manifest only.
+cannot build without a Spark runtime, so the Spark side is checked on the compiled manifest only (dbt compile
+renders the SQL without opening a session).
 """
 
 from __future__ import annotations
 
+import ast
+from collections import Counter
 import contextlib
 import csv
 import hashlib
@@ -14,12 +17,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 import pytest
 
+from scripts import refresh_lineage_fixtures as refresh
 from tests.inventory_models import MODEL_SCHEMAS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +51,8 @@ TESTS = {
 }
 TOOLCHAIN = ("dbt.cli.main", "dbt.adapters.spark", "dbt.adapters.polars", "pyspark", "pyiceberg.catalog.sql")
 QUANTITIES = ("on_hand_units", "daily_demand_units", "lead_time_days", "safety_stock_units", "target_stock_units")
+# A run timestamp rendered into compiled SQL: timestamp '...' on Spark, cast('...' as timestamptz) on Polars.
+RUN_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\+00:00|Z)?")
 
 
 def _missing(module: str) -> bool:
@@ -134,6 +141,7 @@ def run_dbt(command: str, profiles: Path, work: Path, variables: dict, project: 
             "-c",
             "from dbt.cli.main import cli; cli()",
             command,
+            *(["--no-populate-cache"] if command == "compile" else []),
             "--project-dir",
             str(project),
             "--profiles-dir",
@@ -237,11 +245,11 @@ def table_rows(project: Path, schema: str, name: str) -> list[dict]:
 
 @pytest.fixture(scope="session")
 def spark_manifests(toolchain, tmp_path_factory) -> dict:  # pylint: disable=redefined-outer-name,unused-argument
-    """Parsed dbt-spark manifests keyed by snapshot date."""
+    """Compiled dbt-spark manifests keyed by snapshot date (compile renders SQL without opening a Spark session)."""
     work = tmp_path_factory.mktemp("spark")
     profiles = spark_profile(work / "profiles")
     return {
-        date: run_dbt("parse", profiles, work / date, dbt_vars("spark", date)) for date in (FIXTURE_DATE, OTHER_DATE)
+        date: run_dbt("compile", profiles, work / date, dbt_vars("spark", date)) for date in (FIXTURE_DATE, OTHER_DATE)
     }
 
 
@@ -417,10 +425,26 @@ def lineage_shape(manifest: dict) -> dict:
     return nodes | sources
 
 
+def compiled_sql(manifest: dict, mapping: dict[str, str]) -> dict:
+    """Each node's compiled SQL (column lineage is parsed from it), with run-specific values made comparable.
+
+    The mapping is the refresh script's own placeholder mapping; the run timestamps rendered into the SQL
+    (run_started_at, now()) differ on every run and are masked on both sides.
+    """
+    compiled = {}
+    for unique_id, node in manifest["nodes"].items():
+        text = node.get("compiled_code")
+        assert text, f"{unique_id} has no compiled SQL; the manifest must come from compile or build"
+        for value in sorted(mapping, key=len, reverse=True):
+            text = text.replace(value, mapping[value])
+        compiled[unique_id] = RUN_TIMESTAMP.sub("<timestamp>", text)
+    return compiled
+
+
 @pytest.mark.toolchain
 @pytest.mark.parametrize("engine", ["spark", "polars"])
 def test_lineage_fixtures_describe_this_project(engine: str, spark_manifests, polars_builds) -> None:  # pylint: disable=redefined-outer-name
-    """tests/fixtures/lineage must describe this project; after a model, test or column change, refresh them.
+    """tests/fixtures/lineage must describe this project; after a model, macro, test or column change, refresh them.
 
     Refresh from one lab run per engine: python -m scripts.refresh_lineage_fixtures <engine> <artifacts-dir>.
     """
@@ -429,5 +453,57 @@ def test_lineage_fixtures_describe_this_project(engine: str, spark_manifests, po
     fixture = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     run_results = json.loads((folder / "run_results.json").read_text(encoding="utf-8"))
     assert lineage_shape(fixture) == lineage_shape(fresh)
+    mapping = refresh.placeholders(node["compiled_code"] for node in fresh["nodes"].values())
+    assert compiled_sql(fixture, {}) == compiled_sql(fresh, mapping)
     executed = {unique_id for unique_id, node in fresh["nodes"].items() if node["resource_type"] in ("model", "test")}
     assert {result["unique_id"] for result in run_results["results"]} == executed
+
+
+def notebook_cells(name: str) -> dict[str, str]:
+    """A committed notebook's code cells by id."""
+    notebook = json.loads((ROOT / "fabric" / "notebooks" / name).read_text(encoding="utf-8"))
+    return {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"}
+
+
+def notebook_function(source: str, name: str, namespace: dict):
+    """One top-level function of a notebook cell, defined as written in the given namespace."""
+    (function,) = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == name]
+    exec(compile(ast.Module([function], []), name, "exec"), namespace)  # pylint: disable=exec-used
+    return namespace[name]
+
+
+def notebook_constant(source: str, name: str):
+    """One literal top-level assignment of a notebook cell."""
+    (value,) = [
+        node.value
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        and [target.id for target in node.targets if isinstance(target, ast.Name)] == [name]
+    ]
+    return ast.literal_eval(value)
+
+
+@pytest.mark.toolchain
+@pytest.mark.parametrize("date", [FIXTURE_DATE, OTHER_DATE])
+def test_polars_notebook_accepts_exactly_this_projects_build(date: str, polars_builds) -> None:  # pylint: disable=redefined-outer-name
+    """The notebook's EXPECTED_NODES must match the nodes a clean build of this project reports, on both dates.
+
+    The Spark notebook keeps no node-count expectation (it accepts dbt's own success), so only Polars is tied here.
+    """
+    cells = notebook_cells("inventory_nb_000_medallion_polars.ipynb")
+    namespace = {
+        "Counter": Counter,
+        "EXPECTED_NODES": notebook_constant(cells["contracts"], "EXPECTED_NODES"),
+        "FIXTURE_DATE": notebook_constant(cells["contracts"], "FIXTURE_DATE"),
+        "SNAPSHOT_DATE": date,
+    }
+    assert namespace["FIXTURE_DATE"] == FIXTURE_DATE
+    build_succeeded = notebook_function(cells["dbt-tools"], "build_succeeded", namespace)
+    manifest = polars_builds[date]["manifest"]
+    nodes = [
+        {"resource_type": manifest["nodes"][result["unique_id"]]["resource_type"], "status": result["status"]}
+        for result in manifest["_run_results"]["results"]
+    ]
+    assert build_succeeded({"success": True, "nodes": nodes}), Counter(
+        (node["resource_type"], node["status"]) for node in nodes
+    )

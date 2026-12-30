@@ -68,9 +68,12 @@ MUTATIONS = {
     "env-clear": ("dbt-tools", "os.environ.pop(name, None)", "pass"),
     "secret-scan": (
         "secret-tools",
-        "if any(secret in text for secret in secret_forms()) or JWT.search(text) or BEARER.search(text):",
+        "if any(secret in text for secret in secret_forms()) or any(shape.search(text) for shape in shapes):",
         "if False:",
     ),
+    "secret-signed-query": ("secret-tools", "shapes = (JWT, BEARER, SIGNED_QUERY)", "shapes = (JWT, BEARER)"),
+    "signed-query-mask": ("secret-tools", r"""(?!\*\*\*(?:[&\s\"']|$))""", ""),
+    "signed-query-separator": ("secret-tools", 'r"(?i)([?&](?:', 'r"(?i)((?:'),
     "secret-escaped": ("secret-tools", "(secret, json.dumps(secret)[1:-1])", "(secret,)"),
     "planner": ("dbt-tools", '"POLARS_ICEBERG_PLANNER",', '"POLARS_ICEBERG_PLANNER_UNUSED",'),
     "sanitize": ("secret-tools", 'text = text.replace(secret, "***")', "text = text"),
@@ -111,6 +114,17 @@ MUTATIONS = {
     "bearer-setup": ("setup", "remember_token(open_catalog())", "open_catalog()"),
     "bearer-verify": ("verify", "remember_token(verification_catalog)", "None"),
     "other-date-tests": ("dbt-tools", 'expected[("test", "pass")] -= 1', "pass"),
+    "ls-one-entry": ("dbt-tools", "entries[0] if len(entries) == 1 else None", "entries[0] if entries else None"),
+    "ls-name": ("dbt-tools", "entry is None or entry.name != name or", "entry is None or"),
+    "ls-is-dir": ("dbt-tools", "entry.isDir or not entry.isFile:", "not entry.isFile:"),
+    "ls-is-file": ("dbt-tools", "entry.isDir or not entry.isFile:", "entry.isDir:"),
+    "ls-size-min": (
+        "dbt-tools",
+        "if not 0 < entry.size <= MAX_FILE_BYTES:",
+        "if not 0 <= entry.size <= MAX_FILE_BYTES:",
+    ),
+    "ls-size-max": ("dbt-tools", "if not 0 < entry.size <= MAX_FILE_BYTES:", "if not 0 < entry.size:"),
+    "copy-size": ("dbt-tools", "if len(data) != entry.size:", "if False:"),
     "credential-length": ("tls-credentials", r"[\x21-\x39\x3b-\x7e]{8,256}", r"[\x21-\x39\x3b-\x7e]{1,256}"),
     "remember-length": ("secret-tools", "len(value) >= MIN_SECRET_LENGTH", "len(value) >= 6"),
     "payload-directory": (
@@ -273,9 +287,13 @@ class FakeFs:
         self.files: dict[str, bytes] = {}
         self.dirs: set[str] = set()
         self.puts: list[tuple[str, bool]] = []
+        # path -> the entries ls returns instead of the real ones, to inject a malformed listing.
+        self.listings: dict[str, list] = {}
 
     def ls(self, path: str) -> list:
         """Like a Python notebook: a file lists itself, but the S3 shortcut folder lists only itself, as a file."""
+        if path in self.listings:
+            return self.listings[path]
         if path in self.files:
             return [self._info(path)]
         folder = path.rstrip("/")
@@ -382,9 +400,12 @@ class FakeDbt:
         if self.mode not in ("no-artifacts", "test-fail"):
             self.harness.publish_tables(synthetic_tables(identity))
         failing = self.mode in ("test-fail", "no-artifacts")
-        # Like the real project: dbt disables the fixture_totals test on every date except the fixture date.
-        tests = 8 if variables["snapshot_date"] == "2026-09-01" else 7
-        results = [self.node(f"model_{index}", "model", "success") for index in range(5)]
+        # The notebook's own expectation, so the fake cannot drift from it: dbt disables the fixture_totals test on
+        # every date except the fixture date (tests/test_dbt_project.py ties EXPECTED_NODES to the real project).
+        expected = self.harness.namespace["EXPECTED_NODES"]
+        models = expected[("model", "success")]
+        tests = expected[("test", "pass")] - int(variables["snapshot_date"] != self.harness.namespace["FIXTURE_DATE"])
+        results = [self.node(f"model_{index}", "model", "success") for index in range(models)]
         results += [self.node(f"test_{index}", "test", "pass") for index in range(tests - int(failing))]
         results += [self.node("test_failing", "test", "fail", "Got 3 results")] if failing else []
         exception = RuntimeError("compilation failed") if self.mode == "no-artifacts" else None
