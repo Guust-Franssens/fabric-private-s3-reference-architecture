@@ -15,3 +15,8 @@ def _fake_dpapi(monkeypatch: pytest.MonkeyPatch) -> None:
         return data[len(b"fake-dpapi:") :][::-1]
 
     monkeypatch.setattr(local_secrets, "_unprotect", unprotect)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register the marker of the tests that need the pinned dbt toolchain (run by the CI toolchain job)."""
+    config.addinivalue_line("markers", "toolchain: needs dbt-core, dbt-spark, dbt-polars and pyspark")

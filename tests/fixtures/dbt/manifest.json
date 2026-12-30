@@ -1,0 +1,47 @@
+{
+  "snapshot_date": "2026-09-01",
+  "source_sha256": "f3a59274c8c3b4616671919b57cd88bf7574993c1aece526121c8afd9003c1aa",
+  "columns": [
+    "snapshot_date_id",
+    "snapshot_date",
+    "site_id",
+    "product_id",
+    "on_hand_units",
+    "daily_demand_units",
+    "lead_time_days",
+    "safety_stock_units",
+    "target_stock_units",
+    "site_name",
+    "region_name",
+    "sku_code",
+    "product_name",
+    "family_name",
+    "unit_name"
+  ],
+  "valid_pairs": 144,
+  "raw_rows": 146,
+  "exact_duplicate_rows": 1,
+  "malformed_quantity_rows": 1,
+  "files": [
+    {
+      "name": "inventory_stock_20260901_000000_001.csv",
+      "rows": 73,
+      "site_ids": [
+        1,
+        2,
+        3
+      ],
+      "sha256": "1ff653a2a3bc50c3fbd962c18f04be6f22e47addd6a75b83bd50c8da864442ec"
+    },
+    {
+      "name": "inventory_stock_20260901_000000_002.csv",
+      "rows": 73,
+      "site_ids": [
+        4,
+        5,
+        6
+      ],
+      "sha256": "662873e8aaf163ded096d136eb5fb421d30d72d1e1350062acf18a4ec7f2323c"
+    }
+  ]
+}
