@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 from types import SimpleNamespace
 from uuid import uuid4
@@ -19,18 +20,50 @@ import pyarrow as pa
 import pytest
 import requests
 
-from .support import NOTEBOOK, Frame, execute
+from .support import NOTEBOOK, Frame, cells, execute
 
 
 def test_notebook_template_shape() -> None:
     """The local template retains separate lines, stable IDs and no captured output."""
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     assert len({cell["id"] for cell in notebook["cells"]}) == len(notebook["cells"])
+    magic = {}
     for cell in notebook["cells"]:
         assert all(line.endswith("\n") for line in cell["source"][:-1]), cell["id"]
         if cell["cell_type"] == "code":
             assert cell["outputs"] == [] and cell["execution_count"] is None
-            ast.parse("".join(cell["source"]), filename=cell["id"])
+            source = "".join(cell["source"])
+            if source.startswith("%%"):
+                magic[cell["id"]] = (source.split("\n", 1), cell["metadata"])
+            else:
+                assert "%pip" not in source and not re.search(r"^\s*[%!]", source, re.MULTILINE), cell["id"]
+                ast.parse(source, filename=cell["id"])
+    # Exactly the binder's magic-cell contract: one leading %%configure JSON cell and one Scala %%spark cell.
+    assert notebook["cells"][0]["id"] == "configure" and set(magic) == {"configure", "jvm-trust"}
+    (line, body), _ = magic["configure"]
+    options = "-Djavax.net.ssl.trustStore=inventory-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit"
+    # The kernel inherits the driver container's environment; dbt needs protobuf's pure-Python implementation there.
+    assert line == "%%configure" and json.loads(body) == {
+        "conf": {
+            "spark.driver.defaultJavaOptions": options,
+            "spark.executor.defaultJavaOptions": options,
+            "spark.yarn.appMasterEnv.PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python",
+        }
+    }
+    (line, _), metadata = magic["jvm-trust"]
+    assert line == "%%spark"
+    assert metadata["microsoft"] == {"language": "scala", "language_group": "synapse_pyspark"}
+    parameters = next(cell for cell in notebook["cells"] if cell["id"] == "parameters")
+    assert parameters["metadata"]["tags"] == ["parameters"]
+    defaults = {}
+    exec("".join(parameters["source"]), defaults)  # pylint: disable=exec-used
+    assert "OUTPUT_PREFIX" not in defaults and defaults["ONELAKE_TIMEOUT_SECONDS"] == "600"
+    # scripts/sync_dbt_payload.py fills these two names; the deploy gate checks they match dbt/ and lineage/.
+    payload = {}
+    exec(cells()["dbt-project"], payload)  # pylint: disable=exec-used
+    payload.pop("__builtins__")
+    assert set(payload) == {"DBT_PROJECT_ZIP_B64", "DBT_PROJECT_SHA256"}
+    assert all(isinstance(value, str) and value for value in payload.values())
 
 
 @pytest.mark.parametrize(
@@ -42,56 +75,11 @@ def test_execution_identity_is_explicit(helpers: dict, value: object) -> None:
         helpers["canonical_uuid"](value)
 
 
-@pytest.mark.parametrize(
-    "prefix",
-    [
-        None,
-        False,
-        "/",
-        " ",
-        "staging",
-        "bronze",
-        "outputs",
-        "inputs/raw",
-        "outputs/replenishment",
-        "outputs/replenishment/medallion",
-        "outputs/replenishment/medallion/",
-        "outputs/replenishment/medallion/runs",
-        "outputs/replenishment/medallion/../inputs",
-        "outputs/replenishment/medallion/%2e%2e",
-        "outputs\\replenishment\\medallion",
-        "outputs/replenishment/medallion?x",
-        "/outputs/replenishment/medallion",
-        "outputs/",
-        "/outputs",
-        "outputs/runs",
-        "outputs/takes/friendly-name",
-        "outputs/bronze",
-        "outputs/../inputs",
-        "outputs%2Fbronze",
-        "outputs?x",
-    ],
-)
-def test_output_namespace_never_escapes(helpers: dict, prefix: object) -> None:
-    """Only the exactly empty prefix can select the fixed bucket-root output layers."""
-    with pytest.raises(ValueError):
-        helpers["output_path"]("inventory-test-store", prefix, str(uuid4()))
-
-
-def test_execution_id_never_changes_stable_output_path(helpers: dict) -> None:
-    """Different caller UUIDs correlate commits, never allocate runs or friendly storage folders."""
-    assert helpers["OUTPUT_PREFIX"] == ""
-    for _ in range(3):
-        assert helpers["output_path"]("inventory-test-store", "", str(uuid4())) == "s3://inventory-test-store"
-    with pytest.raises(ValueError):
-        helpers["output_path"]("inventory-test-store", "", "")
-
-
 @pytest.mark.parametrize("bucket", ["", "ab", "UPPERCASE", "a.b.c", "s3://bucket", "bucket/path", "xn--invalid"])
 def test_bucket_is_not_a_uri(helpers: dict, bucket: str) -> None:
     """Ambiguous authorities fail before storage access."""
     with pytest.raises(ValueError):
-        helpers["output_path"](bucket, "", str(uuid4()))
+        helpers["bucket_name"](bucket)
 
 
 @pytest.mark.parametrize(
@@ -144,12 +132,16 @@ def test_source_is_exact_flat_staging_with_guids(helpers: dict) -> None:
 
 
 def test_setup_uses_attached_lakehouse_and_generates_execution_id(make_run) -> None:
-    """Runtime bindings and a fresh execution ID never change the stable bucket path or Iceberg root."""
+    """A fresh execution ID keys the outputs by engine; the Iceberg root never depends on it."""
     namespace = make_run()
     namespace["EXECUTION_ID"] = ""
     execute(namespace, "setup")
-    assert namespace["canonical_uuid"](namespace["EXECUTION_ID"])
-    assert namespace["run_uri"] == "s3://inventory-test-store"
+    execution_id = namespace["canonical_uuid"](namespace["EXECUTION_ID"])
+    root = f"abfss://{namespace['WORKSPACE_ID']}@onelake.dfs.fabric.microsoft.com/{namespace['LAKEHOUSE_ID']}"
+    assert namespace["exports"] == {
+        "dbt": f"{root}/Files/exports/dbt/spark/{execution_id}",
+        "lineage": f"{root}/Files/exports/openlineage/spark/{execution_id}.json",
+    }
     assert namespace["iceberg_root"] == "s3://inventory-test-store/iceberg"
     namespace["notebookutils"].runtime.context["defaultLakehouseId"] = None
     with pytest.raises(ValueError, match="Attach"):
@@ -289,6 +281,8 @@ def test_bad_s3_endpoint_settings_are_refused(helpers: dict, endpoint: object, r
         {"scope": None},
         {"extra": "x"},
         {"client_id": "local:client"},
+        {"client_id": "short"},
+        {"client_secret": "SECRET7"},
         {"client_secret": "SECRET:SENTINEL"},
         {"client_secret": "SECRET SENTINEL"},
         {"client_secret": ""},
@@ -399,7 +393,7 @@ def test_s3_file_io_uses_supplied_ca(helpers: dict, scratch: Path) -> None:
 
 def test_table_locations_use_separate_iceberg_prefix(helpers: dict) -> None:
     """Five fixed identifiers map to s3://bucket/iceberg/<namespace>/<table>; nothing else is an identifier."""
-    root = helpers["output_path"]("inventory-test-store", "", str(uuid4())) + "/" + helpers["ICEBERG_PREFIX"]
+    root = "s3://" + helpers["bucket_name"]("inventory-test-store") + "/" + helpers["ICEBERG_PREFIX"]
     assert {name: helpers["table_location"](root, name) for name in helpers["STAGES"]} == {
         name: f"s3://inventory-test-store/iceberg/{name}" for name in helpers["STAGES"]
     }
@@ -505,34 +499,4 @@ def test_null_readback_is_not_valid(helpers: dict) -> None:
     }
     table = pa.Table.from_pylist([values], schema=required)
     with pytest.raises(ValueError, match="nullability"):
-        helpers["verify_readback"](table, table, "silver/sl_inventory")
-
-
-def test_excessive_listing_is_unassessable(make_run) -> None:
-    """Never replace an over-large catalog listing with a misleading 'no tables' label."""
-    namespace = make_run()
-    catalog = namespace["local_catalog"]
-    catalog.create_namespace("bronze")
-    catalog.list_tables = lambda namespace_name: [(namespace_name, f"orphan_{index}") for index in range(101)]
-    with pytest.raises(ValueError, match="listing exceeds"):
-        execute(namespace, "raw")
-    assert not namespace["exits"] and not [call for call in namespace["calls"] if call[0] == "write"]
-
-
-@pytest.mark.parametrize("bad_quantity", [1.5, "1", True, None])
-def test_collection_does_not_silently_coerce_quantities(make_run, bad_quantity: object) -> None:
-    """Arrow's explicit schema must not round a float or coerce a changed Spark value type."""
-    namespace = make_run()
-    required = namespace["SILVER_SCHEMA"]
-    values = {
-        field.name: "label"
-        if pa.types.is_string(field.type)
-        else datetime(2026, 9, 1).date()
-        if pa.types.is_date(field.type)
-        else 1
-        for field in required
-    }
-    values["on_hand_units"] = bad_quantity
-    with pytest.raises(ValueError, match="no Arrow coercion"):
-        namespace["persist_stage"]("silver/sl_inventory", Frame([values], required.names))
-    assert not [call for call in namespace["calls"] if call[0] == "write"]
+        helpers["verify_table"]("silver/sl_inventory", table, {})

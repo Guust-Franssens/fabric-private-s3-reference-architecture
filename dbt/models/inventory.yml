@@ -1,0 +1,44 @@
+version: 2
+
+# Spark reads the global temp views global_temp.stock_00N that the notebook registers (no database in Spark).
+# dbt-polars reads the files through its local `exports` catalog; it takes only `location` from `external`, and
+# file_format/read_options from `config`. Both engines derive the file names from var('snapshot_date').
+sources:
+  - name: stock
+    database: "{{ 'exports' if target.type == 'polars' else none }}"
+    schema: "{{ 'staging' if target.type == 'polars' else 'global_temp' }}"
+    config:
+      file_format: "{{ 'csv' if target.type == 'polars' else none }}"
+      read_options: "{{ {'infer_schema': false, 'empty_string_is_null': false} if target.type == 'polars' else none }}"
+    tables:
+      - name: stock_001
+        external:
+          location: "inventory_stock_{{ var('snapshot_date') | replace('-', '') }}_000000_001.csv"
+      - name: stock_002
+        external:
+          location: "inventory_stock_{{ var('snapshot_date') | replace('-', '') }}_000000_002.csv"
+
+models:
+  - name: br_inventory_stock
+    columns:
+      - name: _source_file
+        data_tests: [not_null]
+  - name: audit_inventory_rejected
+    columns:
+      - name: rejection_reason
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['invalid_key', 'invalid_snapshot', 'missing_label', 'invalid_quantity']
+  - name: sl_inventory
+    columns:
+      - name: on_hand_units
+        data_tests: [not_null]
+  - name: gd_agg_inventory_site
+    columns:
+      - name: site_id
+        data_tests: [unique, not_null]
+  - name: gd_fct_replenishment
+    columns:
+      - name: suggested_units
+        data_tests: [not_null]

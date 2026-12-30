@@ -1,0 +1,248 @@
+{
+ "metadata": {
+  "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json",
+  "dbt_version": "1.12.8",
+  "generated_at": "2026-12-30T13:35:47.481415Z",
+  "invocation_id": "e551f496-d8fb-4672-b4b1-d236a3fd062f"
+ },
+ "results": [
+  {
+   "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:33:39.996506Z",
+     "completed_at": "2026-12-30T13:33:48.011971Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 8.030491590499878,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": "OK",
+   "failures": null,
+   "unique_id": "model.inventory.br_inventory_stock"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:33:48.027045Z",
+     "completed_at": "2026-12-30T13:34:09.338682Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 21.323514223098755,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_br_inventory_stock__source_file.1ce2d475ae"
+  },
+  {
+   "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:34:09.346043Z",
+     "completed_at": "2026-12-30T13:34:16.571307Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 7.230132341384888,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": "OK",
+   "failures": null,
+   "unique_id": "model.inventory.audit_inventory_rejected"
+  },
+  {
+   "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:34:16.583325Z",
+     "completed_at": "2026-12-30T13:34:21.817552Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 5.244665622711182,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": "OK",
+   "failures": null,
+   "unique_id": "model.inventory.sl_inventory"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:34:21.836000Z",
+     "completed_at": "2026-12-30T13:34:37.746125Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 15.925617694854736,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.accepted_values_audit_inventory_rejected_rejection_reason__invalid_key__invalid_snapshot__missing_label__invalid_quantity.f96af53c23"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:34:37.755682Z",
+     "completed_at": "2026-12-30T13:35:01.804742Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 24.056614637374878,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.complete_inventory"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:01.821926Z",
+     "completed_at": "2026-12-30T13:35:03.258443Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.451293706893921,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_sl_inventory_on_hand_units.39d5275b59"
+  },
+  {
+   "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:03.267203Z",
+     "completed_at": "2026-12-30T13:35:08.150685Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 4.88998818397522,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": "OK",
+   "failures": null,
+   "unique_id": "model.inventory.gd_agg_inventory_site"
+  },
+  {
+   "status": "success",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:08.160237Z",
+     "completed_at": "2026-12-30T13:35:12.233511Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 4.08022141456604,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": "OK",
+   "failures": null,
+   "unique_id": "model.inventory.gd_fct_replenishment"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:12.243536Z",
+     "completed_at": "2026-12-30T13:35:27.794571Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 15.559464931488037,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_gd_agg_inventory_site_site_id.0e60123fc8"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:27.808353Z",
+     "completed_at": "2026-12-30T13:35:29.344457Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.5487017631530762,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.unique_gd_agg_inventory_site_site_id.7af81e1b0f"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:29.356552Z",
+     "completed_at": "2026-12-30T13:35:46.386619Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 17.03906512260437,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.fixture_totals"
+  },
+  {
+   "status": "pass",
+   "timing": [
+    {
+     "name": "execute",
+     "started_at": "2026-12-30T13:35:46.398525Z",
+     "completed_at": "2026-12-30T13:35:47.473591Z"
+    }
+   ],
+   "thread_id": "Thread-8 (worker)",
+   "execution_time": 1.0846099853515625,
+   "adapter_response": {
+    "_message": "OK"
+   },
+   "message": null,
+   "failures": 0,
+   "unique_id": "test.inventory.not_null_gd_fct_replenishment_suggested_units.844a2be050"
+  }
+ ],
+ "elapsed_time": 129.11685156822205,
+ "args": {
+  "which": "build"
+ }
+}

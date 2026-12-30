@@ -16,6 +16,8 @@ and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.2 
 - **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
   same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
 
+V2.3 keeps these paths and adds a second notebook; see [one dbt project, two engines](#v23-one-dbt-project-two-engines).
+
 V1 ran, reset and replayed in the dedicated two-VM Azure lab. Its five Delta tables were independently read through
 gateway-backed schema shortcuts after each run.
 
@@ -66,6 +68,85 @@ after rollback, even though OneLake could read the restored Iceberg files direct
 Storage setup owns IAM, not the Polaris service. Only the gateway reader can read staging among the three
 application users. The reset identity can inspect versioning and list Iceberg paths, not delete files.
 Polaris uses a regular IAM user restricted to `iceberg/` for STS and catalog-managed file operations.
+
+## V2.3: one dbt project, two engines
+
+V2.3 replaces the notebook's Spark SQL transformations and PyIceberg writer with one [dbt](https://docs.getdbt.com/)
+project in `dbt/`: five models and eight data tests. Two notebooks run the same project, commit through the same
+Polaris catalog and use the same private network routes:
+
+| | Spark notebook | Polars notebook |
+| --- | --- | --- |
+| Fabric item | `inventory_nb_000_medallion` (the v2.2 item) | `inventory_nb_000_medallion_polars` |
+| Runtime | Fabric Spark with the `inventory_env_medallion` Environment | Fabric Python notebook (`python3.12`), no Spark session or Environment |
+| dbt adapter | [dbt-spark](https://pypi.org/project/dbt-spark/) 1.11.1, `method: session` | [dbt-polars](https://pypi.org/project/dbt-polars/) 0.7.0 with PyIceberg's REST catalog |
+| Tables | the v2.2 names in `bronze`, `silver` and `gold` | the same names with a `_polars` suffix, in the same schemas |
+
+Both engines produce the same results on the first build and on every rebuild: 146 Bronze rows, one rejected row,
+144 Silver rows, six site summaries and seven proposals totalling 373 units.
+
+**Choosing an engine.** dbt-spark is the established adapter, with a larger community and a longer track record,
+and Spark scales to very large data. dbt-polars runs in a single Python process: in the lab it ran in a 2-vCore
+Python notebook without a Spark session. It suits small data, cost-sensitive runs and pure-Python or on-premises
+deployments. It is a young adapter (0.7.0).
+
+**Differences you can see:**
+
+- The Spark tables keep v2.2's 77 required (NOT NULL) Iceberg fields through a guard in the models. dbt-polars
+  0.7.0 writes every field as optional. The same data tests reject invalid rows on both engines.
+- Spark reads the raw CSVs through the `Files/staging` shortcut into temporary views. The Python notebook first
+  copies them to a local temporary folder. Both record the same `_source_file` value: the file's OneLake URI.
+- Every run rebuilds all five tables of its engine in place. A Spark rebuild is one Iceberg replace commit: a new
+  snapshot, with the same table UUID and location. Reset is a separate, table-scoped step that never drops a shared
+  schema.
+
+**protobuf on Fabric Spark Runtime 2.0.** dbt-core 1.12 needs protobuf 6, which the Environment installs with pip.
+The runtime's own protobuf 5.29 (from conda) leaves its version-specific native module
+`google/_upb/_message.cpython-313-x86_64-linux-gnu.so` in place, and Python loads it in preference to the new wheel's
+`_message.abi3.so`. protobuf 6's Python code then cannot parse any dbt event. dbt-common reports that failure as
+another event, which fails the same way, so the kernel recurses until the driver node runs out of memory. In the lab
+the job failed with a dead Spark session after about three minutes and no Python traceback. Fabric imports protobuf
+before the first notebook cell runs, so an environment variable set in a cell comes too late. The Spark notebook's
+`%%configure` therefore sets `spark.yarn.appMasterEnv.PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`, and the kernel
+starts with protobuf's pure-Python implementation. The setup cell parses one dbt event before any other work and
+stops with this explanation if protobuf still cannot. The Python notebook does not have this conflict.
+
+**Lineage.** Each run publishes dbt's own artifacts and OpenLineage run events to the attached Lakehouse:
+
+```text
+Files/exports/dbt/<engine>/<execution-id>/        manifest.json, run_results.json, catalog.json (best effort)
+Files/exports/openlineage/<engine>/<execution-id>.json
+```
+
+`manifest.json` already contains the full graph, from the two source files to the Gold tables, and data catalogs
+with a dbt connector can read it directly. However, dbt names datasets in its own terms: the Spark project reads
+the raw files as temporary views, and the Polars project names them after a local catalog. The
+[OpenLineage](https://openlineage.io/) events name every dataset by where it lives, so both engines, and lineage
+from other tools, join on the same nodes:
+
+| Dataset | Namespace | Name |
+| --- | --- | --- |
+| Iceberg table | the Polaris REST URL, `https://<polaris-fqdn>:8181/api/catalog` | `inventory_v2.<schema>.<table>` |
+| Raw CSV file | `abfss://<workspace-id>@<onelake-host>`, where the host is the runtime's OneLake endpoint (`onelake.dfs.fabric.microsoft.com` in the lab) | `<lakehouse-id>/Files/staging/<file>` |
+
+Each engine's jobs use their own namespace (`fabric-inventory-spark` and `fabric-inventory-polars`), and the Polars
+tables carry their `_polars` suffix, so the two graphs meet only at the shared raw files.
+
+The events come from `openlineage-dbt` 1.56.0, which converts the dbt artifacts. It names Spark datasets after a
+server address (`thrift`, `odbc` or `http` connections), rejects `method: session` and cannot name dbt-polars
+`local` sources. `lineage/inventory_lineage.py` subclasses its converter to supply both names; it does not patch the
+installed package. Column-level lineage, which openlineage-dbt derives by parsing the compiled SQL, is kept where it
+can be verified (in the lab artifacts: `sl_inventory` and both Gold tables). The module maps every column's origin
+to one of the event's input datasets, omits a column whose origin it cannot resolve (for example a CTE behind
+`select *`) and drops the whole facet if any origin is still not an input of the event.
+
+**Credentials.** Both notebooks read the Polaris client ID and secret from Key Vault. In the lab, Fabric kept its
+own `spark.redaction.regex` despite `%%configure`, and Spark records a session's modified settings with every SQL
+execution. The Spark notebook therefore exchanges the secret for a short-lived OAuth token, loads the Polaris catalog
+with it without running SQL, removes the token from the session configuration before any SQL runs and sets
+`spark.sql.redaction.options.regex` as a backstop. The Polars profile reads the Polaris credential only from a
+`DBT_ENV_SECRET_` environment variable, which dbt scrubs from its logs. Both notebooks refuse to write a dbt profile,
+artifact, lineage file or receipt that contains the credential or a bearer token.
 
 ## V1 Delta read and write paths
 

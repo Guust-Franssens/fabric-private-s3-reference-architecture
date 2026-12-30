@@ -1,10 +1,20 @@
 """Fixtures and disposable files stay inside the assigned worktree."""
 
+import os
 from pathlib import Path
+import sys
 
 import pytest
 
-from .support import contract, notebook_run, supplied_fixture
+from .support import (
+    ONELAKE_HOST,
+    cleanup_modules,
+    contract,
+    fake_dbt_module,
+    fake_protobuf_modules,
+    notebook_run,
+    supplied_fixture,
+)
 
 
 @pytest.fixture(name="scratch")
@@ -26,19 +36,25 @@ def helpers_fixture() -> dict:
 
 
 @pytest.fixture(name="make_run")
-def run_factory_fixture(scratch: Path):
-    """Close every local SQL adapter even when a deliberate fault terminates notebook execution."""
-    runs = []
+def run_factory_fixture(scratch: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolate cwd, environment, sys.modules and sys.path; dispose every local catalog even after a deliberate fault."""
+    runs, holder = [], {}
+    monkeypatch.chdir(scratch)
+    monkeypatch.setenv("DBT_SEND_ANONYMOUS_USAGE_STATS", "unset-by-test")
+    for name, module in (fake_dbt_module(holder) | fake_protobuf_modules()).items():
+        monkeypatch.setitem(sys.modules, name, module)
+    working_dir = os.getcwd()
 
-    def create(transform=None) -> dict:
+    def create(transform=None, onelake_host: str = ONELAKE_HOST) -> dict:
         root = scratch / str(len(runs))
         root.mkdir()
-        namespace = notebook_run(root, transform)
+        namespace = notebook_run(root, transform, onelake_host)
+        holder["namespace"] = namespace
         runs.append(namespace)
         return namespace
 
     yield create
+    os.chdir(working_dir)
+    cleanup_modules(scratch)
     for namespace in runs:
-        namespace["spark"].connection.close()
-        for catalog in namespace["local_catalogs"]:
-            catalog.engine.dispose()
+        namespace["local_catalog"].engine.dispose()

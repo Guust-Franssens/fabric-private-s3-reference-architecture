@@ -386,8 +386,9 @@ Install a **standard** on-premises data gateway on the Windows VM and trust the 
 machine can list and read the bucket using the reader identity. Create an S3-compatible connection through that
 gateway with the non-bucket URL `https://<s3-fqdn>:9000`, select the dedicated bucket, and use the reader
 credentials. See [gateway-backed shortcuts](https://learn.microsoft.com/en-us/fabric/onelake/create-on-premises-shortcut).
-For the **v2 Polaris/Iceberg notebook**, create `Files/staging` plus one **table shortcut** per Iceberg
-table, inside the schemas `bronze`, `silver` and `gold` (the gateway reader has read-only access to `iceberg/`):
+For the **v2.3 notebooks**, create `Files/staging` plus one **table shortcut** per Iceberg table, inside the
+schemas `bronze`, `silver` and `gold` (the gateway reader has read-only access to `iceberg/`). The Spark notebook
+writes the v2.2 table names; the Polars notebook writes the same names with a `_polars` suffix:
 
 | Lakehouse path | S3 target |
 | --- | --- |
@@ -397,22 +398,43 @@ table, inside the schemas `bronze`, `silver` and `gold` (the gateway reader has 
 | `Tables/silver/sl_inventory` | `/iceberg/silver/sl_inventory` |
 | `Tables/gold/gd_agg_inventory_site` | `/iceberg/gold/gd_agg_inventory_site` |
 | `Tables/gold/gd_fct_replenishment` | `/iceberg/gold/gd_fct_replenishment` |
+| `Tables/bronze/br_inventory_stock_polars` | `/iceberg/bronze/br_inventory_stock_polars` |
+| `Tables/silver/audit_inventory_rejected_polars` | `/iceberg/silver/audit_inventory_rejected_polars` |
+| `Tables/silver/sl_inventory_polars` | `/iceberg/silver/sl_inventory_polars` |
+| `Tables/gold/gd_agg_inventory_site_polars` | `/iceberg/gold/gd_agg_inventory_site_polars` |
+| `Tables/gold/gd_fct_replenishment_polars` | `/iceberg/gold/gd_fct_replenishment_polars` |
 
-OneLake virtualizes each Iceberg table shortcut as Delta. The notebook reads only `Files/staging` through OneLake;
-its final, non-fatal section checks these five shortcuts against the Polaris commits. See
+OneLake virtualizes each Iceberg table shortcut as Delta. The notebooks read only `Files/staging` through OneLake;
+their final, non-fatal section checks the engine's five shortcuts against its Polaris commits. See
 [Use Iceberg tables with OneLake](https://learn.microsoft.com/en-us/fabric/onelake/onelake-iceberg-tables).
 
 Fabric rejects a table shortcut with `PathNotFound` while its schema folder or S3 target is missing. Create the
-`bronze`, `silver` and `gold` schemas first, create `Files/staging`, run the notebook once (its OneLake check then
-reports `missing_shortcut`), and only then create the five table shortcuts. They survive a v2 reset and replay.
+`bronze`, `silver` and `gold` schemas first and create `Files/staging`. Then, for each engine, run its notebook once
+(its OneLake check reports `missing_shortcut`) and only then create that engine's five table shortcuts. The
+shortcuts survive a reset and replay.
 
-## Bind and import the notebook
+**Upgrading a v2.2 lab:** keep the six existing shortcuts. `deploy_fabric deploy` upgrades the Environment first:
+it publishes the dbt packages and checks the published versions before it switches the Spark notebook, then it
+creates the Polars notebook. If the published versions cannot be verified, the Spark notebook keeps its v2.2
+definition and deploy stops. In the lab, Fabric's publish operation finished without a result
+(`OperationHasNoResult`), so deploy stopped after a successful publish. If that happens, confirm in Fabric that the
+Environment shows a successful publish, then rerun the same command with `--adopt-published-environment` (see
+above). The first Spark run rebuilds the five v2.2 tables in place. After the first Polars run, add the five
+`_polars` shortcuts.
+
+## Bind and import the notebooks
+
+`deploy_fabric deploy` binds and imports both notebooks in the lab. To bind them yourself, choose the template with
+`--notebook spark` (the default), `polars` or `all`. The Spark notebook gets the Lakehouse and Environment
+dependencies; the Polars notebook binds only the Lakehouse and never an Environment, so `--environment-id` is
+required for `spark` and `all` and refused for `polars`. `--output` applies only when binding one notebook.
 
 Obtain the IDs of your existing workspace, Lakehouse and Environment from Fabric. Put a **public CA certificate** in
-a local file, not a private key. The following produces an ignored local copy without changing the source template:
+a local file, not a private key. The following produces ignored local copies without changing the source templates:
 
 ```powershell
 uv run python -m scripts.bind_notebook `
+  --notebook all `
   --workspace-id <workspace-guid> `
   --lakehouse-id <lakehouse-guid> `
   --lakehouse-name inventory_lh_operations `
@@ -426,31 +448,57 @@ uv run python -m scripts.bind_notebook `
 
 Use the actual Lakehouse name, and pass `--bucket`, `--polaris-catalog` or `--polaris-secret-name` if you chose
 different demo names. `--s3-endpoint` must be exactly `https://<host>:<port>`; `--s3-region` defaults to the lab's
-RustFS signing region `us-east-1`. No S3 secret name is bound. By default
-the bound file is `.cache\inventory_nb_000_medallion.ipynb`. It contains identifiers and the public certificate,
-but no credentials. Keep this copy private and out of Git. An optional `--output` must name a direct child of the
-repository's real `.cache` directory; Git must be installed and report that path as ignored and untracked. The binder
-refuses to bind if Git tracks **anything** in `.cache`, even a missing or nested file, including a Windows directory
-alias. Remove such entries from the index before binding. This conservative rule avoids relying on Git recognizing
-every Windows filename alias; it applies even if the tracked entry is unrelated to the requested output. The binder
-refuses to overwrite an existing output and accepts only single-line literal string assignments in the parameter
-cell. Unset `GIT_INDEX_FILE`, `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` before binding. The binder rejects
-ordinary assignments or deletions of the four bound names in other code cells, but this is not a sandbox: import
-bindings, pattern captures, dynamic code and other indirect rebinding can still change them. Review the notebook
-and verify the actual target before running. Cell source may be a string or a list of string fragments. It normalizes
-LF, CRLF and CR source line endings for Fabric and requires Python syntax in code cells. Format the source
-template, then rebind it; do not reformat the generated copy before importing. The Git check is a point-in-time
-guard, not a guarantee: Git can still force-add ignored files or tracking can change later. Never force-add the copy.
+RustFS signing region `us-east-1`. No S3 secret name is bound. By default the bound files are
+`.cache\inventory_nb_000_medallion.ipynb` and `.cache\inventory_nb_000_medallion_polars.ipynb`. They contain
+identifiers and the public certificate, but no credentials. Keep these copies private and out of Git. An optional
+`--output` must name a direct child of the repository's real `.cache` directory; Git must be installed and report
+that path as ignored and untracked. The binder refuses to bind if Git tracks **anything** in `.cache`, even a
+missing or nested file, including a Windows directory alias. Remove such entries from the index before binding.
+This conservative rule avoids relying on Git recognizing every Windows filename alias; it applies even if the
+tracked entry is unrelated to the requested output. The binder writes nothing if any of its outputs already exists
+and accepts only single-line literal string assignments in the parameter cell. Unset `GIT_INDEX_FILE`, `GIT_DIR`,
+`GIT_WORK_TREE` and `GIT_COMMON_DIR` before binding. The binder rejects ordinary assignments or deletions of the
+bound parameter names in other code cells, but this is not a sandbox: import bindings, pattern captures, dynamic
+code and other indirect rebinding can still change them. Review the notebook and verify the actual target before
+running. Cell source may be a string or a list of string fragments. It normalizes LF, CRLF and CR source line
+endings for Fabric and requires Python syntax in every code cell except the allowed magic cells: the Spark
+notebook's first-cell `%%configure` and its `%%spark` Scala cells, and the Polars notebook's single `%pip install`
+line of exact pins. Format the source template, then rebind it; do not reformat the generated copy before
+importing. The Git check is a point-in-time guard, not a guarantee: Git can still force-add ignored files or
+tracking can change later. Never force-add the copy.
 
-Import the bound notebook into the workspace and verify its attached Lakehouse and Environment before running.
+Import the bound notebooks into the workspace and verify the attached Lakehouse, and the Spark notebook's
+Environment, before running.
 Make changes locally and rebind before publishing them. Binding and import were used in the manually configured
 Azure lab; repeat the checks for each new deployment.
 
-For the v2 notebook, run the cells in order. It first asks Polaris that the `bronze`, `silver` and `gold`
-namespaces contain no tables, commits the five Iceberg tables, records each Polaris snapshot ID and row count in
-the receipt (`polaris_commits`), and finally checks the five OneLake table shortcuts (`onelake_interop`). A failed
-OneLake check does not fail the run; it means v2 OneLake interoperability was not shown for that run. After the run,
-the SQL analytics endpoint may list the tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
+Each v2.3 notebook runs its cells in order: it checks the two raw files, builds the dbt project (five models and
+eight data tests), verifies the committed tables, publishes its dbt artifacts and OpenLineage events, and finally
+checks its five OneLake table shortcuts (`onelake_interop`). A failed OneLake check does not fail the run; it means
+OneLake interoperability was not shown for that run. Conversion can take several minutes after a commit, so
+`ONELAKE_TIMEOUT_SECONDS` defaults to `600`. The check reads the five tables concurrently: in the lab, one Spark read
+of a converted table shortcut took three to four minutes, almost all of it spent loading the virtual Delta log, and
+reading the tables one after another took about 18 minutes. The deadline is checked between polling passes and never
+interrupts a read, so the check can end after the deadline. In one lab run on fresh tables, the concurrent Spark check
+took about four and a half minutes; whole Spark runs took 11 to 12 minutes, down from about 25. The Polars notebook
+counts rows with a DataFusion query instead of Spark; in three lab runs all five tables passed 17 to 38 seconds after
+their commits, and each run took about four minutes. After the run, the SQL analytics endpoint may list new
+tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
+
+A rerun rebuilds the engine's five tables in place; no reset is needed between runs. `EXECUTION_ID` is written to
+the tables and names the output folders, `Files/exports/dbt/<engine>/<execution-id>/` and
+`Files/exports/openlineage/<engine>/<execution-id>.json`. A run refuses to start when its output folder already
+exists, so a retry needs a new `EXECUTION_ID`; leave it empty to generate one.
+
+The verification step re-reads the engine's five tables with a separate PyIceberg client through Polaris, using
+vended credentials: the table location, the execution ID columns, the complete 144-pair Silver domain and the Gold
+reconciliation. The Spark notebook also checks the schema, the table properties and each snapshot's `execution_id`
+and `table_identifier`; on the fixture date, the Polars notebook also checks the fixture counts. A run that fails
+verification still publishes its artifacts, then fails. A verified run prints a JSON receipt and, unless lineage
+generation failed, returns it as the notebook's exit value. The receipt records the execution and job IDs, the
+engine, the snapshot date, the source files, the row counts, the dbt invocation and node results, the published
+outputs, the number of lineage events, `polaris_commits` (per table, the snapshot ID, row count and metadata location
+that Polaris returned) and `onelake_interop`; the Spark receipt also records its JVM trust and catalog checks.
 
 ## Reset Polaris v2 for another take
 
@@ -467,15 +515,16 @@ uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint ht
 uv run python scripts\reset_demo.py --bucket fabric-inventory-demo --endpoint https://s3.example.internal:9000 --polaris-uri https://polaris.example.internal:8181/api/catalog --vault-url https://demo-vault.vault.azure.net --confirm
 ```
 
-The helper validates the fixed table paths and bucket state before requesting Polaris purges. It never accepts
-credentials on the command line or prints secret values. Inspect the plan and the target environment before using
-`--confirm`.
+The helper validates the fixed table paths and bucket state of all ten tables of both engines before requesting any
+Polaris purge. A table that is not registered in Polaris is skipped, but objects left under its path stop the whole
+reset before any purge, and the helper never drops a schema. It never accepts credentials on the command line or
+prints secret values. Inspect the plan and the target environment before using `--confirm`.
 
 ## Renew or rotate TLS certificates
 
 Four places trust the lab CA. RustFS and Polaris read the `polaris-ca-bundle` secret every time they start;
 Polaris imports it into its Java trust store. The gateway machine trusts the CA in its LocalMachine Root store,
-and the bound notebook embeds it. Operator-side tools that take `--ca-bundle` (`setup_rustfs`, `deploy_fabric`,
+and the bound notebooks embed it. Operator-side tools that take `--ca-bundle` (`setup_rustfs`, `deploy_fabric`,
 `bind_notebook`) need the current bundle file too. The two endpoints serve the certificates in the `minio-tls-*`
 (RustFS) and `polaris-tls-*` secrets. `scripts.rotate_tls` changes them in an order in which every client trusts
 the served certificates after each step, apart from the brief service restarts:
@@ -484,7 +533,7 @@ the served certificates after each step, apart from the brief service restarts:
 | --- | --- | --- |
 | `new-ca` | Creates a 10-year RSA 3072 CA locally. Its key is DPAPI-encrypted in `.cache\lab-ca-<lab-id>.key.dpapi` | None |
 | `trust` | The bundle becomes every still-valid CA plus the new CA; the gateway trusts the new CA | Service restarts |
-| Rebind | `deploy_fabric deploy` with the trusted bundle updates the notebook definition | None |
+| Rebind | `deploy_fabric deploy` with the trusted bundle updates both notebook definitions | None |
 | `swap` | Issues 1-year server certificates from the new CA and writes them to Key Vault | Service restarts |
 | `retire` | The bundle becomes the new CA only; the previous CAs leave the gateway's Root store | Service restarts |
 | Rebind | `deploy_fabric deploy` with the CA-only bundle | None |
@@ -507,15 +556,15 @@ uv run python -m scripts.rotate_tls new-ca --config .cache\lab.json --confirm
 uv run python -m scripts.rotate_tls trust --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
 # Rebind with the command that trust prints, for example:
 uv run python -m scripts.deploy_fabric deploy --config .cache\lab.json --workspace-name "<workspace>" --capacity-id <capacity-id> --ca-bundle .cache\lab-ca-bundle-<lab-id>.pem --polaris-route-verified --confirm --exclusive-lab
-uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebook-trusts-ca
+uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebooks-trust-ca
 uv run python -m scripts.rotate_tls retire --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
 # Rebind again with the CA-only bundle that retire prints.
 ```
 
 - Retire and rebind **before the oldest previous CA expires**. The notebook refuses to run while any CA in its
   bundle is outside its validity window, and the binders refuse such a bundle. `retire` prints the deadline.
-- `swap --notebook-trusts-ca` attests that the notebook was rebound after `trust`. The helper cannot read the
-  notebook definition. Routine renewals do not need the flag.
+- `swap --notebooks-trust-ca` attests that both notebooks were rebound after `trust`. The helper cannot read the
+  notebook definitions. Routine renewals do not need the flag. The v2.2 flag `--notebook-trusts-ca` is refused.
 - Each completed step leaves Key Vault consistent, so a VM restart between steps is safe. If `swap` fails after
   writing secrets, it puts back the previous key and certificate of every secret it wrote and says whether that
   worked; the failure is recorded and `retire` refuses to run. If the restore worked, Key Vault again holds a
@@ -554,7 +603,7 @@ verifiable certificates. Recover with an explicit flag, then finish quickly. Add
 uv run python -m scripts.rotate_tls new-ca --config .cache\lab.json --confirm
 uv run python -m scripts.rotate_tls trust --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --current-expired
 # Rebind with the bundle that trust prints, then:
-uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebook-trusts-ca
+uv run python -m scripts.rotate_tls swap --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab --notebooks-trust-ca
 uv run python -m scripts.rotate_tls retire --config .cache\lab.json --vault-tunnel-port 18443 --confirm --exclusive-lab
 # Rebind again with the CA-only bundle that retire prints.
 ```

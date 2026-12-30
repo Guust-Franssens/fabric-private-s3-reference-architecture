@@ -3,9 +3,12 @@
 The local catalog stands in for Polaris and FakeOneLake for the virtual Delta log; neither is live STS or OneLake.
 """
 
+import json
+import threading
+
 import pytest
 
-from .support import RECORDING, execute
+from .support import execute, run_flow
 
 BRONZE = "bronze.br_inventory_stock"
 SILVER = "silver.sl_inventory"
@@ -13,47 +16,27 @@ GOLD = "gold.gd_fct_replenishment"
 REFUSAL = r"Polaris/MinIO STS did not vend S3 credentials for bronze\.br_inventory_stock; .* refuses any static-key"
 
 
-def _data_files(namespace: dict) -> list:
-    return [path for path in namespace["local_output"].rglob("*.parquet") if path.is_file()]
-
-
-@pytest.mark.parametrize(("action", "occurrence"), [("create", 1), ("load", 1), ("load", 2), ("load", 3)])
-def test_missing_vended_credentials_refuse_table_io(
-    make_run, capsys: pytest.CaptureFixture, action: str, occurrence: int
-) -> None:
-    """Create, initial readback, append and verification reads each require vended STS credentials."""
+@pytest.mark.parametrize("table", ["bronze.br_inventory_stock", "silver.sl_inventory", "gold.gd_fct_replenishment"])
+def test_missing_vended_credentials_refuse_verification(make_run, capsys: pytest.CaptureFixture, table: str) -> None:
+    """Each independent readback requires vended STS credentials; no receipt or exit without them."""
     namespace = make_run()
-    seen = []
-
-    def vend(requested: str, key: str) -> bool:
-        if requested == action and key == BRONZE:
-            seen.append(key)
-            return len(seen) != occurrence
-        return True
-
-    namespace["vend"] = vend
-    with pytest.raises(PermissionError, match=REFUSAL):
-        execute(namespace, *RECORDING)
+    namespace["vend"] = lambda action, key: not (action == "load" and key == table)
+    run_flow(namespace, "publish")
+    with pytest.raises(PermissionError, match="did not vend S3 credentials for " + table.replace(".", r"\.")):
+        execute(namespace, "verify")
     assert not namespace["exits"] and "receipt" not in namespace
     output = capsys.readouterr()
     assert "vended-" not in output.out + output.err
-    bronze = [path for path in _data_files(namespace) if "/bronze/" in path.as_posix()]
-    if action == "create":
-        assert not bronze and not namespace["local_catalog"].table_exists(("bronze", "br_inventory_stock"))
-    elif occurrence < 3:
-        table = namespace["local_catalog"].load_table(("bronze", "br_inventory_stock"))
-        assert len(table.snapshots()) == 1 and table.scan().to_arrow().num_rows == 0
-    assert not [path for path in _data_files(namespace) if "/silver/" in path.as_posix()]
 
 
 def test_static_catalog_key_is_refused(make_run) -> None:
-    """A static S3 key on the catalog is never used as a fallback, even when credentials are also vended."""
+    """A static S3 key on the verification catalog is never used as a fallback, even when credentials are vended."""
     namespace = make_run()
     namespace["local_catalog"].properties["s3.access-key-id"] = "STATIC_SENTINEL"
     with pytest.raises(PermissionError, match="static S3 key") as failure:
-        execute(namespace, *RECORDING)
+        run_flow(namespace)
     assert "STATIC_SENTINEL" not in str(failure.value)
-    assert not _data_files(namespace) and not namespace["exits"]
+    assert not namespace["exits"] and "receipt" not in namespace
 
 
 def test_vended_credentials_check_is_presence_only(helpers: dict) -> None:
@@ -83,7 +66,7 @@ def test_vended_credentials_check_is_presence_only(helpers: dict) -> None:
 def test_onelake_check_passes_when_snapshot_and_rows_match(make_run, capsys: pytest.CaptureFixture) -> None:
     """Every shortcut names the committed metadata file at the first poll and returns the Polaris row count."""
     namespace = make_run()
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
     commits = namespace["receipt"]["polaris_commits"]
     assert interop["status"] == "passed" and list(interop["tables"]) == list(commits)
@@ -95,6 +78,22 @@ def test_onelake_check_passes_when_snapshot_and_rows_match(make_run, capsys: pyt
         assert result["path"].endswith("/Tables/" + key.replace(".", "/"))
     assert not namespace["clock"].sleeps
     assert "OneLake interoperability check passed" in capsys.readouterr().out
+
+
+def test_onelake_reads_overlap(make_run) -> None:
+    """One pass reads all five Delta views at the same time; reading them one at a time would break the barrier."""
+    namespace = make_run()
+    onelake = namespace["onelake"]
+    barrier, row_count = threading.Barrier(5, timeout=10), onelake.row_count
+
+    def overlapping(path: str) -> int:
+        barrier.wait()
+        return row_count(path)
+
+    onelake.row_count = overlapping
+    run_flow(namespace)
+    interop = namespace["receipt"]["onelake_interop"]
+    assert [result["status"] for result in interop["tables"].values()] == ["passed"] * 5, interop
 
 
 def test_onelake_check_polls_until_conversion_catches_up(make_run) -> None:
@@ -109,7 +108,7 @@ def test_onelake_check_polls_until_conversion_catches_up(make_run) -> None:
         return committed(key)
 
     onelake.logs[SILVER] = lagging
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
     assert interop["status"] == "passed" and interop["tables"][SILVER]["status"] == "passed"
     assert namespace["clock"].sleeps == [10, 10, 10]
@@ -121,14 +120,14 @@ def test_onelake_timeout_is_shared_and_never_fails_the_etl(make_run, capsys: pyt
     namespace = make_run()
     namespace["onelake"].logs[SILVER] = "Status: Succeeded\nLatest Metadata: 00000-older.metadata.json\n"
     namespace["onelake"].logs[GOLD] = None
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
-    assert interop["status"] == "failed" and interop["timeout_seconds"] == 180
+    assert interop["status"] == "failed" and interop["timeout_seconds"] == 600
     assert interop["tables"][SILVER]["status"] == interop["tables"][GOLD]["status"] == "timeout"
     assert interop["tables"][SILVER]["latest_metadata"] == "00000-older.metadata.json"
     assert interop["tables"][SILVER]["delay_seconds"] is None
     assert interop["tables"][BRONZE]["status"] == "passed"
-    assert sum(namespace["clock"].sleeps) == 180 and max(namespace["clock"].sleeps) == 10
+    assert sum(namespace["clock"].sleeps) == 600 and max(namespace["clock"].sleeps) == 10
     assert len(namespace["exits"]) == 1 and namespace["receipt"]["counts"]["proposals"] == 7
     assert "OneLake interoperability check FAILED; v2 stays experimental" in capsys.readouterr().out
 
@@ -150,7 +149,7 @@ def test_onelake_conversion_failure_is_reported_bounded(make_run) -> None:
         )
 
     onelake.logs[GOLD] = failed
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     result = namespace["receipt"]["onelake_interop"]["tables"][GOLD]
     assert namespace["receipt"]["onelake_interop"]["status"] == "failed"
     assert result["status"] == "conversion_failed" and result["conversion_status"] == "Failed"
@@ -165,17 +164,17 @@ def test_onelake_failed_log_for_older_metadata_is_conversion_failure(make_run) -
     namespace["onelake"].logs[GOLD] = (
         "Status:             Failed\nLatest Metadata:    00000-older.metadata.json\nError Category:     SYSTEM\n"
     )
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     result = namespace["receipt"]["onelake_interop"]["tables"][GOLD]
     assert result["status"] == "conversion_failed" and result["error_category"] == "SYSTEM"
-    assert sum(namespace["clock"].sleeps) == 180 and len(namespace["exits"]) == 1
+    assert sum(namespace["clock"].sleeps) == 600 and len(namespace["exits"]) == 1
 
 
 def test_onelake_row_mismatch_is_reported(make_run) -> None:
     """The committed snapshot is visible, but the Delta view count differs from the Polaris count."""
     namespace = make_run()
     namespace["onelake"].rows[SILVER] = 143
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     result = namespace["receipt"]["onelake_interop"]["tables"][SILVER]
     assert namespace["receipt"]["onelake_interop"]["status"] == "failed"
     assert (result["status"], result["polaris_row_count"], result["onelake_row_count"]) == ("row_mismatch", 144, 143)
@@ -186,7 +185,7 @@ def test_onelake_missing_shortcut_is_reported(make_run) -> None:
     """An absent table shortcut is reported at once, without waiting for the deadline."""
     namespace = make_run()
     namespace["onelake"].missing.add(BRONZE)
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
     assert interop["status"] == "failed" and interop["tables"][BRONZE]["status"] == "missing_shortcut"
     assert all(result["status"] == "passed" for key, result in interop["tables"].items() if key != BRONZE)
@@ -204,13 +203,35 @@ def test_onelake_read_error_is_evidence_not_failure(make_run) -> None:
         return head(path, max_bytes)
 
     namespace["notebookutils"].fs.head = broken
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
     assert interop["status"] == "failed"
     result = interop["tables"][GOLD]
     assert (result["status"], result["error_type"], len(result["error_details"])) == ("check_error", "OSError", 500)
     assert all(result["status"] == "passed" for key, result in interop["tables"].items() if key != GOLD)
     assert len(namespace["exits"]) == 1
+
+
+@pytest.mark.parametrize("tail", ["", "\nnext line"])
+def test_onelake_error_with_a_signed_url_keeps_the_receipt(make_run, capsys: pytest.CaptureFixture, tail: str) -> None:
+    """The scan accepts the mask it left in a OneLake error, so the receipt, scanned as JSON, is still written."""
+    namespace = make_run()
+    head = namespace["notebookutils"].fs.head
+
+    def broken(path: str, max_bytes: int) -> str:
+        if "/gold/gd_fct_replenishment/" in path:
+            raise OSError(f"403 for https://b.s3.test/k?X-Amz-Signature=abc123{tail}")
+        return head(path, max_bytes)
+
+    namespace["notebookutils"].fs.head = broken
+    run_flow(namespace)
+    assert len(namespace["exits"]) == 1
+    result = json.loads(namespace["exits"][0])["onelake_interop"]["tables"][GOLD]
+    assert result["status"] == "check_error"
+    assert result["error_details"] == f"403 for https://b.s3.test/k?X-Amz-Signature=***{tail}"
+    output = capsys.readouterr()
+    written = "".join(namespace["notebookutils"].fs.files.values())
+    assert "abc123" not in namespace["exits"][0] + output.out + output.err + written
 
 
 def test_onelake_unexpected_error_never_fails_the_etl(make_run, capsys: pytest.CaptureFixture) -> None:
@@ -221,7 +242,7 @@ def test_onelake_unexpected_error_never_fails_the_etl(make_run, capsys: pytest.C
         raise RuntimeError("unexpected")
 
     namespace["check_onelake_interop"] = broken
-    execute(namespace, *RECORDING)
+    run_flow(namespace)
     interop = namespace["receipt"]["onelake_interop"]
     assert (interop["status"], interop["error_type"], interop["tables"]) == ("failed", "RuntimeError", {})
     assert len(namespace["exits"]) == 1
