@@ -24,9 +24,9 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 if __package__:
-    from .polaris_targets import TABLES, validate_vault_url
+    from .polaris_targets import RESET_TABLES, validate_vault_url
 else:  # Direct execution: python scripts/reset_demo.py
-    from polaris_targets import TABLES, validate_vault_url  # pylint: disable=import-error
+    from polaris_targets import RESET_TABLES, validate_vault_url  # pylint: disable=import-error
 
 POLARIS_CATALOG = "inventory_v2"
 POLARIS_REALM = "INVENTORY"
@@ -318,13 +318,17 @@ def inspect_table_prefix(  # pylint: disable=unidiomatic-typecheck,too-many-bool
 
 
 def reset(client: Any, bucket: str, catalog: PolarisResetClient) -> dict[str, int]:
-    """Validate all five catalog locations before requesting any scoped purge."""
+    """Validate all ten catalog locations before requesting any scoped purge.
+
+    Absent registrations are skipped, but objects under an absent registration's path still block the reset.
+    Table paths keep their trailing slash, so br_inventory_stock never matches br_inventory_stock_polars.
+    """
     versioning = client.get_bucket_versioning(Bucket=bucket)
     if not isinstance(versioning, dict) or versioning.get("Status") is not None:
         raise ValueError("Reset requires a bucket that has never had S3 versioning enabled.")
     locations = {}
     object_counts = {}
-    for namespace, table in TABLES:
+    for namespace, table in RESET_TABLES:
         location = catalog.table_location(namespace, table)
         prefix = _table_prefix(namespace, table)
         objects = inspect_table_prefix(client, bucket, prefix)
@@ -337,7 +341,7 @@ def reset(client: Any, bucket: str, catalog: PolarisResetClient) -> dict[str, in
         object_counts[f"{namespace}.{table}"] = len(objects)
 
     dropped = []
-    for namespace, table in TABLES:
+    for namespace, table in RESET_TABLES:
         if locations[(namespace, table)] is not None:
             catalog.drop_table(namespace, table)
             dropped.append(f"{namespace}.{table}")
@@ -345,7 +349,7 @@ def reset(client: Any, bucket: str, catalog: PolarisResetClient) -> dict[str, in
     deadline = time.monotonic() + PURGE_TIMEOUT_SECONDS
     while True:
         remaining = []
-        for namespace, table in TABLES:
+        for namespace, table in RESET_TABLES:
             if catalog.table_location(namespace, table) is not None:
                 remaining.append(f"{namespace}.{table}:catalog")
             if inspect_table_prefix(client, bucket, _table_prefix(namespace, table)):
@@ -377,10 +381,11 @@ def main(argv: list[str] | None = None) -> int:
         polaris_uri = validate_polaris_uri(args.polaris_uri)
         vault_url = validate_vault_url(args.vault_url)
         if not args.confirm:
-            targets = ", ".join(f"{namespace}.{table}" for namespace, table in TABLES)
+            targets = ", ".join(f"{namespace}.{table}" for namespace, table in RESET_TABLES)
             print(f"PLAN ONLY: drop and purge {targets} from {POLARIS_CATALOG} in {args.bucket}.")
             print(f"Only the fixed iceberg/ table paths at {endpoint} are checked; {vault_url} is not contacted.")
             print("No Polaris, Key Vault or S3 calls are made. v1 Delta and staging/ are never targets.")
+            print("Unregistered tables are skipped unless objects remain in their paths; namespaces are never dropped.")
             print("Stop notebook sessions and other writers before using --confirm.")
             return 0
         if args.ca_bundle is not None and not args.ca_bundle.is_file():
