@@ -6,6 +6,7 @@ import sys
 from types import ModuleType
 
 import pytest
+import requests
 
 from .support import ONELAKE_HOST, Harness, raw_exports
 
@@ -27,8 +28,11 @@ def harness_fixture(
     harness = Harness(raw, tmp_path / "lakehouse-default", getattr(request, "param", ONELAKE_HOST))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
+    # configure_tls merges the runtime's standard CAs, listed by ssl.get_ca_certs(), into its bundle and refuses an
+    # empty list. Fabric's Python runtime has a CA file; uv's standalone Python on Linux has only a CA directory,
+    # which that call does not list. A CA file gives every OS the Fabric behavior, as in the Spark notebook tests.
+    monkeypatch.setenv("SSL_CERT_FILE", requests.certs.where())
     for name in (
-        "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
         "FAKE_LINEAGE_MODE",
