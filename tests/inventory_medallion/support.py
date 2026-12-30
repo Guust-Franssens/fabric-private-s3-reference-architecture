@@ -68,6 +68,7 @@ VENDED = {
 CLIENT_ID = "synthetic-client-id-0001"
 CLIENT_SECRET = "synthetic-client-secret-0002"
 TOKEN = "synthetic-polaris-token-0003"
+ONELAKE_HOST = "onelake.dfs.fabric.microsoft.com"
 SNAPSHOT_KEYS = (
     "spark.sql.iceberg.snapshot-property.execution_id",
     "spark.sql.iceberg.snapshot-property.table_identifier",
@@ -97,13 +98,11 @@ def cells() -> dict[str, str]:
     return {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"}
 
 
-def contract() -> dict:
+def contract(onelake_host: str = ONELAKE_HOST) -> dict:
     """Execute actual imports, constants and helper definitions without any cloud/setup cells."""
     namespace = {
         "__name__": "inventory_medallion_contract",
-        "notebookutils": SimpleNamespace(
-            conf=SimpleNamespace(get=lambda _key: "https://onelake.dfs.fabric.microsoft.com")
-        ),
+        "notebookutils": SimpleNamespace(conf=SimpleNamespace(get=lambda _key: f"https://{onelake_host}")),
     }
     execute(namespace, *PORTABLE)
     return namespace
@@ -775,9 +774,11 @@ class FakeResponse:
         return self.body
 
 
-def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-many-locals,too-many-statements
+def notebook_run(  # pylint: disable=too-many-locals,too-many-statements
+    root: Path, transform=None, onelake_host: str = ONELAKE_HOST
+) -> dict:
     """Configure actual cells with strict local-only IO mappings and run setup; the fixture disposes resources."""
-    namespace = contract()
+    namespace = contract(onelake_host)
     source = root / "s.json"
     source.write_text(json.dumps(supplied_fixture()), encoding="utf-8")
     raw_folder, output = root / "r", root / "o"
@@ -845,7 +846,7 @@ def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-man
         return tempfile.mkdtemp(prefix=prefix, dir=dir or root)
 
     clock = FakeClock()
-    onelake = FakeOneLake(catalog, f"abfss://{workspace_id}@onelake.dfs.fabric.microsoft.com/{lakehouse_id}/Tables/")
+    onelake = FakeOneLake(catalog, f"abfss://{workspace_id}@{onelake_host}/{lakehouse_id}/Tables/")
     namespace["spark"].onelake = onelake
     files = FakeFiles(onelake, local_list)
     bundle = root / "ca.pem"
@@ -862,7 +863,7 @@ def notebook_run(root: Path, transform=None) -> dict:  # pylint: disable=too-man
         notebookutils=SimpleNamespace(
             fs=files,
             notebook=SimpleNamespace(exit=exits.append),
-            conf=SimpleNamespace(get=lambda _key: "https://onelake.dfs.fabric.microsoft.com"),
+            conf=SimpleNamespace(get=lambda _key: f"https://{onelake_host}"),
             runtime=SimpleNamespace(
                 context={"defaultLakehouseWorkspaceId": workspace_id, "defaultLakehouseId": lakehouse_id}
             ),

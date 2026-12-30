@@ -7,7 +7,7 @@ usage:   both notebooks add `<payload root>/lineage` to `sys.path`, then:
              import inventory_lineage
              events = inventory_lineage.openlineage_events(
                  project_dir, frozen_dir, engine="spark", catalog_uri=POLARIS_URI, warehouse=POLARIS_CATALOG,
-                 raw_namespace=f"abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com",
+                 raw_namespace=onelake_namespace(WORKSPACE_ID),  # abfss://<workspace>@<the runtime's OneLake host>
                  raw_root=f"{LAKEHOUSE_ID}/{RAW_SHORTCUT_PATH}", profiles_dir=profiles_dir, target="fabric",
              )
              text = inventory_lineage.events_json(events)

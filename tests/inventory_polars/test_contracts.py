@@ -39,10 +39,18 @@ def test_payload_hash_and_encoding_are_verified(defined: dict) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["../escape.sql", "dbt/profiles.yml", "dbt/models/../../x.sql", "lineage/other.py", "dbt/target/manifest.json"],
+    [
+        "../escape.sql",
+        "dbt/profiles.yml",
+        "dbt/models/../../x.sql",
+        "lineage/other.py",
+        "dbt/target/manifest.json",
+        "dbt/",
+        "dbt/models/",
+    ],
 )
 def test_payload_extraction_refuses_entries_outside_the_allowlist(defined: dict, tmp_path: Path, name: str) -> None:
-    """Only dbt project sources and the lineage module are extracted; a profile in the payload is refused."""
+    """Only dbt project sources and the lineage module are extracted; a profile or a directory entry is refused."""
     encoded, _ = make_payload({"dbt/dbt_project.yml": "name: x\n", "lineage/inventory_lineage.py": "", name: "x"})
     with pytest.raises(ValueError, match="disallowed entry"):
         defined["extract_payload"](base64.b64decode(encoded), tmp_path / "payload")
@@ -130,6 +138,26 @@ def test_secret_scan_refuses_known_secrets_jwts_and_bearer_headers(defined: dict
             check(text, "the probe")
         assert check(sanitize(text), "the probe") == sanitize(text)
     assert check('{"rows": 146}', "the probe") == '{"rows": 146}'
+
+
+def test_only_values_of_eight_or_more_characters_are_scanned_for(defined: dict) -> None:
+    """As in the Spark notebook: a shorter value would match ordinary text, so it is not remembered."""
+    defined["remember"]("1234567")
+    defined["remember"]("12345678")
+    assert defined["check_no_secrets"]("rows 1234567", "the probe") == "rows 1234567"
+    with pytest.raises(PermissionError, match="Refusing to write the probe"):
+        defined["check_no_secrets"]("rows 12345678", "the probe")
+
+
+@pytest.mark.parametrize("key", ["client_id", "client_secret"])
+def test_principal_parts_need_eight_characters(harness: Harness, key: str) -> None:
+    """As in the Spark notebook: the scan could not look for a shorter part without false matches, so it is refused."""
+    namespace = harness.define()
+    harness.secret[key] = "eight-ch"
+    assert namespace["polaris_credentials"]()[key] == "eight-ch"
+    harness.secret[key] = "seven-c"
+    with pytest.raises(ValueError, match="must be 8-256 printable characters"):
+        namespace["polaris_credentials"]()
 
 
 def test_secret_scan_refuses_the_json_escaped_form(defined: dict) -> None:

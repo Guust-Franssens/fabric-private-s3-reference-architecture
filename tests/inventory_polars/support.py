@@ -47,6 +47,7 @@ CLIENT_ID = "fabric-client-7Kq2"
 CLIENT_SECRET = "s3cr3t-Polaris-Value-9xZ"
 BEARER_TOKEN = "polaris-oauth-access-4f9c1e"
 STORAGE_TOKEN = "eyJhbGciOiJub25lIn0.eyJzdG9yYWdlIjoidGVzdCJ9.c2lnbmF0dXJl"
+ONELAKE_HOST = "onelake.dfs.fabric.microsoft.com"
 VENDED = {
     "s3.access-key-id": "vended-access-key-1",
     "s3.secret-access-key": "vended-secret-key-1",
@@ -110,6 +111,18 @@ MUTATIONS = {
     "bearer-setup": ("setup", "remember_token(open_catalog())", "open_catalog()"),
     "bearer-verify": ("verify", "remember_token(verification_catalog)", "None"),
     "other-date-tests": ("dbt-tools", 'expected[("test", "pass")] -= 1', "pass"),
+    "credential-length": ("tls-credentials", r"[\x21-\x39\x3b-\x7e]{8,256}", r"[\x21-\x39\x3b-\x7e]{1,256}"),
+    "remember-length": ("secret-tools", "len(value) >= MIN_SECRET_LENGTH", "len(value) >= 6"),
+    "payload-directory": (
+        "payload-tools",
+        "            name = info.filename\n",
+        '            name = info.filename\n            if name.endswith("/"):\n                continue\n',
+    ),
+    "raw-namespace": (
+        "dbt-tools",
+        "raw_namespace=onelake_namespace(WORKSPACE_ID),",
+        'raw_namespace=f"abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com",',
+    ),
 }
 FAKE_LINEAGE = """
 import json
@@ -445,9 +458,9 @@ class FakeCatalog:
 class Harness:  # pylint: disable=too-many-instance-attributes
     """One notebook run: the namespace, the fakes, and everything they recorded."""
 
-    def __init__(self, raw: dict[str, bytes], mount: Path) -> None:
+    def __init__(self, raw: dict[str, bytes], mount: Path, onelake_host: str = ONELAKE_HOST) -> None:
         self.workspace_id, self.lakehouse_id = str(uuid4()), str(uuid4())
-        self.root = f"abfss://{self.workspace_id}@onelake.dfs.fabric.microsoft.com/{self.lakehouse_id}"
+        self.root = f"abfss://{self.workspace_id}@{onelake_host}/{self.lakehouse_id}"
         self.mount = mount
         self.fs = FakeFs()
         for name, data in raw.items():
@@ -470,7 +483,7 @@ class Harness:  # pylint: disable=too-many-instance-attributes
         }
         self.notebookutils = SimpleNamespace(
             fs=self.fs,
-            conf=SimpleNamespace(get=lambda _key: "https://onelake.dfs.fabric.microsoft.com"),
+            conf=SimpleNamespace(get=lambda _key: f"https://{onelake_host}"),
             credentials=SimpleNamespace(
                 getSecret=lambda _url, _name: json.dumps(self.secret), getToken=lambda _audience: STORAGE_TOKEN
             ),

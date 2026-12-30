@@ -128,6 +128,18 @@ def test_lineage_uses_the_frozen_artifacts_and_the_agreed_signature(harness: Har
     }
 
 
+@pytest.mark.parametrize("harness", ["westeurope-onelake.dfs.fabric.microsoft.com"], indirect=True)
+def test_a_regional_onelake_endpoint_names_outputs_and_raw_lineage(harness: Harness) -> None:
+    """Outputs, the OneLake check and the raw files' lineage namespace all use the runtime's own OneLake host."""
+    namespace = harness.define()
+    harness.run()
+    raw_namespace = f"abfss://{harness.workspace_id}@westeurope-onelake.dfs.fabric.microsoft.com"
+    (call,) = _lineage_calls()
+    assert call["kwargs"]["raw_namespace"] == raw_namespace
+    assert namespace["outputs"]["artifacts"].startswith(f"{raw_namespace}/{harness.lakehouse_id}/Files/exports/")
+    assert json.loads(harness.exits[0])["onelake_interop"]["status"] == "passed"
+
+
 def test_verification_reads_each_table_through_polaris_with_vended_credentials(harness: Harness) -> None:
     """Five bounded scans by schema-qualified _polars identifier, through a catalog that sends the realm header."""
     harness.define()

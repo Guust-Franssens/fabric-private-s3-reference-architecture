@@ -6,7 +6,15 @@ import sys
 
 import pytest
 
-from .support import cleanup_modules, contract, fake_dbt_module, fake_protobuf_modules, notebook_run, supplied_fixture
+from .support import (
+    ONELAKE_HOST,
+    cleanup_modules,
+    contract,
+    fake_dbt_module,
+    fake_protobuf_modules,
+    notebook_run,
+    supplied_fixture,
+)
 
 
 @pytest.fixture(name="scratch")
@@ -37,10 +45,10 @@ def run_factory_fixture(scratch: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, name, module)
     working_dir = os.getcwd()
 
-    def create(transform=None) -> dict:
+    def create(transform=None, onelake_host: str = ONELAKE_HOST) -> dict:
         root = scratch / str(len(runs))
         root.mkdir()
-        namespace = notebook_run(root, transform)
+        namespace = notebook_run(root, transform, onelake_host)
         holder["namespace"] = namespace
         runs.append(namespace)
         return namespace

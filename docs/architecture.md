@@ -127,7 +127,7 @@ from other tools, join on the same nodes:
 | Dataset | Namespace | Name |
 | --- | --- | --- |
 | Iceberg table | the Polaris REST URL, `https://<polaris-fqdn>:8181/api/catalog` | `inventory_v2.<schema>.<table>` |
-| Raw CSV file | `abfss://<workspace-id>@onelake.dfs.fabric.microsoft.com` | `<lakehouse-id>/Files/staging/<file>` |
+| Raw CSV file | `abfss://<workspace-id>@<onelake-host>`, where the host is the runtime's OneLake endpoint (`onelake.dfs.fabric.microsoft.com` in the lab) | `<lakehouse-id>/Files/staging/<file>` |
 
 Each engine's jobs use their own namespace (`fabric-inventory-spark` and `fabric-inventory-polars`), and the Polars
 tables carry their `_polars` suffix, so the two graphs meet only at the shared raw files.

@@ -306,6 +306,17 @@ def test_lineage_call_is_exactly_i5(make_run) -> None:
     ]
 
 
+def test_a_regional_onelake_endpoint_names_outputs_and_raw_lineage(make_run) -> None:
+    """Outputs, the OneLake check and the raw files' lineage namespace all use the runtime's own OneLake host."""
+    host = "westeurope-onelake.dfs.fabric.microsoft.com"
+    namespace = make_run(onelake_host=host)
+    run_flow(namespace)
+    raw_namespace = f"abfss://{namespace['WORKSPACE_ID']}@{host}"
+    assert namespace["inventory_lineage"].CALLS[0]["raw_namespace"] == raw_namespace
+    assert namespace["exports"]["dbt"].startswith(f"{raw_namespace}/{namespace['LAKEHOUSE_ID']}/Files/exports/")
+    assert namespace["receipt"]["onelake_interop"]["status"] == "passed"
+
+
 @pytest.mark.parametrize("key", ["dbt", "lineage"])
 def test_existing_outputs_are_refused(make_run, key: str) -> None:
     """Published outputs are never overwritten; the refusal happens in setup and names the fix."""
@@ -449,6 +460,7 @@ def test_secret_scan_and_scrub(helpers: dict) -> None:
     refused = (
         f"value {CLIENT_SECRET}",
         f"Authorization: Bearer {JWT_VALUE}",
+        "Authorization: Bearer opaque.access-token_0006",
         "https://bucket.example/key?X-Amz-Signature=abcdef0123",
         "https://account.blob.core.windows.net/c/b?sv=2024&sig=abcdef0123",
     )
@@ -456,6 +468,8 @@ def test_secret_scan_and_scrub(helpers: dict) -> None:
         with pytest.raises(helpers["SanitizedError"], match="Refusing to write label"):
             helpers["scan_for_secrets"](text, "label")
         assert "***" in helpers["scrub_text"](text)
+    scrubbed = helpers["scrub_text"]("Authorization: Bearer opaque.access-token_0006")
+    assert helpers["scan_for_secrets"](scrubbed, "label") == "Authorization: Bearer ***"
     assert helpers["scan_for_secrets"]("short and harmless", "label") == "short and harmless"
     message = helpers["sanitized_error"](RuntimeError(f"{CLIENT_SECRET} " + "x" * 600))
     assert message.startswith("RuntimeError: *** ") and len(message) == helpers["MAX_REPORTED_TEXT"]
