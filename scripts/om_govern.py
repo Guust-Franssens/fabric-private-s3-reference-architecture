@@ -9,12 +9,12 @@ Open the tunnel first and leave it running (the VM's resource ID comes from `az 
   az network bastion tunnel --name <bastion> --resource-group <group> --target-resource-id <inventory-om id> \
       --resource-port 22 --port 22022
 
-dbt ingests a notebook run's evidence straight from S3: the latest complete run of the engine, or the one named by
+dbt ingests a notebook run's evidence straight from S3: the latest ingestible run of the engine, or the one named by
 --execution-id. Inside the container governance.evidence lists run-evidence/v1/engine=<engine>/ with the read-only
 inventory-reader key, refuses a run without receipt.json and checks every dbt file's size and SHA-256 against it before
 the dbt workflow reads the verified bytes. The S3 reader credential is staged on the VM by
 `python -m scripts.openmetadata_lab reader create --confirm`.
-  uv run python -m scripts.om_govern dbt spark --confirm                       # latest complete Spark run
+  uv run python -m scripts.om_govern dbt spark --confirm                       # latest ingestible Spark run
   uv run python -m scripts.om_govern dbt polars --execution-id <id> --confirm  # one specific Polars run
 The operator-staged folder remains an explicit alternative (it must hold dbt/<engine>/ with the three artifacts):
   uv run python -m scripts.om_govern dbt spark --artifacts-root .cache/om/artifacts --confirm
@@ -168,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("engine", choices=ENGINES)
     source = ingest.add_mutually_exclusive_group()
     source.add_argument(
-        "--execution-id", help="ingest this run's S3 evidence; default: the engine's latest complete run in S3"
+        "--execution-id", help="ingest this run's S3 evidence; default: the engine's latest ingestible run in S3"
     )
     source.add_argument(
         "--artifacts-root",
@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None, run: Runner = run_process) -> int:
             if s3_reader:
                 print(
                     "It reads "
-                    + (f"execution {args.execution_id}" if args.execution_id else "the latest complete run")
+                    + (f"execution {args.execution_id}" if args.execution_id else "the latest ingestible run")
                     + f" of {args.engine} from S3 and ingests it only if every dbt file matches the run's receipt."
                 )
             print("It changes the OpenMetadata catalog (not Azure). Add --confirm to apply it.")

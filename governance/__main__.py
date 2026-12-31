@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     ingest = sub.add_parser("dbt", help="ingest one engine's dbt artifacts (default: its latest verified S3 run)")
     ingest.add_argument("engine", choices=dbt.ENGINES)
     source = ingest.add_mutually_exclusive_group()
-    source.add_argument("--execution-id", help="ingest this run's S3 evidence instead of the latest complete run")
+    source.add_argument("--execution-id", help="ingest this run's S3 evidence instead of the latest ingestible run")
     source.add_argument("--artifacts", type=Path, help="ingest an operator-staged folder holding <engine>/ instead")
     sub.add_parser("glossary", help="create the owner, domain and glossary and link them to the tables")
     sub.add_parser("check", help="verify the catalog holds what the demo expects (exit 1 on any problem)")

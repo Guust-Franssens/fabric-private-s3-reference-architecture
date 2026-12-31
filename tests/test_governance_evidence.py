@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.sax.saxutils import escape
 
 from botocore.awsrequest import AWSResponse
-from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError, SSLError
+from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, EndpointConnectionError, SSLError
 import pytest
 
 from governance import __main__ as governance_cli
@@ -224,7 +224,7 @@ def test_latest_complete_run_is_fetched_verified_and_written(tmp_path: Path) -> 
     run_date, execution_id, _ = RUN_A
     assert summary["execution_id"] == execution_id and summary["run_date"] == run_date
     assert summary["source"] == f"s3://{BUCKET}/{_prefix('spark', run_date, execution_id)}"
-    assert summary["selected"] == "latest complete run" and summary["status"] == "succeeded"
+    assert summary["selected"] == "latest ingestible run" and summary["run_status"] == "succeeded"
     assert summary["incomplete_runs_ignored"] == 1
     assert set(summary["verified"]) == {"dbt/manifest.json", "dbt/run_results.json"}
     assert sorted(path.name for path in tmp_path.iterdir()) == ["manifest.json", "run_results.json"]
@@ -249,7 +249,7 @@ def test_latest_ignores_run_date_ids_and_listing_order() -> None:
     """Receipt time decides; a later run_date, a larger id, newer objects without a receipt or list order do not."""
     runs = [_run(RUN_D), _run(RUN_A), _run(RUN_B), _run(RUN_C, complete=False)]
     for ordering in (runs, runs[::-1]):
-        assert evidence.choose_run(ordering, "spark").execution_id == RUN_A[1]
+        assert evidence.complete_runs_newest_first(ordering, "spark")[0].execution_id == RUN_A[1]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -259,10 +259,10 @@ def test_equal_receipt_times_fall_back_to_run_date_then_execution_id(reverse: bo
     later_date = _run(("2025-12-31", "1", same))
     earlier_date_larger_id = _run(("2025-12-30", "z", same))
     pair = [later_date, earlier_date_larger_id]
-    assert evidence.choose_run(pair[::-1] if reverse else pair, "spark") is later_date
+    assert evidence.complete_runs_newest_first(pair[::-1] if reverse else pair, "spark")[0] is later_date
     small, large = _run(("2025-12-31", "b", same)), _run(("2025-12-31", "c", same))
     pair = [small, large]
-    assert evidence.choose_run(pair[::-1] if reverse else pair, "spark") is large
+    assert evidence.complete_runs_newest_first(pair[::-1] if reverse else pair, "spark")[0] is large
 
 
 def test_requested_execution_id_is_fetched_even_when_older(tmp_path: Path) -> None:
@@ -402,7 +402,151 @@ def test_failed_run_with_receipt_is_ingested_and_reports_its_status(tmp_path: Pa
     """A complete run whose dbt build failed is still evidence; its status is reported."""
     fake = FakeS3()
     _publish(fake, RUN_A, fields={"status": "failed"})
-    assert _fetch(fake, tmp_path)["status"] == "failed"
+    assert _fetch(fake, tmp_path)["run_status"] == "failed"
+
+
+OLD_GOOD = ("2025-12-30", "a1", "2025-12-30T10:00:00")
+NEW_PARTIAL = ("2025-12-31", "b1", "2025-12-31T10:00:00")
+ONLY_RESULTS = {"dbt/run_results.json": RUN_RESULTS}
+
+
+def test_newest_failed_run_without_manifest_is_skipped_and_reported(tmp_path: Path) -> None:
+    """A newer run that cannot be ingested never hides the older good run; it is named in the summary."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD)
+    _publish(fake, NEW_PARTIAL, files=ONLY_RESULTS, fields={"status": "failed"})
+    summary = _fetch(fake, tmp_path)
+    assert summary["execution_id"] == "a1" and summary["run_status"] == "succeeded"
+    assert len(summary["skipped_runs"]) == 1
+    skipped = summary["skipped_runs"][0]
+    assert (skipped["execution_id"], skipped["run_date"], skipped["status"]) == ("b1", NEW_PARTIAL[0], "failed")
+    assert "dbt/manifest.json" in skipped["reason"]
+    assert (tmp_path / "manifest.json").read_bytes() == MANIFEST
+    assert _prefix("spark", NEW_PARTIAL[0], "b1") + "dbt/run_results.json" not in fake.object_gets()
+
+
+def test_skipped_runs_is_empty_when_the_newest_run_is_ingested(tmp_path: Path) -> None:
+    """Nothing is reported as skipped when the newest complete run is ingestible."""
+    assert _fetch(_four_runs(), tmp_path)["skipped_runs"] == []  # pylint: disable=use-implicit-booleaness-not-comparison
+
+
+def test_newest_failed_run_with_both_files_is_ingested_and_its_status_reported(tmp_path: Path) -> None:
+    """A failed run that carries both required files is the latest run: ingested, status failed."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD)
+    _publish(fake, NEW_PARTIAL, fields={"status": "failed"})
+    summary = _fetch(fake, tmp_path)
+    assert (summary["execution_id"], summary["run_status"], summary["skipped_runs"]) == ("b1", "failed", [])
+
+
+def test_no_ingestible_run_lists_what_was_skipped_and_writes_nothing(tmp_path: Path) -> None:
+    """When every complete run lacks a required file, the error names each run, why, and --execution-id."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD, files={"dbt/manifest.json": MANIFEST})
+    _publish(fake, NEW_PARTIAL, files=ONLY_RESULTS, fields={"status": "failed"})
+    with pytest.raises(EvidenceError) as raised:
+        _fetch(fake, tmp_path)
+    message = str(raised.value)
+    assert "No ingestible run" in message and "--execution-id" in message
+    assert "b1 (its receipt lists no dbt/manifest.json)" in message
+    assert "a1 (its receipt lists no dbt/run_results.json)" in message
+    assert not list(tmp_path.iterdir())
+
+
+def test_explicit_execution_id_of_an_uningestible_run_keeps_its_precise_error(tmp_path: Path) -> None:
+    """--execution-id never skips: the named run's own problem is reported."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD)
+    _publish(fake, NEW_PARTIAL, files=ONLY_RESULTS, fields={"status": "failed"})
+    with pytest.raises(EvidenceError, match="execution_id=b1/ lists no dbt/manifest.json"):
+        _fetch(fake, tmp_path, "b1")
+
+
+def test_malformed_receipt_of_a_newer_run_is_an_error_not_a_skip(tmp_path: Path) -> None:
+    """Only a receipt that omits a required file is skipped; an invalid one is refused loudly."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD)
+    _publish(fake, NEW_PARTIAL, fields={"evidence_version": 2})
+    with pytest.raises(EvidenceError, match="evidence_version 2"):
+        _fetch(fake, tmp_path)
+
+
+def test_latest_refuses_a_newest_execution_id_that_appears_under_two_run_dates(tmp_path: Path) -> None:
+    """Consistent with --execution-id: an ambiguous newest run is refused, not resolved to one run_date."""
+    fake = FakeS3()
+    _publish(fake, ("2025-12-28", "a1", "2025-12-28T08:00:00"))
+    _publish(fake, OLD_GOOD)
+    with pytest.raises(EvidenceError, match="a1 appears under more than one run_date.*newest ingestible run"):
+        _fetch(fake, tmp_path)
+    assert not list(tmp_path.iterdir())
+    assert not [key for key in fake.object_gets() if key.endswith(("manifest.json", "run_results.json"))]
+
+
+def test_duplicate_id_on_an_older_run_does_not_block_a_newer_unique_run(tmp_path: Path) -> None:
+    """Only the selected run's id must be unambiguous."""
+    fake = FakeS3()
+    _publish(fake, ("2025-12-28", "a1", "2025-12-28T08:00:00"))
+    _publish(fake, OLD_GOOD)
+    _publish(fake, NEW_PARTIAL)
+    assert _fetch(fake, tmp_path)["execution_id"] == "b1"
+
+
+def test_engine_is_validated_before_any_request(tmp_path: Path) -> None:
+    """An unknown engine is refused without touching S3."""
+    fake = _four_runs()
+    with pytest.raises(EvidenceError, match="engine must be one of spark, polars"):
+        _fetch(fake, tmp_path, engine="duckdb")
+    assert not fake.requests
+
+
+def test_receipt_cannot_list_itself(tmp_path: Path) -> None:
+    """A receipt that claims to cover receipt.json is refused (it cannot attest itself)."""
+    fake = FakeS3()
+    prefix = _publish(fake, RUN_A)
+    fields = {"files": {"receipt.json": {"bytes": 1, "sha256": "0" * 64}}}
+    fake.put(prefix + "receipt.json", _receipt("spark", RUN_A[0], RUN_A[1], {}, fields), RUN_A[2])
+    with pytest.raises(EvidenceError, match="invalid file name"):
+        _fetch(fake, tmp_path)
+
+
+def test_receipt_size_is_bounded(tmp_path: Path) -> None:
+    """A receipt that promises a file larger than MAX_FILE_BYTES is refused before anything is downloaded."""
+    too_big = {"bytes": evidence.MAX_FILE_BYTES + 1, "sha256": "0" * 64}
+    fake = FakeS3()
+    _publish(fake, RUN_A, fields={"files": {"dbt/manifest.json": too_big}})
+    with pytest.raises(EvidenceError, match="no valid size"):
+        _fetch(fake, tmp_path)
+    ok = {"bytes": evidence.MAX_FILE_BYTES, "sha256": "0" * 64}
+    assert evidence._file_entry(Run("spark", "d", "e"), "dbt/manifest.json", ok) is None  # pylint: disable=protected-access
+
+
+def test_existing_target_file_is_never_overwritten(tmp_path: Path) -> None:
+    """The evidence is written exclusively: a file already in the folder is an error and keeps its content."""
+    (tmp_path / "manifest.json").write_bytes(b"operator file")
+    with pytest.raises(FileExistsError):
+        _fetch(_four_runs(), tmp_path)
+    assert (tmp_path / "manifest.json").read_bytes() == b"operator file"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientError(
+            {"Error": {"Code": "Weird", "Message": f"boom {SECRET}"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+            "GetObject",
+        ),
+        BotoCoreError(),
+        EndpointConnectionError(endpoint_url=f"https://x/?sig={SECRET}"),
+    ],
+)
+def test_s3_failure_message_never_carries_the_underlying_text(error: Exception) -> None:
+    """Whatever the S3 or transport error says (a canary secret here), the raised message holds none of it."""
+    if isinstance(error, BotoCoreError):
+        error.kwargs = {"detail": SECRET}
+        error.fmt = f"transport said {SECRET}"
+    message = str(evidence._s3_failure("read", "s3://b/k", error))  # pylint: disable=protected-access
+    assert "S3 read of s3://b/k failed" in message
+    assert SECRET not in message and SECRET[:12] not in message and "boom" not in message
 
 
 def test_listed_file_missing_from_s3_is_reported(tmp_path: Path) -> None:
@@ -659,6 +803,22 @@ def test_dbt_task_reports_unverifiable_evidence_as_an_error(
     assert governance_cli.main(["dbt", "spark", "--execution-id", RUN_A[1]]) == 1
     assert "SHA-256" in json.loads(capsys.readouterr().out)["error"]
     assert not fake_workflow.seen
+
+
+def test_dbt_task_prints_run_status_and_skipped_runs_at_the_top_level(
+    monkeypatch: pytest.MonkeyPatch, fake_workflow: type[_FakeWorkflow], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed run is ingested with exit 0, but run_status is a top-level key and skipped runs are listed."""
+    fake = FakeS3()
+    _publish(fake, OLD_GOOD)
+    _publish(fake, ("2025-12-31", "c1", "2025-12-31T09:00:00"), fields={"status": "failed"})
+    _publish(fake, NEW_PARTIAL, files=ONLY_RESULTS, fields={"status": "failed"})
+    _serve_s3(monkeypatch, fake)
+    assert governance_cli.main(["dbt", "spark"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["run_status"] == "failed" and output["evidence"]["execution_id"] == "c1"
+    assert [item["execution_id"] for item in output["evidence"]["skipped_runs"]] == ["b1"]
+    assert fake_workflow.seen["dbtManifestFilePath"][1] == MANIFEST
 
 
 def test_dbt_task_still_reads_a_staged_folder(fake_workflow: type[_FakeWorkflow], tmp_path: Path) -> None:

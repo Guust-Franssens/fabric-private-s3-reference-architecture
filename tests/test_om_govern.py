@@ -172,6 +172,6 @@ def test_dbt_plan_says_which_s3_run_it_would_ingest(config_file: Path, capsys: p
     assert om_govern.main(["dbt", "spark", "--config", str(config_file)], run=recorder) == 0
     assert om_govern.main(["dbt", "polars", "--execution-id", "x1", "--config", str(config_file)], run=recorder) == 0
     out = capsys.readouterr().out
-    assert "reads the latest complete run of spark from S3" in out
+    assert "reads the latest ingestible run of spark from S3" in out
     assert "reads execution x1 of polars from S3" in out and "matches the run's receipt" in out
     assert not recorder.calls
