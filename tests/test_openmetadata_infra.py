@@ -1,13 +1,19 @@
 """Offline checks for the OpenMetadata VM, its start script, the Polaris reader and the lab driver's gates."""
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
 import types
 from typing import Any
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -256,6 +262,11 @@ def test_delete_removes_principal_and_both_roles_and_tolerates_absence() -> None
 # ---- Lab driver ---------------------------------------------------------------------------------------------------
 
 
+_PUBLIC_PEM = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8A\n-----END PUBLIC KEY-----\n"
+_PUBLIC_B64 = base64.b64encode(_PUBLIC_PEM.encode("ascii")).decode("ascii")
+_SEALED_B64 = base64.b64encode(bytes(range(256)) + bytes(128)).decode("ascii")
+
+
 class _Az:
     """Fake Azure CLI: records every call and answers the few read-only ones the driver makes."""
 
@@ -271,6 +282,12 @@ class _Az:
         self.resources = resources or {}
         self.what_if = what_if or {"changes": []}
         self.tags = tags or {"managedBy": "fabric-private-s3-medallion-demo", "labId": "abc"}
+        self.runs: dict[str, dict] = {  # Run Command instance views by name; the Polaris steps share a default
+            "om-s3-reader-key": {"exitCode": 0, "output": f"public-key:{_PUBLIC_B64}\n"},
+            "om-s3-reader-seal": {"exitCode": 0, "output": f"sealed:{_SEALED_B64}\n"},
+            "om-s3-reader-credential": {"exitCode": 0, "output": "s3-credential-installed\n"},
+            "om-s3-reader-cleanup": {"exitCode": 0, "output": "s3-credential-removed\n"},
+        }
 
     def __call__(self, args: list[str]) -> str:
         self.calls.append(args)
@@ -283,7 +300,9 @@ class _Az:
         if args[:2] == ["resource", "list"]:
             return json.dumps(self.resources.get(args[args.index("--name") + 1], []))
         if args[:3] == ["vm", "run-command", "show"]:
+            name = args[args.index("--run-command-name") + 1]
             return json.dumps(
+                self.runs.get(name) or
                 {"exitCode": 0, "output": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
                  + json.dumps({"principal": "openmetadata_reader", "client_id": "cid", "list_status": 200,
                                "namespaces": ["bronze"], "write_probe_status": 403}) + "\n"}
@@ -302,6 +321,10 @@ class _Az:
             ["deployment", "group", "what-if"],
         )
         return [c for c in self.calls if not any(c[: len(read)] == read for read in reads)]
+
+    def run_commands(self) -> dict[str, list[str]]:
+        """Every Run Command created, by name (each name is used once per driver call)."""
+        return {c[c.index("--run-command-name") + 1]: c for c in self.calls if c[:3] == ["vm", "run-command", "create"]}
 
 
 def _changes(*items: tuple[str, str]) -> dict:
@@ -379,8 +402,8 @@ def test_reader_secret_travels_only_as_a_protected_parameter(
     """The secret is never a plain parameter, script text or printed output; Run Command resources are removed."""
     fake = _Az()
     assert openmetadata_lab.main(["reader", "create", "--config", str(config_file), "--confirm"], fake) == 0
-    creates = [c for c in fake.calls if c[:3] == ["vm", "run-command", "create"]]
-    assert len(creates) == 2
+    creates = [c for c in fake.calls if c[:3] == ["vm", "run-command", "create"] and "--protected-parameters" in c]
+    assert [c[c.index("--run-command-name") + 1] for c in creates] == ["om-reader-create", "om-reader-credential"]
     for command in creates:
         secret = command[command.index("--protected-parameters") + 1].split("=", 1)[1]
         assert len(secret) >= 32
@@ -388,9 +411,235 @@ def test_reader_secret_travels_only_as_a_protected_parameter(
             secret in part for part in command if part is not command[command.index("--protected-parameters") + 1]
         )
         assert secret not in capsys.readouterr().out
-    assert len([c for c in fake.calls if c[:3] == ["vm", "run-command", "delete"]]) == 2
+    assert len([c for c in fake.calls if c[:3] == ["vm", "run-command", "delete"]]) == 5
     credential_script = creates[1][creates[1].index("--script") + 1]
     assert "chmod 0600 /etc/inventory-openmetadata/polaris-reader.json" in credential_script
+
+
+def _param(command: list[str], key: str) -> str:
+    """The value of one plain Run Command parameter."""
+    values = [part.split("=", 1)[1] for part in command if part.startswith(f"{key}=")]
+    assert len(values) == 1, (key, command)
+    return values[0]
+
+
+def test_s3_reader_secret_is_sealed_on_the_storage_vm_and_unsealed_only_on_vm3(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """VM 3 makes a one-time key, the storage VM seals the Key Vault secret to it, VM 3 unseals it into a 0600 file."""
+    fake = _Az()
+    assert openmetadata_lab.main(["reader", "create", "--config", str(config_file), "--confirm"], fake) == 0
+    runs = fake.run_commands()
+    assert list(runs)[2:] == ["om-s3-reader-key", "om-s3-reader-seal", "om-s3-reader-credential"]
+    key, seal, place = runs["om-s3-reader-key"], runs["om-s3-reader-seal"], runs["om-s3-reader-credential"]
+    assert [c[c.index("--vm-name") + 1] for c in (key, seal, place)] == [
+        "inventory-om",
+        "inventory-minio",
+        "inventory-om",
+    ]
+    for command in (key, seal, place):
+        assert "--protected-parameters" not in command  # only a public key and ciphertext ever travel
+    assert _param(seal, "OM_PUBLIC_KEY_B64") == _PUBLIC_B64
+    assert _param(place, "SEALED_B64") == _SEALED_B64
+    assert _param(place, "S3_ACCESS_KEY") == "inventory-reader"
+    assert _param(place, "S3_ENDPOINT") == "https://s3.example.com:9000"
+    seal_script = seal[seal.index("--script") + 1]
+    assert "/secrets/inventory-s3-reader-secret-key?api-version=7.4" in seal_script
+    assert '"rsa_padding_mode:oaep"' in seal_script and '"-encrypt", "-pubin"' in seal_script
+    place_script = place[place.index("--script") + 1]
+    assert "trap 'rm -rf /run/inventory-openmetadata-s3-exchange' EXIT" in place_script
+    assert "pkeyutl -decrypt" in place_script and "0o600" in place_script
+    assert 'os.replace(temporary, "/etc/inventory-openmetadata/s3-reader.json")' in place_script
+    assert "-----BEGIN PUBLIC KEY-----" in base64.b64decode(_param(seal, "OM_PUBLIC_KEY_B64")).decode()
+    out = capsys.readouterr().out
+    assert "s3-credential-installed: /etc/inventory-openmetadata/s3-reader.json" in out
+    assert _SEALED_B64 not in out
+    assert "om-s3-reader-cleanup" not in runs
+    assert len([c for c in fake.calls if c[:3] == ["vm", "run-command", "delete"]]) == len(runs)
+
+
+@pytest.mark.parametrize(
+    ("step", "view", "message"),
+    [
+        ("om-s3-reader-key", {"exitCode": 1, "error": "openssl: not found"}, "one-time key"),
+        ("om-s3-reader-key", {"exitCode": 0, "output": "public-key:not base64!\n"}, "malformed public key"),
+        (
+            "om-s3-reader-key",
+            {"exitCode": 0, "output": "public-key:" + base64.b64encode(b"-----BEGIN PRIVATE KEY-----\n").decode()},
+            "other than a public key",
+        ),
+        ("om-s3-reader-seal", {"exitCode": 1, "error": "Reading the S3 reader secret failed: HTTP 403."}, "HTTP 403"),
+        ("om-s3-reader-seal", {"exitCode": 0, "output": "sealed:" + base64.b64encode(bytes(256)).decode()}, "256"),
+        ("om-s3-reader-seal", {"exitCode": 0, "output": "nothing\n"}, "no sealed line"),
+        ("om-s3-reader-credential", {"exitCode": 1, "error": "Could not unseal"}, "Could not unseal"),
+        ("om-s3-reader-credential", {"exitCode": 0, "output": "\n"}, "Installing the S3 reader credential"),
+    ],
+)
+def test_failed_s3_staging_stops_and_drops_the_one_time_key(
+    config_file: Path, capsys: pytest.CaptureFixture[str], step: str, view: dict, message: str
+) -> None:
+    """Any failed or implausible step ends reader create with exit 1, skips later steps and removes the one-time key."""
+    fake = _Az()
+    fake.runs[step] = view
+    assert openmetadata_lab.main(["reader", "create", "--config", str(config_file), "--confirm"], fake) == 1
+    assert message in capsys.readouterr().err
+    runs = fake.run_commands()
+    order = ["om-s3-reader-key", "om-s3-reader-seal", "om-s3-reader-credential"]
+    assert [name for name in order if name in runs] == order[: order.index(step) + 1]
+    cleanup = runs["om-s3-reader-cleanup"]
+    assert cleanup[cleanup.index("--vm-name") + 1] == "inventory-om"
+    script = cleanup[cleanup.index("--script") + 1]
+    assert "rm -rf /run/inventory-openmetadata-s3-exchange" in script
+    assert "s3-reader.json" not in script  # a failed refresh leaves a previously staged credential alone
+
+
+def test_reader_delete_also_removes_the_s3_reader_credential(config_file: Path) -> None:
+    """Teardown of the reader removes both credentials; a failed removal is an error, not a silent success."""
+    fake = _Az()
+    assert openmetadata_lab.main(["reader", "delete", "--config", str(config_file), "--confirm"], fake) == 0
+    runs = fake.run_commands()
+    assert list(runs) == ["om-reader-delete", "om-s3-reader-cleanup"]
+    script = runs["om-s3-reader-cleanup"][runs["om-s3-reader-cleanup"].index("--script") + 1]
+    assert "rm -f /etc/inventory-openmetadata/s3-reader.json" in script
+    failing = _Az()
+    failing.runs["om-s3-reader-cleanup"] = {"exitCode": 1, "error": "rm: cannot remove"}
+    assert openmetadata_lab.main(["reader", "delete", "--config", str(config_file), "--confirm"], failing) == 1
+
+
+def test_reader_plan_names_the_s3_credential(config_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The plan says what create stages and where its secret comes from, and what delete removes."""
+    openmetadata_lab.main(["reader", "create", "--config", str(config_file)], _Az())
+    plan = capsys.readouterr().out
+    assert "inventory-reader" in plan and "inventory-s3-reader-secret-key" in plan and "s3-reader.json" in plan
+    openmetadata_lab.main(["reader", "delete", "--config", str(config_file)], _Az())
+    assert "remove the S3 reader credential /etc/inventory-openmetadata/s3-reader.json" in capsys.readouterr().out
+
+
+class _Response(io.BytesIO):
+    """A urllib response body."""
+
+
+def _run_seal_program(monkeypatch: pytest.MonkeyPatch, vault: Any, openssl: Any) -> list[tuple[str, dict]]:
+    """Execute the storage VM's seal program with fake IMDS, Key Vault, systemctl and openssl."""
+    requests: list[tuple[str, dict]] = []
+
+    class Opener:  # pylint: disable=too-few-public-methods
+        """Answers IMDS with a token and Key Vault with `vault`."""
+
+        def open(self, request: urllib.request.Request, timeout: int) -> _Response:
+            """Record the request and answer it."""
+            assert timeout == 30
+            requests.append((request.full_url, dict(request.header_items())))
+            if urlsplit(request.full_url).hostname == "169.254.169.254":
+                return _Response(json.dumps({"access_token": "imds-token"}).encode())
+            return vault(request)
+
+    def fake_run(command: list[str], **kwargs: Any) -> types.SimpleNamespace:
+        if command[0] == "systemctl":
+            return types.SimpleNamespace(stdout="A=1 RUSTFS_VAULT_URL=https://kv-abc.vault.azure.net/ B=2\n")
+        return openssl(command, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["seal.py", "/work/om.pub"])
+    program = compile(openmetadata_lab._SEAL_PROGRAM, "seal.py", "exec")  # pylint: disable=protected-access
+    exec(program, {"__name__": "__main__"})  # pylint: disable=exec-used
+    return requests
+
+
+def test_seal_program_hands_the_secret_to_openssl_only_on_stdin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The secret is read with the VM identity, given to openssl on stdin and only its ciphertext is printed."""
+    seen: list[tuple[list[str], dict]] = []
+
+    def openssl(command: list[str], **kwargs: Any) -> types.SimpleNamespace:
+        seen.append((command, kwargs))
+        return types.SimpleNamespace(stdout=b"\x07" * 384)
+
+    def vault(_request: urllib.request.Request) -> _Response:
+        return _Response(json.dumps({"value": SECRET}).encode())
+
+    requests = _run_seal_program(monkeypatch, vault, openssl)
+    assert requests[1][0] == "https://kv-abc.vault.azure.net/secrets/inventory-s3-reader-secret-key?api-version=7.4"
+    assert requests[1][1]["Authorization"] == "Bearer imds-token"
+    assert len(seen) == 1
+    command, kwargs = seen[0]
+    assert command[:5] == ["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey"]
+    assert not any(SECRET in part for part in command), "the secret is never an argument"
+    assert kwargs["input"] == SECRET.encode()
+    out = capsys.readouterr()
+    assert out.out == "sealed:" + base64.b64encode(b"\x07" * 384).decode() + "\n"
+    assert SECRET not in out.out + out.err
+
+
+@pytest.mark.parametrize("failure", ["vault-403", "openssl", "too-long"])
+def test_seal_program_errors_name_no_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    """Whatever fails, the exit message carries neither the secret nor the identity token."""
+
+    def openssl(command: list[str], **_kwargs: Any) -> types.SimpleNamespace:
+        if failure == "openssl":
+            raise subprocess.CalledProcessError(1, command, output=SECRET.encode(), stderr=SECRET.encode())
+        return types.SimpleNamespace(stdout=b"\x07" * 384)
+
+    def vault(request: urllib.request.Request) -> _Response:
+        if failure == "vault-403":
+            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden " + SECRET, {}, None)  # type: ignore[arg-type]
+        return _Response(json.dumps({"value": SECRET * (10 if failure == "too-long" else 1)}).encode())
+
+    with pytest.raises(SystemExit) as raised:
+        _run_seal_program(monkeypatch, vault, openssl)
+    message = str(raised.value.code)
+    assert {"vault-403": "HTTP 403", "openssl": "CalledProcessError", "too-long": "too long"}[failure] in message
+    out = capsys.readouterr()
+    for text in (message, out.out, out.err):
+        assert SECRET not in text and "imds-token" not in text
+
+
+def test_write_program_stores_the_credential_atomically(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """VM 3's writer turns the unsealed secret on stdin into a 0600 JSON file, silently; empty input is refused."""
+    target = tmp_path / "s3-reader.json"
+    program = openmetadata_lab._WRITE_PROGRAM.replace(  # pylint: disable=protected-access
+        openmetadata_lab.S3_READER_FILE, target.as_posix()
+    )
+    environment = {"S3_ACCESS_KEY": "inventory-reader", "S3_ENDPOINT": "https://s3.example.com:9000"}
+    for key, value in {**environment, "S3_BUCKET": "fabric-inventory-demo", "S3_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(key, value)
+    modes: list[int] = []
+    real_open, real_chmod = os.open, os.chmod
+
+    def recording_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        modes.append(mode)
+        return real_open(path, flags, mode, **kwargs)
+
+    def recording_chmod(path: Any, mode: int, **kwargs: Any) -> None:
+        modes.append(mode)
+        real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "chmod", recording_chmod)
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(SECRET.encode())))
+    exec(compile(program, "write.py", "exec"), {"__name__": "__main__"})  # pylint: disable=exec-used
+    assert modes == [0o600, 0o600], "created and kept owner-only, also where the OS ignores mode bits"
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "access_key_id": "inventory-reader",
+        "secret_access_key": SECRET,
+        "endpoint": "https://s3.example.com:9000",
+        "bucket": "fabric-inventory-demo",
+        "region": "us-east-1",
+    }
+    assert not (tmp_path / "s3-reader.json.tmp").exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b"")))
+    with pytest.raises(SystemExit, match="Could not unseal"):
+        exec(compile(program, "write.py", "exec"), {"__name__": "__main__"})  # pylint: disable=exec-used
 
 
 def test_reader_output_parser_rejects_truncated_or_key_bearing_output() -> None:
