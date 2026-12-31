@@ -612,14 +612,19 @@ def _fake_workflow(monkeypatch: pytest.MonkeyPatch) -> type[_FakeWorkflow]:
     return _FakeWorkflow
 
 
+def _serve_s3(monkeypatch: pytest.MonkeyPatch, fake: FakeS3) -> None:
+    """Stage the reader credential like om_govern does and point the client at the fake endpoint."""
+    monkeypatch.setenv("S3_READER_JSON", json.dumps({"access_key_id": ACCESS_KEY, "secret_access_key": SECRET}))
+    monkeypatch.setenv("S3_FQDN", "s3.example.com")
+    monkeypatch.setattr(evidence, "s3_client", lambda settings: _client(fake))
+
+
 def test_dbt_task_ingests_verified_s3_bytes_then_removes_them(
     monkeypatch: pytest.MonkeyPatch, fake_workflow: type[_FakeWorkflow], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`python -m governance dbt spark` reads the latest run from S3; the workflow sees exactly the verified bytes."""
     fake = _four_runs()
-    monkeypatch.setenv("S3_READER_JSON", json.dumps({"access_key_id": ACCESS_KEY, "secret_access_key": SECRET}))
-    monkeypatch.setenv("S3_FQDN", "s3.example.com")
-    monkeypatch.setattr(evidence, "s3_client", lambda settings: _client(fake))
+    _serve_s3(monkeypatch, fake)
     assert governance_cli.main(["dbt", "spark"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["source"] == "s3" and output["evidence"]["execution_id"] == RUN_A[1]
@@ -630,6 +635,19 @@ def test_dbt_task_ingests_verified_s3_bytes_then_removes_them(
     assert SECRET not in json.dumps(output)
 
 
+def test_dbt_task_ingests_the_requested_execution(
+    monkeypatch: pytest.MonkeyPatch, fake_workflow: type[_FakeWorkflow], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--execution-id reaches the S3 fetch: that older run is ingested instead of the latest complete one."""
+    fake = _four_runs()
+    _serve_s3(monkeypatch, fake)
+    assert governance_cli.main(["dbt", "spark", "--execution-id", RUN_D[1]]) == 0
+    fetched = json.loads(capsys.readouterr().out)["evidence"]
+    assert (fetched["execution_id"], fetched["run_date"], fetched["selected"]) == (RUN_D[1], RUN_D[0], "requested")
+    assert fake.object_gets()[0] == _prefix("spark", RUN_D[0], RUN_D[1]) + "receipt.json"
+    assert fake_workflow.seen["dbtManifestFilePath"][1] == MANIFEST
+
+
 def test_dbt_task_reports_unverifiable_evidence_as_an_error(
     monkeypatch: pytest.MonkeyPatch, fake_workflow: type[_FakeWorkflow], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -637,9 +655,7 @@ def test_dbt_task_reports_unverifiable_evidence_as_an_error(
     fake = FakeS3()
     prefix = _publish(fake, RUN_A)
     fake.put(prefix + "dbt/manifest.json", MANIFEST.replace(b"1.9.0", b"1.9.9"), RUN_A[2])
-    monkeypatch.setenv("S3_READER_JSON", json.dumps({"access_key_id": ACCESS_KEY, "secret_access_key": SECRET}))
-    monkeypatch.setenv("S3_FQDN", "s3.example.com")
-    monkeypatch.setattr(evidence, "s3_client", lambda settings: _client(fake))
+    _serve_s3(monkeypatch, fake)
     assert governance_cli.main(["dbt", "spark", "--execution-id", RUN_A[1]]) == 1
     assert "SHA-256" in json.loads(capsys.readouterr().out)["error"]
     assert not fake_workflow.seen

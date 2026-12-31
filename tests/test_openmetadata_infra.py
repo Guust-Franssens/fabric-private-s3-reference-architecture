@@ -565,7 +565,8 @@ def test_seal_program_hands_the_secret_to_openssl_only_on_stdin(
     assert requests[1][1]["Authorization"] == "Bearer imds-token"
     assert len(seen) == 1
     command, kwargs = seen[0]
-    assert command[:5] == ["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey"] and SECRET not in command
+    assert command[:5] == ["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey"]
+    assert not any(SECRET in part for part in command), "the secret is never an argument"
     assert kwargs["input"] == SECRET.encode()
     out = capsys.readouterr()
     assert out.out == "sealed:" + base64.b64encode(b"\x07" * 384).decode() + "\n"
@@ -597,8 +598,10 @@ def test_seal_program_errors_name_no_value(
         assert SECRET not in text and "imds-token" not in text
 
 
-def test_write_program_stores_the_credential_atomically(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """VM 3's writer turns the unsealed secret on stdin into the JSON file governance reads; empty input is refused."""
+def test_write_program_stores_the_credential_atomically(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """VM 3's writer turns the unsealed secret on stdin into a 0600 JSON file, silently; empty input is refused."""
     target = tmp_path / "s3-reader.json"
     program = openmetadata_lab._WRITE_PROGRAM.replace(  # pylint: disable=protected-access
         openmetadata_lab.S3_READER_FILE, target.as_posix()
@@ -606,8 +609,24 @@ def test_write_program_stores_the_credential_atomically(monkeypatch: pytest.Monk
     environment = {"S3_ACCESS_KEY": "inventory-reader", "S3_ENDPOINT": "https://s3.example.com:9000"}
     for key, value in {**environment, "S3_BUCKET": "fabric-inventory-demo", "S3_REGION": "us-east-1"}.items():
         monkeypatch.setenv(key, value)
+    modes: list[int] = []
+    real_open, real_chmod = os.open, os.chmod
+
+    def recording_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        modes.append(mode)
+        return real_open(path, flags, mode, **kwargs)
+
+    def recording_chmod(path: Any, mode: int, **kwargs: Any) -> None:
+        modes.append(mode)
+        real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "chmod", recording_chmod)
     monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(SECRET.encode())))
     exec(compile(program, "write.py", "exec"), {"__name__": "__main__"})  # pylint: disable=exec-used
+    assert modes == [0o600, 0o600], "created and kept owner-only, also where the OS ignores mode bits"
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err
     assert json.loads(target.read_text(encoding="utf-8")) == {
         "access_key_id": "inventory-reader",
         "secret_access_key": SECRET,
