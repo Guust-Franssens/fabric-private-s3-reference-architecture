@@ -1,0 +1,14 @@
+{
+  "subscription_id": "00000000-0000-0000-0000-000000000000",
+  "resource_group": "rg-inventory-s3-replace-with-lab-id",
+  "lab_id": "replace-with-the-existing-labId-tag",
+  "location": "swedencentral",
+  "polaris_fqdn": "polaris.example.com",
+  "s3_fqdn": "s3.example.com",
+  "storage_vm": "inventory-minio",
+  "storage_ip": "10.76.1.5",
+  "om_ip": "10.76.1.7",
+  "admin_username": "omadmin",
+  "ssh_public_key_file": ".cache/om/om-lab-rsa.pub",
+  "vm_size": "Standard_D4s_v5"
+}

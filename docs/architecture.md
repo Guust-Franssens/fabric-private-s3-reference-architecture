@@ -8,15 +8,19 @@ Azure Private Link Service and an internal load balancer. The lab was manually c
 demonstrates a private S3 path in Azure, not writeback to a physical on-premises server.
 
 The editable [logo-based SVG](architecture.svg), also available as a [high-resolution PNG](architecture.png)
-and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.2 design**:
+and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.4 design**:
 
 - **VM 1:** Windows on-premises data gateway plus a separate TCP forwarder.
 - **VM 2:** RustFS for Iceberg data, Polaris for the REST Catalog, and PostgreSQL on a private service network.
 - **Fabric:** a schema-enabled Lakehouse, read-only Iceberg table shortcuts and a Spark/PyIceberg notebook.
 - **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
   same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
+- **VM 3 (v2.4):** a self-hosted governance catalog for lineage, data quality and a business glossary (OpenMetadata
+  in this lab), shown with the supporting data governance pillar below the diagram; see
+  [V2.4](#v24-self-hosted-data-governance).
 
 V2.3 keeps these paths and adds a second notebook; see [one dbt project, two engines](#v23-one-dbt-project-two-engines).
+V2.4 adds the governance pillar without changing any of them.
 
 V1 ran, reset and replayed in the dedicated two-VM Azure lab. Its five Delta tables were independently read through
 gateway-backed schema shortcuts after each run.
@@ -148,6 +152,34 @@ with it without running SQL, removes the token from the session configuration be
 `DBT_ENV_SECRET_` environment variable, which dbt scrubs from its logs. Both notebooks refuse to write a dbt profile,
 artifact, lineage file or receipt that contains the credential or a bearer token.
 
+## V2.4: self-hosted data governance
+
+V2.4 adds data governance as a supporting pillar: lineage, data quality and a business glossary, with the metadata
+self-hosted next to the data so it stays under your control. In the diagram the catalog is **VM 3** in the self-hosted
+infrastructure. It reads Polaris with a read-only principal and ingests the run evidence (dbt artifacts) that each
+notebook run publishes, and the pillar below the diagram lists the four capabilities. It is data governance, not an AI
+context layer and not a Microsoft Purview replacement, and it changes neither the data paths nor the notebooks. This lab
+runs [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with these capabilities fits the same
+place.
+
+- **VM 3.** `inventory-om` (Ubuntu 24.04, no public address) in the lab's virtual network runs OpenMetadata 2.1.2,
+  MySQL, Elasticsearch and an ingestion container with Docker, every image pinned by digest. Only the web UI is
+  published, and only on the VM's loopback address; operators reach it through Bastion.
+- **Metadata path.** A read-only Polaris principal (one catalog role with five read privileges on the demo catalog) lists
+  the tables over the private route, with OAuth2 and TLS against the lab's CA. Its vended credentials can read table
+  metadata; a write is refused. One temporary rule on the storage VM's NSG lets only the OpenMetadata VM reach Polaris
+  (`8181`) and RustFS (`9000`).
+- **Discovery by script.** OpenMetadata 2.1.2 has no Iceberg, Iceberg REST or Polaris connector, so `governance register`
+  creates the tables and the two raw files in the catalog. The dbt artifacts of each engine then add lineage, test
+  results and the glossary links. The operator stages the artifacts over the private Bastion path.
+- **Outside the data path.** OneLake shortcuts, the gateway, the notebooks and Fabric's own governance are unchanged
+  and are not read by the catalog.
+- **Hosting.** The catalog needs only Polaris, RustFS metadata reads and its own storage, so on premises it would run on a
+  customer server next to Polaris instead of in the Azure lab. That has not been tested here.
+
+The [data governance guide](governance.md) has the discovery result, the Trino option, the steps, the demo
+walkthrough and the boundaries.
+
 ## V1 Delta read and write paths
 
 **Read:** the v1 Lakehouse exposes `Files/staging` and the three layer schema shortcuts using an S3-compatible
@@ -167,7 +199,8 @@ rules and load-balancer health probes must all be checked in the actual deployme
 ## From the Azure lab to on-premises infrastructure
 
 The diagram groups services by who runs them. In the lab, two Azure VMs stand in for customer-managed servers.
-An organization can host the data gateway, S3-compatible storage, Polaris and PostgreSQL on premises. In this
+An organization can host the data gateway, S3-compatible storage, Polaris, PostgreSQL and the governance catalog on
+premises. In this
 pattern, Private Link Service, the internal load balancer and its TCP forwarder stay in Azure. The forwarder
 shares VM 1 with the gateway only in the lab.
 

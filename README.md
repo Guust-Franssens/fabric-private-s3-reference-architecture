@@ -6,7 +6,7 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 
 <p align="center">
   <a href="docs/architecture.png">
-    <img src="docs/architecture.svg" alt="Fabric Spark writes Iceberg files to RustFS and commits metadata through Polaris. OneLake reads the files independently." width="100%">
+    <img src="docs/architecture.svg" alt="Fabric Spark writes Iceberg files to RustFS and commits metadata through Polaris. OneLake reads the files independently. A third self-hosted VM runs a governance catalog for lineage, data quality and a business glossary, keeping the metadata on your own infrastructure." width="100%">
   </a>
 </p>
 
@@ -32,11 +32,26 @@ Pick the notebook that fits your workload:
 Both engines produce the same results and publish dbt artifacts plus [OpenLineage](https://openlineage.io/) events
 for every run. Their lineage uses the same dataset names, so the two graphs merge at the shared raw files. See the
 [architecture notes](docs/architecture.md#v23-one-dbt-project-two-engines) for the differences, and
-[lineage and data quality](docs/lineage.md) for the graphs and test results in Marquez, OpenMetadata and dbt docs.
+[lineage and data quality](docs/lineage.md) for the graphs and test results.
 
 Each notebook carries the project as an embedded zip, so a run needs no upload step. After editing `dbt/` or
 `lineage/inventory_lineage.py`, run `uv run python -m scripts.sync_dbt_payload` to regenerate both notebooks;
 `--check` reports a stale notebook, and deploy refuses one.
+
+## Data governance (v2.4)
+
+V2.4 adds data governance as a supporting pillar: **lineage**, **data quality** and a **business glossary**, with the
+metadata self-hosted next to RustFS and Polaris so it stays under your control. Fabric still does the compute. In the
+diagram the catalog is VM 3 in the self-hosted infrastructure. It is not an AI context layer and not a replacement for
+Microsoft Purview. It answers questions such as "Why are we proposing 373 replenishment units?" from the catalog
+alone: the meaning of the number, the rule behind it, where the data comes from and which checks passed.
+
+This lab implements the pillar with [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with
+these capabilities fits the same place. OpenMetadata has no connector that discovers Iceberg tables in Polaris, so a
+small registration script reads them from the private catalog with a read-only principal, and the dbt artifacts add
+lineage and test results. [Data governance](docs/governance.md) has the discovery result, the steps, the glossary and
+the failing-test demo. Marquez, the v2.3 lineage viewer, is no longer part of the demo; the OpenLineage export remains
+as an open output.
 
 ## Version boundary and data paths
 
@@ -135,6 +150,9 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
   credentials, rather than through its own engine. OneLake conversion is asynchronous, and a successful
   conversion log alone does not establish that the current Delta files are readable.
 - Customer-managed keys and a Power BI report are not implemented as part of this demo.
+- The OpenMetadata catalog (v2.4) documents the data and does not enforce access to it. It does not audit Fabric's
+  own metadata or logging, and the Iceberg tables are registered by a script, not discovered automatically. See
+  [data governance](docs/governance.md#boundaries).
 - VM compute, disks, networking, Key Vault and Fabric capacity can incur charges. Stopping a VM does not remove every
   billable resource. Deployment requires `--confirm --exclusive-lab`; cleanup is manual.
 
@@ -143,7 +161,7 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
 ```powershell
 uv run ruff format --check .
 uv run ruff check .
-uv run pylint scripts tests lineage
+uv run pylint scripts tests lineage governance infra
 uv run pytest
 ```
 

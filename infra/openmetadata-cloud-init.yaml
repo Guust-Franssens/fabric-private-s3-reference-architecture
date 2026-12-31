@@ -1,0 +1,54 @@
+#cloud-config
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - docker.io
+  - docker-compose-v2
+
+write_files:
+  - path: /etc/sysctl.d/99-inventory-openmetadata.conf
+    permissions: '0644'
+    content: |
+      vm.max_map_count=262144
+  - path: /usr/local/bin/inventory-openmetadata-start.py
+    permissions: '0700'
+    content: |
+      __OPENMETADATA_START_SCRIPT__
+  - path: /etc/inventory-openmetadata/compose.yaml
+    permissions: '0644'
+    content: |
+      __OPENMETADATA_COMPOSE__
+  - path: /etc/systemd/system/inventory-openmetadata.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Inventory demo OpenMetadata governance catalog
+      After=network-online.target docker.service
+      Wants=network-online.target
+      Requires=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/bin/python3 /usr/local/bin/inventory-openmetadata-start.py
+      ExecStop=/usr/bin/docker compose --project-name inventory-openmetadata --env-file /etc/inventory-openmetadata/stack.env --file /etc/inventory-openmetadata/compose.yaml stop
+      TimeoutStartSec=2400
+      TimeoutStopSec=300
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - - sh
+    - -ec
+    - |
+      test -x /usr/local/bin/inventory-openmetadata-start.py
+      python3 -m py_compile /usr/local/bin/inventory-openmetadata-start.py
+      docker compose version
+      sysctl --system >/dev/null
+      mkdir -p /etc/inventory-openmetadata/ca
+      systemctl daemon-reload
+      systemctl enable --now docker.service
+      # The unit starts the stack at every boot. Its first run pulls several gigabytes of images.
+      systemctl enable --now --no-block inventory-openmetadata.service

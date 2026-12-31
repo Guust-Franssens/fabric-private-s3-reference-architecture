@@ -618,3 +618,8 @@ VMs, disks, network services, Fabric capacity and Key Vault can incur charges. T
 only on their recorded dedicated lab; inspect their plans and the live inventory before confirming cleanup. Do not
 delete a shared capacity, workspace, bucket or key. Follow your organization's retention requirements and retain
 any required backups.
+
+V2.4 adds one more VM (`inventory-om`, about €0.19 per hour plus its disk) for the
+[governance catalog](governance.md). It is separate from everything above: `scripts.openmetadata_lab teardown` deletes
+only the resources that carry its own tag, and its `nsg-rule remove` and `reader delete` commands undo the temporary
+NSG rule and the read-only Polaris principal. See [costs and cleanup](governance.md#costs-and-cleanup) for the order.
