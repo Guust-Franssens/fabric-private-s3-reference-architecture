@@ -10,6 +10,20 @@ import pytest
 from scripts import build_demo_artifacts as artifacts
 
 
+def test_break_fixture_changes_only_the_first_quantity_and_keeps_the_rest(tmp_path: Path) -> None:
+    """The scratch corruption touches exactly one cell of one file; the dbt tests decide what notices it."""
+    source = artifacts.FIXTURES / "inventory_stock_20260901_000000_001.csv"
+    copy = tmp_path / source.name
+    copy.write_bytes(source.read_bytes())
+    artifacts.break_fixture(copy)
+    before, after = source.read_bytes().split(b"\n"), copy.read_bytes().split(b"\n")
+    assert len(before) == len(after)
+    assert [i for i, (a, b) in enumerate(zip(before, after)) if a != b] == [1]
+    old, new = before[1].split(b","), after[1].split(b",")
+    assert [i for i, (a, b) in enumerate(zip(old, new)) if a != b] == [4]
+    assert new[4] != old[4]
+
+
 def test_dbt_vars_guard_only_the_spark_run_and_pass_the_raw_columns() -> None:
     """The vars match what the notebooks pass; only Spark enables the guard."""
     spark = artifacts.dbt_vars("spark", ["a", "b"])

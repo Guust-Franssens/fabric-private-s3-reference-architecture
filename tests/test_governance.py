@@ -12,8 +12,9 @@ from typing import Any
 
 import pytest
 
-from governance import check, glossary, register
+from governance import check, explain, glossary, register
 from governance.dbt import ENGINES, workflow_config
+from governance.om_client import OpenMetadata
 
 ROOT = Path(__file__).resolve().parents[1]
 DBT_MODELS = ROOT / "dbt" / "models"
@@ -161,11 +162,11 @@ def test_patch_operations_add_what_is_missing_and_keep_existing_tags() -> None:
 def _fake_om(cases: list[dict[str, Any]]) -> SimpleNamespace:
     """A stand-in client that serves canned test cases so the checks can be driven offline."""
 
-    def get(path: str, **_params: Any) -> Any:
+    def list_all(path: str, **_params: Any) -> Any:
         assert path == "/api/v1/dataQuality/testCases"
-        return {"data": cases}
+        return cases
 
-    return SimpleNamespace(get=get)
+    return SimpleNamespace(list_all=list_all)
 
 
 def _cases(spark: int, polars: int, status: str | None = "Success") -> list[dict[str, Any]]:
@@ -192,3 +193,84 @@ def test_check_tests_reports_missing_cases_and_missing_results(spark, polars, st
     """A missing test case or a missing result is reported."""
     _summary, problems = check.check_tests(_fake_om(_cases(spark, polars, status)))  # type: ignore[arg-type]
     assert any(needle in problem for problem in problems)
+
+
+def _lineage() -> dict[str, Any]:
+    """A response shaped like OpenMetadata's: Gold <- Silver <- Bronze <- two raw files."""
+    ids = {"g": "gold", "s": "silver", "b": "bronze", "f1": "file1", "f2": "file2"}
+    return {
+        "entity": {"id": "g", "fullyQualifiedName": "svc.db.gold.fct"},
+        "nodes": [{"id": key, "fullyQualifiedName": name} for key, name in ids.items() if key != "g"],
+        "upstreamEdges": [
+            {"fromEntity": "s", "toEntity": "g"},
+            {"fromEntity": "b", "toEntity": "s"},
+            {"fromEntity": "f2", "toEntity": "b"},
+            {"fromEntity": "f1", "toEntity": "b"},
+        ],
+    }
+
+
+def test_chain_from_lineage_orders_levels_from_the_table_upstream() -> None:
+    """The answer reads downstream first: the fact, Silver, Bronze, then the raw files (sorted, no duplicates)."""
+    levels = explain.chain_from_lineage(_lineage())
+    assert levels == [["svc.db.gold.fct"], ["silver"], ["bronze"], ["file1", "file2"]]
+
+
+def test_chain_from_lineage_survives_a_cycle_and_a_table_without_parents() -> None:
+    """A cyclic edge cannot loop forever, and a table with no upstream is a one-level chain."""
+    cyclic = _lineage()
+    cyclic["upstreamEdges"].append({"fromEntity": "g", "toEntity": "f1"})
+    assert len(explain.chain_from_lineage(cyclic)) == 4
+    assert explain.chain_from_lineage({"entity": {"id": "x", "fullyQualifiedName": "t"}}) == [["t"]]
+
+
+def test_lineage_lines_indent_one_step_per_level() -> None:
+    """Each level is one step deeper, one asset per line, with the service prefix removed."""
+    lines = explain.lineage_lines([["svc.db.gold.fct"], ["svc.db.silver.sl"], ["a", "b"]], "svc.db.")
+    assert lines == ["gold.fct", "  <- silver.sl", "    <- a", "    <- b"]
+
+
+def test_test_lines_include_column_tests_and_do_not_mix_up_the_polars_twin() -> None:
+    """Column-level tests are listed under their column; br_x must not pick up br_x_polars tests."""
+    prefix = "inventory_lakehouse.inventory."
+    cases = [
+        {
+            "fullyQualifiedName": f"{prefix}bronze.br_x.col.not_null_br_x_col",
+            "name": "not_null_br_x_col.abc",
+            "entityLink": "<#E::table::t::columns::col>",
+            "testCaseStatus": "Failed",
+        },
+        {
+            "fullyQualifiedName": f"{prefix}bronze.br_x.complete",
+            "name": "complete",
+            "entityLink": "<#E::table::t>",
+            "testCaseStatus": "Success",
+        },
+        {
+            "fullyQualifiedName": f"{prefix}bronze.br_x_polars.complete",
+            "name": "complete",
+            "entityLink": "<#E::table::t>",
+            "testCaseStatus": "Success",
+        },
+    ]
+    lines = explain.test_lines(cases, [f"{prefix}bronze.br_x"])
+    assert lines == [
+        "- bronze.br_x.col: not_null_br_x_col -> Failed",
+        "- bronze.br_x: complete -> Success",
+    ]
+    assert explain.column_of("<#E::table::t>") is None
+
+
+def test_list_all_follows_the_paging_cursor() -> None:
+    """A second page is fetched with the cursor of the first, and the cursor of the last page ends the loop."""
+    om = OpenMetadata.__new__(OpenMetadata)
+    pages = {None: {"data": [1, 2], "paging": {"after": "next"}}, "next": {"data": [3], "paging": {}}}
+    seen = []
+
+    def request(_method, _path, params=None, **_kwargs):
+        seen.append(params.get("after"))
+        return pages[params.get("after")]
+
+    om.request = request  # type: ignore[method-assign]
+    assert om.list_all("/x") == [1, 2, 3]
+    assert seen == [None, "next"]

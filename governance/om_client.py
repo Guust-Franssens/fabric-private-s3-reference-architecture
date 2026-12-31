@@ -67,6 +67,17 @@ class OpenMetadata:
         """GET a path with query parameters."""
         return self.request("GET", path, params=params or None)
 
+    def list_all(self, path: str, **params: Any) -> list[Any]:
+        """Every item of a paged collection, following the `after` cursor."""
+        items: list[Any] = []
+        after = None
+        while True:
+            page = self.request("GET", path, params={**params, "limit": 100, **({"after": after} if after else {})})
+            items += page["data"]
+            after = (page.get("paging") or {}).get("after")
+            if not after:
+                return items
+
     def put(self, path: str, body: Any) -> Any:
         """Create or update (OpenMetadata's PUT is idempotent for entity collections)."""
         return self.request("PUT", path, body)

@@ -44,7 +44,7 @@ def check_lineage(om: OpenMetadata) -> list[str]:
 
 def check_tests(om: OpenMetadata) -> tuple[dict[str, Any], list[str]]:
     """Eight dbt test cases per engine, each with a latest result."""
-    cases = om.get("/api/v1/dataQuality/testCases", limit=200, fields="testCaseResult")["data"]
+    cases = om.list_all("/api/v1/dataQuality/testCases", fields="testCaseResult")
     cases = [case for case in cases if case["fullyQualifiedName"].startswith(f"{DB_SERVICE}.{OM_DATABASE}.")]
     per_engine = {"spark": 0, "polars": 0}
     statuses: dict[str, int] = {}
