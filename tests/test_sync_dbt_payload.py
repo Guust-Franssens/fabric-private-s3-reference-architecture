@@ -20,6 +20,7 @@ PROJECT_FILES = {
     "dbt/macros/naming.sql": "{% macro x() %}{% endmacro %}\n",
     "dbt/tests/complete_inventory.sql": "select 1 where false\n",
     "lineage/inventory_lineage.py": "EMITTER = True\n",
+    "lineage/run_evidence.py": "PUBLISHER = True\n",
 }
 PLACEHOLDER = f'{sync.HEADER}\n{sync.ZIP_NAME} = ""\n{sync.SHA_NAME} = ""\n'
 
@@ -138,10 +139,11 @@ def test_files_outside_the_allowlist_are_refused(root: Path, stray: str, capsys)
     assert sync.main(["--check"], root) == 1
 
 
-def test_a_missing_lineage_module_is_refused(root: Path) -> None:
-    """The lineage module is a required part of the payload."""
-    (root / "lineage" / "inventory_lineage.py").unlink()
-    with pytest.raises(sync.PayloadError, match="inventory_lineage.py"):
+@pytest.mark.parametrize("module", ["inventory_lineage.py", "run_evidence.py"])
+def test_a_missing_lineage_module_is_refused(root: Path, module: str) -> None:
+    """Both lineage modules are required parts of the payload."""
+    (root / "lineage" / module).unlink()
+    with pytest.raises(sync.PayloadError, match=module):
         sync.payload_files(root)
 
 
@@ -154,6 +156,9 @@ def test_check_flags_a_stale_payload_in_either_notebook(root: Path, capsys) -> N
     sync.main([], root)
     assert sync.main(["--check"], root) == 0
     (root / "lineage" / "inventory_lineage.py").write_text("EMITTER = False\n", encoding="utf-8")
+    assert sync.main(["--check"], root) == 1
+    sync.main([], root)
+    (root / "lineage" / "run_evidence.py").write_text("PUBLISHER = False\n", encoding="utf-8")
     assert sync.main(["--check"], root) == 1
 
 

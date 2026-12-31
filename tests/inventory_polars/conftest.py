@@ -48,7 +48,7 @@ def harness_fixture(
     monkeypatch.setitem(sys.modules, "dbt.cli.main", harness.dbt.module())
     monkeypatch.setitem(sys.modules, "deltalake", harness.deltalake())
     yield harness
-    for name in ("inventory_lineage", "inventory_iceberg_io"):
+    for name in ("inventory_lineage", "inventory_iceberg_io", "run_evidence"):
         sys.modules.pop(name, None)
     assert not any(name.startswith("DBT_ENV_SECRET") for name in os.environ)
     assert "POLARS_ICEBERG_PLANNER" not in os.environ

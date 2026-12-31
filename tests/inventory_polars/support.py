@@ -26,6 +26,7 @@ from cryptography.x509.oid import NameOID
 import pyarrow as pa
 
 from scripts.build_inventory_raw_dumps import build
+from tests.evidence_support import WRITER, EvidenceServer
 
 ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK = ROOT / "fabric" / "notebooks" / "inventory_nb_000_medallion_polars.ipynb"
@@ -138,6 +139,18 @@ MUTATIONS = {
         "raw_namespace=onelake_namespace(WORKSPACE_ID),",
         'raw_namespace=f"abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com",',
     ),
+    "evidence-record": ("output-tools", "published_texts[path] = text", "pass"),
+    "evidence-failed-mirror": ("output-tools", "    if not published_texts:\n        return failure\n", ""),
+    "evidence-failed-skip": ("output-tools", "    if not published_texts:\n", "    if True:\n"),
+    "evidence-mirror-error": (
+        "output-tools",
+        'return RuntimeError(safe_text(f"{failure_text(failure)} {s3_failure_note(error)}"))',
+        "return failure",
+    ),
+    "evidence-status": ("finish", '"succeeded" if lineage_error is None else "failed"', '"succeeded"'),
+    "evidence-raise": ("finish", 'raise RuntimeError(safe_text(f"{lineage_note}{s3_error}"))', "pass"),
+    "evidence-receipt": ("finish", 'receipt["s3_evidence"] = publish_s3_evidence(', "publish_s3_evidence("),
+    "writer-remember": ("build", 'remember(run_evidence_writer["client_secret"])', "pass"),
 }
 FAKE_LINEAGE = """
 import json
@@ -166,6 +179,8 @@ def openlineage_events(project_dir, target_dir, **kwargs):
         return [{"eventType": "COMPLETE", "facet": os.environ["DBT_ENV_SECRET_POLARIS_CREDENTIAL"]}]
     return [{"eventType": "START"}, {"eventType": "COMPLETE"}]
 """
+# The real publisher travels in the payload, so the notebook's S3 copy runs its actual code against EvidenceServer.
+RUN_EVIDENCE = (ROOT / "lineage" / "run_evidence.py").read_text(encoding="utf-8")
 
 
 def cells() -> dict[str, str]:
@@ -210,6 +225,7 @@ def make_payload(entries: dict[str, str] | None = None) -> tuple[str, str]:
             "dbt/dbt_project.yml": "name: inventory\nprofile: inventory\n",
             "dbt/models/bronze/br_inventory_stock.sql": "select 1\n",
             "lineage/inventory_lineage.py": FAKE_LINEAGE,
+            "lineage/run_evidence.py": RUN_EVIDENCE,
         }
     )
     buffer = io.BytesIO()
@@ -503,12 +519,12 @@ class Harness:  # pylint: disable=too-many-instance-attributes
             "client_secret": CLIENT_SECRET,
             "scope": "PRINCIPAL_ROLE:fabric_writer",
         }
+        self.writer = dict(WRITER)
+        self.evidence = EvidenceServer(PARAMETERS["S3_ENDPOINT"], "fabric-inventory-demo")
         self.notebookutils = SimpleNamespace(
             fs=self.fs,
             conf=SimpleNamespace(get=lambda _key: f"https://{onelake_host}"),
-            credentials=SimpleNamespace(
-                getSecret=lambda _url, _name: json.dumps(self.secret), getToken=lambda _audience: STORAGE_TOKEN
-            ),
+            credentials=SimpleNamespace(getSecret=self.get_secret, getToken=lambda _audience: STORAGE_TOKEN),
             runtime=SimpleNamespace(
                 context={"defaultLakehouseWorkspaceId": self.workspace_id, "defaultLakehouseId": self.lakehouse_id}
             ),
@@ -516,6 +532,10 @@ class Harness:  # pylint: disable=too-many-instance-attributes
             notebook=SimpleNamespace(exit=self.exits.append),
         )
         self.namespace: dict = {"__name__": "inventory_polars_notebook", "notebookutils": self.notebookutils}
+
+    def get_secret(self, _vault_url: str, name: str) -> str:
+        """Key Vault: the run-evidence writer by its fixed name; any other name is the Polaris principal."""
+        return json.dumps(self.writer if name == "run-evidence-writer" else self.secret)
 
     def metadata_location(self, identifier: tuple[str, str]) -> str:
         """Deterministic per table so the OneLake conversion log can name it."""
@@ -579,6 +599,10 @@ class Harness:  # pylint: disable=too-many-instance-attributes
         self.namespace.update(PARAMETERS, PUBLIC_CA_PEM=public_ca(), **parameters)
         execute(self.namespace, *DEFINITIONS)
         self.namespace["load_catalog"] = self.load_catalog
+        # The imports cell binds the real requests; Entra, STS and S3 are this run's EvidenceServer.
+        self.namespace["requests"] = self.evidence
+        self.evidence.bucket = self.namespace["S3_BUCKET"]
+        self.evidence.region = self.namespace["S3_REGION"]
         self.namespace["LAKEHOUSE_MOUNT"] = self.mount
         execute(self.namespace, "dbt-project")
         encoded, digest = make_payload()

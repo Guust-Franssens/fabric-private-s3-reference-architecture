@@ -59,10 +59,14 @@ def test_payload_extraction_refuses_entries_outside_the_allowlist(defined: dict,
     assert not (tmp_path / "escape.sql").exists()
 
 
-def test_payload_requires_project_and_lineage_module(defined: dict, tmp_path: Path) -> None:
-    """A payload without the lineage module is incomplete."""
-    encoded, _ = make_payload({"dbt/dbt_project.yml": "name: x\n"})
-    with pytest.raises(ValueError, match="lacks dbt/dbt_project.yml or lineage/inventory_lineage.py"):
+@pytest.mark.parametrize("missing", ["dbt/dbt_project.yml", "lineage/inventory_lineage.py", "lineage/run_evidence.py"])
+def test_payload_requires_project_and_lineage_modules(defined: dict, tmp_path: Path, missing: str) -> None:
+    """A payload without the dbt project, the lineage module or the run-evidence publisher is incomplete."""
+    entries = {"dbt/dbt_project.yml": "name: x\n", "lineage/inventory_lineage.py": "", "lineage/run_evidence.py": ""}
+    del entries[missing]
+    encoded, _ = make_payload(entries)
+    message = "lacks dbt/dbt_project.yml or lineage/inventory_lineage.py or lineage/run_evidence.py"
+    with pytest.raises(ValueError, match=message):
         defined["extract_payload"](base64.b64decode(encoded), tmp_path / "payload")
 
 
