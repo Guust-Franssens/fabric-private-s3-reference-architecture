@@ -739,6 +739,7 @@ def test_payload_extracts_only_the_verified_zip(helpers: dict, scratch: Path) ->
         ("profiles", "outside the allowlist"),
         ("traversal", "outside the allowlist"),
         ("lineage", "lacks dbt/dbt_project.yml or the lineage module"),
+        ("run_evidence", "lacks dbt/dbt_project.yml or the lineage module"),
     ],
 )
 def test_payload_refusals(helpers: dict, scratch: Path, change: str, message: str) -> None:
@@ -750,6 +751,8 @@ def test_payload_refusals(helpers: dict, scratch: Path, change: str, message: st
         members["dbt/../evil.py"] = "x = 1\n"
     elif change == "lineage":
         del members["lineage/inventory_lineage.py"]
+    elif change == "run_evidence":
+        del members["lineage/run_evidence.py"]
     encoded, digest = payload_zip(members)
     if change == "placeholder":
         encoded, digest = "", ""

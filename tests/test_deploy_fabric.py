@@ -25,7 +25,11 @@ _real_publish_wait = deploy_fabric._wait_publish_operation  # pylint: disable=pr
 _real_operation_wait = fabric_api.wait_operation
 V22_REQUIREMENTS = ["pyiceberg[pyarrow]==0.12.0", "pyarrow>=19,<26", "cryptography>=42"]
 V23_REQUIREMENTS = [*V22_REQUIREMENTS, *deploy_fabric.SPARK_REQUIRED_PINS]
-PAYLOAD_SOURCES = {"dbt/dbt_project.yml": "name: inventory\n", "lineage/inventory_lineage.py": "EMITTER = True\n"}
+PAYLOAD_SOURCES = {
+    "dbt/dbt_project.yml": "name: inventory\n",
+    "lineage/inventory_lineage.py": "EMITTER = True\n",
+    "lineage/run_evidence.py": "PUBLISHER = True\n",
+}
 
 
 def _environment_yml(requirements: list[str]) -> str:
