@@ -6,7 +6,7 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 
 <p align="center">
   <a href="docs/architecture.png">
-    <img src="docs/architecture.svg" alt="Fabric Spark writes Iceberg files to RustFS and commits metadata through Polaris. OneLake reads the files independently. A third self-hosted VM runs a governance catalog for lineage, data quality and a business glossary, keeping the metadata on your own infrastructure." width="100%">
+    <img src="docs/architecture.svg" alt="A Fabric notebook runs one dbt project on Spark or Polars, writes Iceberg files to RustFS and commits metadata through Polaris. It also stores each run's evidence on the private S3 storage. OneLake reads the files independently. A third self-hosted VM runs a governance catalog for lineage, data quality and a business glossary, keeping the metadata on your own infrastructure." width="100%">
   </a>
 </p>
 
