@@ -151,24 +151,24 @@
 <line x1="2828" y1="1038" x2="2828" y2="1122" stroke="#167b87" stroke-width="4" stroke-dasharray="9 7"/>
 <polygon points="2828,1144 2817,1122 2839,1122" fill="#167b87"/>
 <text x="2812" y="1080" fill="#167b87" font-size="18" font-weight="700" text-anchor="end">read-only reader</text>
-<rect x="72" y="1390" width="2856" height="240" rx="24" fill="#f3faf9" stroke="#b7d9d6" stroke-width="3"/>
+<rect x="72" y="1390" width="2856" height="240" rx="24" fill="#ffffff" stroke="#d2dee7" stroke-width="3"/>
 <text x="115" y="1440" fill="#167b87" font-size="22" font-weight="700" letter-spacing="2.5">SUPPORTING PILLAR  /  DATA GOVERNANCE</text>
 <text x="2885" y="1440" fill="#5f7a7a" font-size="20" font-weight="400" text-anchor="end">Any catalog with these capabilities fits  ·  the OpenLineage export stays an open standard</text>
 <g transform="translate(124 1492)" fill="none" stroke="#167b87" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><circle cx="14" cy="45" r="10"/><circle cx="76" cy="18" r="10"/><circle cx="76" cy="72" r="10"/><path d="M24 45h16c14 0 14-27 26-27M24 45h16c14 0 14 27 26 27"/></g>
 <text x="240" y="1522" fill="#163b3b" font-size="31" font-weight="700" >Lineage</text>
 <text x="240" y="1560" fill="#4c6a6a" font-size="23" font-weight="400" >Raw files → Bronze → Silver → Gold</text>
 <text x="240" y="1595" fill="#4c6a6a" font-size="23" font-weight="400" >for every engine and every run</text>
-<line x1="786" y1="1472" x2="786" y2="1605" stroke="#c9e2df" stroke-width="2"/>
+<line x1="786" y1="1472" x2="786" y2="1605" stroke="#dbe4eb" stroke-width="2"/>
 <g transform="translate(838 1492)" fill="none" stroke="#167b87" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M45 6l32 12v24c0 22-14 36-32 42C27 78 13 64 13 42V18z"/><path d="M31 45l10 10 19-21"/></g>
 <text x="954" y="1522" fill="#163b3b" font-size="31" font-weight="700" >Data quality</text>
 <text x="954" y="1560" fill="#4c6a6a" font-size="23" font-weight="400" >Every dbt test with its latest result</text>
 <text x="954" y="1595" fill="#4c6a6a" font-size="23" font-weight="400" >Failing tests raise tracked incidents</text>
-<line x1="1500" y1="1472" x2="1500" y2="1605" stroke="#c9e2df" stroke-width="2"/>
+<line x1="1500" y1="1472" x2="1500" y2="1605" stroke="#dbe4eb" stroke-width="2"/>
 <g transform="translate(1552 1492)" fill="none" stroke="#167b87" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M45 24c-10-8-24-10-36-8v56c12-2 26 0 36 8 10-8 24-10 36-8V16c-12-2-26 0-36 8z"/><path d="M45 24v56"/></g>
 <text x="1668" y="1522" fill="#163b3b" font-size="31" font-weight="700" >Business glossary</text>
 <text x="1668" y="1560" fill="#4c6a6a" font-size="23" font-weight="400" >Terms, owners and domains</text>
 <text x="1668" y="1595" fill="#4c6a6a" font-size="23" font-weight="400" >linked to the tables and columns</text>
-<line x1="2214" y1="1472" x2="2214" y2="1605" stroke="#c9e2df" stroke-width="2"/>
+<line x1="2214" y1="1472" x2="2214" y2="1605" stroke="#dbe4eb" stroke-width="2"/>
 <g transform="translate(2266 1492)" fill="none" stroke="#167b87" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><rect x="10" y="12" width="70" height="28" rx="6"/><rect x="10" y="50" width="70" height="28" rx="6"/><path d="M24 26h9m9 0h9M24 64h9m9 0h9"/><path d="M64 26h4m-4 38h4"/></g>
 <text x="2382" y="1522" fill="#163b3b" font-size="31" font-weight="700" >Metadata in your control</text>
 <text x="2382" y="1560" fill="#4c6a6a" font-size="23" font-weight="400" >Self-hosted next to your data</text>
