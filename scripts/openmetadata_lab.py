@@ -7,12 +7,16 @@ Commands (every command that changes Azure or Polaris is a plan until --confirm 
   deploy             what-if of infra/openmetadata.bicep; with --confirm, create the VM, NIC and NSG
   storage-vm         start | stop (deallocate) the existing RustFS/Polaris VM
   nsg-rule           add | remove the one NSG rule that lets the OpenMetadata VM reach Polaris and RustFS
-  reader             create | delete the read-only Polaris principal and place its credential on the OpenMetadata VM
+  reader             create | delete the read-only Polaris principal and place its credential on the OpenMetadata VM;
+                     create also stages the S3 reader credential (inventory-reader) there, delete removes it
   probe              run the Polaris discovery probe inside the OpenMetadata ingestion container (read-only)
   teardown           delete the OpenMetadata VM, NIC, NSG and OS disk (only if they carry the purpose tag)
 
 The configuration file (ignored by git) holds the non-secret lab identifiers; see infra/openmetadata-lab.example.json.
-No secret is printed or written to disk: the reader secret travels as a protected Run Command parameter.
+No secret is printed or written to disk outside root-only files on the VMs. The Polaris reader secret travels as a
+protected Run Command parameter. The S3 reader secret never leaves the VMs in clear text: the OpenMetadata VM creates a
+one-time RSA key pair, the storage VM reads the secret from Key Vault with its managed identity and seals it to that
+public key, and only the sealed bytes pass through this machine on their way back to the OpenMetadata VM.
 """
 
 from __future__ import annotations
@@ -43,6 +47,15 @@ OM_RESOURCES = {  # name -> resource type, in creation-independent order
     "inventory-om-nsg": "Microsoft.Network/networkSecurityGroups",
 }
 OM_DISK = "inventory-om-os"
+OM_VM = "inventory-om"
+# The static read-only RustFS key; in v2.5 its policy also lets it read run-evidence/ for governance.
+S3_READER_ACCESS_KEY = "inventory-reader"
+S3_READER_VAULT_SECRET = "inventory-s3-reader-secret-key"
+S3_READER_FILE = "/etc/inventory-openmetadata/s3-reader.json"
+S3_EXCHANGE_DIR = "/run/inventory-openmetadata-s3-exchange"  # tmpfs: the one-time private key never reaches a disk
+S3_BUCKET = "fabric-inventory-demo"
+S3_REGION = "us-east-1"
+SEALED_BYTES = 384  # one RSA-3072 OAEP block
 REQUIRED_KEYS = (
     "subscription_id",
     "resource_group",
@@ -362,8 +375,207 @@ def parse_reader_output(output: str) -> tuple[dict[str, Any], str]:
     return result, pem
 
 
+def om_s3_keypair_script() -> str:
+    """On the OpenMetadata VM: a one-time RSA key pair in a root-only tmpfs folder; prints only the public key."""
+    return (
+        "set -eu\n"
+        "umask 077\n"
+        f"rm -rf {S3_EXCHANGE_DIR}\n"
+        f"mkdir -m 0700 {S3_EXCHANGE_DIR}\n"
+        f"openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out {S3_EXCHANGE_DIR}/key.pem 2>/dev/null\n"
+        f"printf 'public-key:%s\\n' \"$(openssl pkey -in {S3_EXCHANGE_DIR}/key.pem -pubout | base64 -w0)\"\n"
+    )
+
+
+# Runs on the storage VM, whose managed identity may read the lab Key Vault (the same path RustFS itself uses).
+# Its only output is the secret sealed to the OpenMetadata VM's one-time public key; errors name no value.
+_SEAL_PROGRAM = f"""
+import base64, json, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+def read_json(url, headers):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}), NoRedirect())
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=30) as response:
+        return json.load(response)
+
+def vault_url():
+    shown = subprocess.run(
+        ["systemctl", "show", "inventory-rustfs.service", "--property=Environment", "--value"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    for item in shown:
+        if item.startswith("RUSTFS_VAULT_URL="):
+            url = item.split("=", 1)[1]
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme == "https" and (parts.hostname or "").endswith(".vault.azure.net"):
+                return url.rstrip("/")
+    sys.exit("inventory-rustfs.service names no Azure Key Vault (RUSTFS_VAULT_URL).")
+
+def main():
+    query = urllib.parse.urlencode({{"api-version": "2018-02-01", "resource": "https://vault.azure.net"}})
+    token = read_json(f"http://169.254.169.254/metadata/identity/oauth2/token?{{query}}", {{"Metadata": "true"}})
+    secret = read_json(
+        f"{{vault_url()}}/secrets/{S3_READER_VAULT_SECRET}?api-version=7.4",
+        {{"Authorization": "Bearer " + token["access_token"]}},
+    ).get("value")
+    if not isinstance(secret, str) or not secret or len(secret.encode("utf-8")) > 300:
+        sys.exit("Key Vault secret {S3_READER_VAULT_SECRET} is missing, empty or too long to seal.")
+    sealed = subprocess.run(
+        ["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", sys.argv[1], "-pkeyopt", "rsa_padding_mode:oaep",
+         "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
+        input=secret.encode("utf-8"), capture_output=True, check=True,
+    ).stdout
+    print("sealed:" + base64.b64encode(sealed).decode("ascii"))
+
+try:
+    main()
+except urllib.error.HTTPError as error:
+    sys.exit(f"Reading the S3 reader secret failed: HTTP {{error.code}}.")
+except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    sys.exit(f"Reading or sealing the S3 reader secret failed: {{type(error).__name__}}.")
+"""
+
+
+def storage_s3_seal_script() -> str:
+    """On the storage VM: read the S3 reader secret from Key Vault and print it sealed to OM_PUBLIC_KEY_B64."""
+    return (
+        "set -eu\n"
+        "umask 077\n"
+        "work=$(mktemp -d)\n"
+        "trap 'rm -rf \"$work\"' EXIT\n"
+        'printf \'%s\' "$OM_PUBLIC_KEY_B64" | base64 -d > "$work/om.pub"\n'
+        f"cat > \"$work/seal.py\" <<'__SEAL__'\n{_SEAL_PROGRAM.lstrip()}__SEAL__\n"
+        'python3 "$work/seal.py" "$work/om.pub"\n'
+    )
+
+
+# Runs on the OpenMetadata VM: reads the unsealed secret from stdin and writes the credential file atomically, 0600.
+_WRITE_PROGRAM = f"""
+import json, os, sys
+
+secret = sys.stdin.buffer.read().decode("utf-8")
+if not secret:
+    sys.exit("Could not unseal the S3 reader secret.")
+credential = {{
+    "access_key_id": os.environ["S3_ACCESS_KEY"],
+    "secret_access_key": secret,
+    "endpoint": os.environ["S3_ENDPOINT"],
+    "bucket": os.environ["S3_BUCKET"],
+    "region": os.environ["S3_REGION"],
+}}
+temporary = "{S3_READER_FILE}.tmp"
+handle = os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+with handle:
+    json.dump(credential, handle)
+    handle.write("\\n")
+os.chmod(temporary, 0o600)
+os.replace(temporary, "{S3_READER_FILE}")
+"""
+
+
+def om_s3_credential_script() -> str:
+    """On the OpenMetadata VM: unseal SEALED_B64 with the one-time key, write the root-only file, drop the key."""
+    oaep = "-pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256"
+    return (
+        "set -eu\n"
+        "umask 077\n"
+        f"trap 'rm -rf {S3_EXCHANGE_DIR}' EXIT\n"
+        f'test -s {S3_EXCHANGE_DIR}/key.pem || {{ echo "The one-time key is gone; run reader create again." >&2; '
+        "exit 2; }\n"
+        "install -d -m 0755 /etc/inventory-openmetadata\n"
+        f"printf '%s' \"$SEALED_B64\" | base64 -d > {S3_EXCHANGE_DIR}/sealed.bin\n"
+        f"cat > {S3_EXCHANGE_DIR}/write.py <<'__WRITE__'\n{_WRITE_PROGRAM.lstrip()}__WRITE__\n"
+        f"openssl pkeyutl -decrypt -inkey {S3_EXCHANGE_DIR}/key.pem -in {S3_EXCHANGE_DIR}/sealed.bin {oaep} "
+        f"| python3 {S3_EXCHANGE_DIR}/write.py\n"
+        "echo s3-credential-installed\n"
+    )
+
+
+def om_s3_cleanup_script(remove_credential: bool) -> str:
+    """On the OpenMetadata VM: drop the one-time key and, for reader delete, the S3 reader credential too."""
+    lines = ["set -eu", f"rm -rf {S3_EXCHANGE_DIR}"]
+    if remove_credential:
+        lines += [f"rm -f {S3_READER_FILE} {S3_READER_FILE}.tmp", "echo s3-credential-removed"]
+    return "\n".join(lines) + "\n"
+
+
+def _marker(view: dict[str, Any], prefix: str, step: str) -> str:
+    """The value of the one `<prefix>...` line in a Run Command's output; a failed step reports its error, trimmed."""
+    if view.get("exitCode") != 0:
+        raise LabError(f"{step} failed: {(view.get('error') or '').strip()[:500]}")
+    values = [line[len(prefix) :] for line in (view.get("output") or "").splitlines() if line.startswith(prefix)]
+    if len(values) != 1 or not values[0]:
+        raise LabError(f"{step} returned no {prefix.rstrip(':')} line.")
+    return values[0].strip()
+
+
+def _confirmed(view: dict[str, Any], line: str, step: str) -> None:
+    """A step succeeded only with exit code 0 and its confirmation line in the output."""
+    if view.get("exitCode") != 0 or line not in (view.get("output") or "").splitlines():
+        raise LabError(f"{step} failed: {(view.get('error') or '').strip()[:500]}")
+
+
+def _drop_s3_reader(config: dict[str, Any], run: Runner, remove_credential: bool) -> dict[str, Any] | None:
+    """Remove the one-time key (and with remove_credential the S3 reader file); warn instead of masking an error."""
+    try:
+        return _run_command(config, run, OM_VM, "om-s3-reader-cleanup", om_s3_cleanup_script(remove_credential))
+    except LabError:
+        print(f"Warning: could not clean up {S3_EXCHANGE_DIR} on {OM_VM}; remove it manually.", file=sys.stderr)
+        return None
+
+
+def _public_key(value: str) -> str:
+    """Accept only a base64 PEM public key, so nothing else is ever sent to the storage VM to be sealed against."""
+    try:
+        pem = base64.b64decode(value, validate=True).decode("ascii")
+    except ValueError:
+        raise LabError("The OpenMetadata VM returned a malformed public key.") from None
+    if not pem.startswith("-----BEGIN PUBLIC KEY-----") or "PRIVATE" in pem:
+        raise LabError("The OpenMetadata VM returned something other than a public key.")
+    return value
+
+
+def _sealed(value: str) -> str:
+    """Accept only one base64 RSA-3072 block."""
+    try:
+        size = len(base64.b64decode(value, validate=True))
+    except ValueError:
+        raise LabError("The storage VM returned a malformed sealed secret.") from None
+    if size != SEALED_BYTES:
+        raise LabError(f"The sealed secret has {size} bytes; expected {SEALED_BYTES}.")
+    return value
+
+
+def stage_s3_reader(config: dict[str, Any], run: Runner) -> int:
+    """Place the S3 reader credential on the OpenMetadata VM without its secret ever passing here in clear text."""
+    try:
+        keypair = _run_command(config, run, OM_VM, "om-s3-reader-key", om_s3_keypair_script())
+        public_key = _public_key(_marker(keypair, "public-key:", "Creating the one-time key on the OpenMetadata VM"))
+        seal = _run_command(
+            config, run, config["storage_vm"], "om-s3-reader-seal", storage_s3_seal_script(),
+            plain={"OM_PUBLIC_KEY_B64": public_key},
+        )  # fmt: skip
+        sealed = _sealed(_marker(seal, "sealed:", "Sealing the S3 reader secret on the storage VM"))
+        placed = _run_command(
+            config, run, OM_VM, "om-s3-reader-credential", om_s3_credential_script(),
+            plain={
+                "SEALED_B64": sealed, "S3_ACCESS_KEY": S3_READER_ACCESS_KEY,
+                "S3_ENDPOINT": f"https://{config['s3_fqdn']}:9000", "S3_BUCKET": S3_BUCKET, "S3_REGION": S3_REGION,
+            },
+        )  # fmt: skip
+        _confirmed(placed, "s3-credential-installed", "Installing the S3 reader credential on the OpenMetadata VM")
+    except LabError:
+        _drop_s3_reader(config, run, remove_credential=False)
+        raise
+    print(f"s3-credential-installed: {S3_READER_FILE} ({S3_READER_ACCESS_KEY}, root-only)")
+    return 0
+
+
 def cmd_reader(config: dict[str, Any], confirm: bool, run: Runner, action: str) -> int:
-    """Create or delete the read-only Polaris principal."""
+    """Create or delete the read-only Polaris principal, and stage or remove the S3 reader credential."""
     verify_context(config, run)
     environment = {
         "POLARIS_FQDN": config["polaris_fqdn"],
@@ -374,12 +586,21 @@ def cmd_reader(config: dict[str, Any], confirm: bool, run: Runner, action: str) 
         print(f"Plan only: {action} the read-only Polaris principal on {config['storage_vm']} through Run Command.")
         if action == "create":
             print("Then place its credential and the public CA on the OpenMetadata VM. No secret is printed.")
+            print(
+                f"Then stage the S3 reader credential ({S3_READER_ACCESS_KEY}) at {S3_READER_FILE} on {OM_VM}: "
+                f"{config['storage_vm']} reads {S3_READER_VAULT_SECRET} from Key Vault and seals it to a one-time "
+                f"key of {OM_VM}, so the secret never passes through this machine in clear text."
+            )
+        else:
+            print(f"Then remove the S3 reader credential {S3_READER_FILE} from {OM_VM}.")
         return 0
     name = f"om-reader-{action}"
     if action == "delete":
         view = _run_command(config, run, config["storage_vm"], name, reader_script("delete"), plain=environment)
         print(view.get("output", "").strip() or view.get("error", "").strip())
-        return 0 if view.get("exitCode") == 0 else 1
+        removed = _drop_s3_reader(config, run, remove_credential=True) or {}
+        print((removed.get("output") or "").strip() or (removed.get("error") or "").strip())
+        return 0 if view.get("exitCode") == 0 and removed.get("exitCode") == 0 else 1
     reader_secret = secrets.token_urlsafe(32)
     view = _run_command(
         config, run, config["storage_vm"], name, reader_script("create"),
@@ -401,7 +622,9 @@ def cmd_reader(config: dict[str, Any], confirm: bool, run: Runner, action: str) 
         protected={"READER_SECRET": reader_secret},
     )  # fmt: skip
     print((placed.get("output") or "").strip() or (placed.get("error") or "").strip())
-    return 0 if placed.get("exitCode") == 0 else 1
+    if placed.get("exitCode") != 0:
+        return 1
+    return stage_s3_reader(config, run)
 
 
 def probe_script() -> str:

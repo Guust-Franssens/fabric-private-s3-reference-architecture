@@ -9,8 +9,19 @@ Open the tunnel first and leave it running (the VM's resource ID comes from `az 
   az network bastion tunnel --name <bastion> --resource-group <group> --target-resource-id <inventory-om id> \
       --resource-port 22 --port 22022
 
-The package, and for dbt the artifact folder, are copied to the VM's /tmp, run inside the ingestion container and
-removed. The admin password and the Polaris reader credential are read on the VM and never leave it.
+dbt ingests a notebook run's evidence straight from S3: the latest complete run of the engine, or the one named by
+--execution-id. Inside the container governance.evidence lists run-evidence/v1/engine=<engine>/ with the read-only
+inventory-reader key, refuses a run without receipt.json and checks every dbt file's size and SHA-256 against it before
+the dbt workflow reads the verified bytes. The S3 reader credential is staged on the VM by
+`python -m scripts.openmetadata_lab reader create --confirm`.
+  uv run python -m scripts.om_govern dbt spark --confirm                       # latest complete Spark run
+  uv run python -m scripts.om_govern dbt polars --execution-id <id> --confirm  # one specific Polars run
+The operator-staged folder remains an explicit alternative (it must hold dbt/<engine>/ with the three artifacts):
+  uv run python -m scripts.om_govern dbt spark --artifacts-root .cache/om/artifacts --confirm
+
+The package, and for a staged dbt run the artifact folder, are copied to the VM's /tmp, run inside the ingestion
+container and removed. The admin password and the Polaris and S3 reader credentials are read on the VM and never
+leave it.
 """
 
 from __future__ import annotations
@@ -24,6 +35,7 @@ import tarfile
 import tempfile
 from typing import Callable
 
+from governance.evidence import EXECUTION_ID
 from scripts.openmetadata_lab import ROOT, LabError, load_config
 
 GOVERNANCE_DIR = ROOT / "governance"
@@ -32,6 +44,8 @@ OM_URL = "http://openmetadata-server:8585"
 MUTATING = ("register", "dbt", "glossary")
 ENGINES = ("spark", "polars")
 ARTIFACT_FILES = ("manifest.json", "catalog.json", "run_results.json")
+REMOTE_ARTIFACTS = "/tmp/gov/extra/dbt"
+S3_READER_FILE = "/etc/inventory-openmetadata/s3-reader.json"
 
 Runner = Callable[[list[str], str | None], int]
 
@@ -68,11 +82,22 @@ def check_artifacts(root: Path, engine: str) -> None:
         raise LabError(f"{folder} lacks: {', '.join(missing)}.")
 
 
+def reads_s3_evidence(args: argparse.Namespace) -> bool:
+    """dbt reads a run's evidence from S3 unless an operator-staged artifact folder is given."""
+    return args.task == "dbt" and args.artifacts_root is None
+
+
 def governance_args(args: argparse.Namespace) -> list[str]:
     """The arguments of `python -m governance` that match the chosen task."""
     result = [args.task]
     if args.task == "dbt":
         result.append(args.engine)
+        if args.artifacts_root is not None:
+            result += ["--artifacts", REMOTE_ARTIFACTS]
+        elif args.execution_id is not None:
+            if not EXECUTION_ID.fullmatch(args.execution_id):
+                raise LabError("--execution-id must be one path segment of letters, digits, '.', '_' or '-'.")
+            result += ["--execution-id", args.execution_id]
     if args.task == "register" and args.snapshot_date:
         result += ["--snapshot-date", args.snapshot_date]
     if args.task == "explain":
@@ -82,13 +107,25 @@ def governance_args(args: argparse.Namespace) -> list[str]:
     return result
 
 
-def remote_script(config: dict[str, str], task_args: list[str]) -> str:
-    """Shell script that runs on the VM (as root): stage the package into the ingestion container and run the task."""
+def remote_script(config: dict[str, str], task_args: list[str], s3_reader: bool = False) -> str:
+    """Shell script that runs on the VM (as root): stage the package into the ingestion container and run the task.
+
+    With s3_reader the root-only S3 reader credential is passed to the container too, like the Polaris one: read on
+    the VM into the environment and handed over by name (-e NAME), so it is never part of a command line.
+    """
     quoted = " ".join(shlex.quote(value) for value in task_args)
     environment = (
         f"-e OM_ADMIN_PASSWORD -e POLARIS_READER_JSON -e OM_URL={OM_URL} -e PYTHONWARNINGS=ignore "
         f"-e POLARIS_FQDN={shlex.quote(config['polaris_fqdn'])} -e S3_FQDN={shlex.quote(config['s3_fqdn'])}"
     )
+    s3_lines = ""
+    if s3_reader:
+        environment += " -e S3_READER_JSON"
+        s3_lines = (
+            f'test -r {S3_READER_FILE} || {{ echo "{REMOTE_VM} has no S3 reader credential: run '
+            "'python -m scripts.openmetadata_lab reader create --confirm' first.\" >&2; exit 2; }\n"
+            f'export S3_READER_JSON="$(cat {S3_READER_FILE})"\n'
+        )
     return (
         "set -eu\n"
         f'test "$(hostname)" = {REMOTE_VM} || {{ echo "This is not {REMOTE_VM}: check the tunnel." >&2; exit 2; }}\n'
@@ -97,6 +134,7 @@ def remote_script(config: dict[str, str], task_args: list[str]) -> str:
         'test -n "$name" || { echo "The ingestion container is not running." >&2; exit 2; }\n'
         'export OM_ADMIN_PASSWORD="$(cat /etc/inventory-openmetadata/admin-password)"\n'
         'export POLARIS_READER_JSON="$(cat /etc/inventory-openmetadata/polaris-reader.json)"\n'
+        f"{s3_lines}"
         "rm -rf /tmp/gov\n"
         "mkdir /tmp/gov\n"
         "tar -xzf /tmp/gov.tgz -C /tmp/gov\n"
@@ -128,11 +166,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("register", parents=[common]).add_argument("--snapshot-date")
     ingest = sub.add_parser("dbt", parents=[common])
     ingest.add_argument("engine", choices=ENGINES)
-    ingest.add_argument(
+    source = ingest.add_mutually_exclusive_group()
+    source.add_argument(
+        "--execution-id", help="ingest this run's S3 evidence; default: the engine's latest complete run in S3"
+    )
+    source.add_argument(
         "--artifacts-root",
         type=Path,
-        default=ROOT / ".cache" / "om" / "artifacts",
-        help="folder that holds dbt/<engine>/",
+        help="operator-staged alternative to S3: a folder that holds dbt/<engine>/ (for example .cache/om/artifacts)",
     )
     for name in ("glossary", "check"):
         sub.add_parser(name, parents=[common])
@@ -151,8 +192,15 @@ def main(argv: list[str] | None = None, run: Runner = run_process) -> int:
         if artifacts is not None:
             check_artifacts(artifacts, args.engine)
         task_args = governance_args(args)
+        s3_reader = reads_s3_evidence(args)
         if args.task in MUTATING and not args.confirm:
             print(f"Plan only: run 'governance {' '.join(task_args)}' in the ingestion container on {REMOTE_VM}.")
+            if s3_reader:
+                print(
+                    "It reads "
+                    + (f"execution {args.execution_id}" if args.execution_id else "the latest complete run")
+                    + f" of {args.engine} from S3 and ingests it only if every dbt file matches the run's receipt."
+                )
             print("It changes the OpenMetadata catalog (not Azure). Add --confirm to apply it.")
             return 0
         options = ssh_options(args, config)
@@ -165,7 +213,8 @@ def main(argv: list[str] | None = None, run: Runner = run_process) -> int:
                 print("om_govern: could not copy the package; is the Bastion tunnel open?", file=sys.stderr)
                 return code
         return run(
-            ["ssh", *options, "-p", str(args.port), target, "sudo", "sh", "-s"], remote_script(config, task_args)
+            ["ssh", *options, "-p", str(args.port), target, "sudo", "sh", "-s"],
+            remote_script(config, task_args, s3_reader=s3_reader),
         )
     except LabError as error:
         print(f"om_govern: {error}", file=sys.stderr)

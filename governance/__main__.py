@@ -20,9 +20,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="task", required=True)
     reg = sub.add_parser("register", help="register the Polaris tables and the shared raw files")
     reg.add_argument("--snapshot-date", default=register.SNAPSHOT_DATE)
-    ingest = sub.add_parser("dbt", help="ingest the dbt artifacts of one engine")
+    ingest = sub.add_parser("dbt", help="ingest one engine's dbt artifacts (default: its latest verified S3 run)")
     ingest.add_argument("engine", choices=dbt.ENGINES)
-    ingest.add_argument("--artifacts", type=Path, default=Path("/tmp/gov/extra/dbt"))
+    source = ingest.add_mutually_exclusive_group()
+    source.add_argument("--execution-id", help="ingest this run's S3 evidence instead of the latest complete run")
+    source.add_argument("--artifacts", type=Path, help="ingest an operator-staged folder holding <engine>/ instead")
     sub.add_parser("glossary", help="create the owner, domain and glossary and link them to the tables")
     sub.add_parser("check", help="verify the catalog holds what the demo expects (exit 1 on any problem)")
     why = sub.add_parser("explain", help="answer 'why are we proposing N replenishment units?' from the catalog")
@@ -33,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.task == "register":
             summary = register.run(args.snapshot_date)
         elif args.task == "dbt":
-            summary = dbt.run(args.engine, args.artifacts)
+            summary = dbt.run(args.engine, args.artifacts, args.execution_id)
         elif args.task == "glossary":
             summary = glossary.run()
         elif args.task == "explain":
