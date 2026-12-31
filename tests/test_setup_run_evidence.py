@@ -76,6 +76,7 @@ class FakeCloud:  # pylint: disable=too-many-instance-attributes
         self.deleted: dict[str, dict[str, Any]] = {}
         self.vault_failures: dict[tuple[str, str], int] = {}
         self.vm_status: str | None = None
+        self.graph_failures: set[tuple[str, str]] = set()
 
     # Azure CLI -------------------------------------------------------------------------------------------------
     def az(self, args: list[str]) -> str:
@@ -123,6 +124,8 @@ class FakeCloud:  # pylint: disable=too-many-instance-attributes
         body = json.loads(args[args.index("--body") + 1]) if "--body" in args else None
         parts = urlsplit(url.removeprefix(sre.GRAPH))
         path, query = parts.path, unquote(parts.query)
+        if any(method == m and path.startswith(prefix) for m, prefix in self.graph_failures):
+            raise LabError(f"injected Graph failure {method} {path}")
         if (method, path) == ("GET", "applications"):
             name = re.search(r"displayName eq '([^']+)'", query).group(1)
             return {"value": [app for app in self.apps if app["displayName"] == name]}
@@ -446,7 +449,6 @@ def test_apply_refuses_soft_deleted_run_evidence_secrets(cloud: FakeCloud, tmp_p
 @pytest.mark.parametrize(
     "change",
     [
-        lambda app: app.update(tags=[]),
         lambda app: app.update(signInAudience="AzureADMultipleOrgs"),
         lambda app: app.update(api={"requestedAccessTokenVersion": None}),
         lambda app: app["appRoles"][0].update(allowedMemberTypes=["User"]),
@@ -472,6 +474,7 @@ def test_teardown_purges_secrets_and_the_app(cloud: FakeCloud, tmp_path: Path) -
     assert purged == {"/deletedsecrets/run-evidence-oidc", "/deletedsecrets/run-evidence-writer"}
     assert not cloud.apps and not cloud.principals and not cloud.deleted_apps
     assert any(f"directory/deletedItems/{app_id}" in " ".join(args) for args in cloud.calls)
+    assert any(f"permanently deleted Entra app object {app_id}" in line for line in _log(tmp_path))
     settings = vm_config(cloud.scripts[-1])
     assert settings["mode"] == "teardown" and "start_script" not in settings
     assert settings["remove"] == ["inventory-lab-run-evidence"] and settings["openid"] == {}
@@ -504,6 +507,143 @@ def test_status_is_read_only(cloud: FakeCloud, tmp_path: Path, capsys: pytest.Ca
     assert vm_config(cloud.scripts[0])["mode"] == "status"
     output = capsys.readouterr().out
     assert "Key Vault run-evidence-writer: present" in output and "oidc-live" in output
+
+
+STATUS = "start-current_evidence-ok_reader-v25_{}"
+
+
+@pytest.mark.parametrize(
+    "secret, probe, code, stream, text",
+    [
+        (True, "oidc-live", 0, "out", "OpenID provider LIVE: RustFS trusts"),
+        (True, "oidc-off", 1, "err", "OpenID provider NOT LIVE"),
+        (True, "oidc-unknown", 1, "err", "OpenID provider UNKNOWN"),
+        (False, "oidc-off", 0, "out", "OpenID provider off, as intended"),
+        (False, "oidc-live", 1, "err", "LIVE although run-evidence-oidc is absent"),
+        (False, "oidc-unknown", 1, "err", "OpenID provider UNKNOWN"),
+    ],
+)
+def test_status_reports_whether_the_openid_provider_is_live(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    cloud: FakeCloud,
+    config: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    secret,
+    probe,
+    code,
+    stream,
+    text,
+) -> None:
+    if secret:
+        cloud.secrets["run-evidence-oidc"] = {"value": "{}", "tags": {}}
+    cloud.vm_status = STATUS.format(probe)
+    assert _main(cloud, tmp_path, *_args(config, "status")) == code
+    output = capsys.readouterr()
+    assert text in (output.out if stream == "out" else output.err)
+    assert text not in (output.err if stream == "out" else output.out)
+    assert not cloud.mutations()
+
+
+def test_status_without_a_tunnel_reports_the_probe_but_cannot_compare_the_secret(
+    cloud: FakeCloud, config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["status", "--config", str(config), "--tenant-id", TENANT]
+    for probe, text in (
+        ("oidc-live", "OpenID provider LIVE (Key Vault not checked"),
+        ("oidc-off", "not live (Key Vault"),
+    ):
+        cloud.vm_status = STATUS.format(probe)
+        assert _main(cloud, tmp_path, *argv) == 0
+        assert text in capsys.readouterr().out
+    assert not cloud.vault_calls
+
+
+def test_status_fails_when_the_vm_step_fails(
+    cloud: FakeCloud, config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud.vm_status = "failed-unit"
+    assert _main(cloud, tmp_path, *_args(config, "status")) == 1
+    assert "status step failed (failed-unit)" in capsys.readouterr().err
+
+
+def test_a_foreign_app_with_the_lab_name_refuses_with_a_manual_resolution(cloud: FakeCloud, tmp_path: Path) -> None:
+    sre.apply(_context(cloud, tmp_path))
+    app = cloud.apps[0]
+    app["tags"] = []
+    for action in (sre.apply, sre.teardown):
+        with pytest.raises(LabError, match=rf"object id {app['id']}\).*Delete or rename it manually") as error:
+            action(_context(cloud, tmp_path))
+        assert "without this lab's tags" in str(error.value)
+    assert cloud.apps == [app]
+
+
+def _warnings(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> tuple[str, list[str]]:
+    return capsys.readouterr().err, [line for line in _log(tmp_path) if "WARNING" in line]
+
+
+def test_teardown_survives_a_failed_deleted_apps_listing_and_converges(
+    cloud: FakeCloud, config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sre.apply(_context(cloud, tmp_path))
+    app_id = cloud.apps[0]["id"]
+    cloud.graph_failures = {("GET", "directory/deletedItems"), ("DELETE", "directory/deletedItems")}
+    assert _main(cloud, tmp_path, *_args(config, "teardown", "--confirm")) == 0
+    err, logged = _warnings(capsys, tmp_path)
+    assert not cloud.apps and [item["id"] for item in cloud.deleted_apps] == [app_id]
+    assert "listing deleted apps failed" in err and f"app object {app_id} stays soft-deleted" in err
+    assert f"az rest --method DELETE --url {sre.GRAPH}directory/deletedItems/{app_id}" in err
+    assert len(logged) == 2 and app_id in logged[1]
+    cloud.graph_failures.clear()
+    assert _main(cloud, tmp_path, *_args(config, "teardown", "--confirm")) == 0
+    assert cloud.deleted_apps == [] and not _warnings(capsys, tmp_path)[0]
+
+
+def test_teardown_purges_known_apps_when_only_the_listing_fails(
+    cloud: FakeCloud, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sre.apply(_context(cloud, tmp_path))
+    cloud.graph_failures = {("GET", "directory/deletedItems")}
+    sre.teardown(_context(cloud, tmp_path))
+    err, logged = _warnings(capsys, tmp_path)
+    assert cloud.deleted_apps == [] and "listing deleted apps failed" in err and len(logged) == 1
+    assert "stays soft-deleted" not in err
+
+
+def test_teardown_reports_unpurged_apps_in_its_summary(
+    cloud: FakeCloud, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sre.apply(_context(cloud, tmp_path))
+    cloud.graph_failures = {("DELETE", "directory/deletedItems")}
+    sre.teardown(_context(cloud, tmp_path))
+    assert "1 soft-deleted app object(s) left to expire" in capsys.readouterr().out
+    cloud.graph_failures.clear()
+    sre.teardown(_context(cloud, tmp_path))
+    assert "left to expire" not in capsys.readouterr().out and cloud.deleted_apps == []
+
+
+@pytest.mark.parametrize(
+    "code, message", [(409, "kept conflicting"), (500, r"purge of run-evidence-writer failed \(HTTP 500\)")]
+)
+def test_secret_purge_conflicts_and_failures_refuse(cloud: FakeCloud, tmp_path: Path, code: int, message: str) -> None:
+    cloud.deleted["run-evidence-writer"] = {"value": "old", "tags": {}}
+    cloud.vault_failures[("DELETE", "/deletedsecrets/run-evidence-writer")] = code
+    with pytest.raises(LabError, match=message):
+        sre.teardown(_context(cloud, tmp_path))
+    assert not cloud.scripts and "run-evidence-writer" in cloud.deleted
+
+
+def test_openid_environment_mirrors_what_the_start_script_derives(
+    cloud: FakeCloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del cloud
+    lab = sre.Lab(SUBSCRIPTION, TENANT, LAB_ID, "swedencentral", "s3-b1048abd.lab.test")
+    client = str(uuid.uuid4())
+    secret = json.dumps({"config_url": lab.issuer, "client_id": client})
+    monkeypatch.setattr(sre.rustfs_start, "_token", lambda: "synthetic-token")
+    monkeypatch.setattr(sre.rustfs_start, "_read_json", lambda url, headers: {"value": secret})
+    derived = dict(item.removeprefix("--env=").split("=", 1) for item in sre.rustfs_start._oidc("https://v.test"))
+    assert derived == sre.openid_environment(lab, client)
+    assert derived["RUSTFS_IDENTITY_OPENID_HIDE_FROM_UI"] == "on"
 
 
 def test_bastion_tunnel_refreshes_the_host_key_and_checks_it_strictly(  # pylint: disable=too-many-locals

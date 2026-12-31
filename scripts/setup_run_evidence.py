@@ -374,7 +374,11 @@ def check_app(app: Any, lab: Lab) -> dict[str, Any]:
     """Accept only this lab's app with the exact single-tenant, v2-token, single-role shape."""
     tags = app.get("tags") if isinstance(app, dict) else None
     if not isinstance(tags, list) or not set(lab.app_tags) <= set(tags):
-        raise LabError(f"An app named {lab.app_name} exists without this lab's tags; inspect it before proceeding.")
+        raise LabError(
+            f"An app named {lab.app_name} (object id {app.get('id') if isinstance(app, dict) else '?'}) exists "
+            "without this lab's tags, so it is not this lab's and was left untouched. Delete or rename it manually "
+            "in Entra ID (App registrations), then re-run."
+        )
     api = app.get("api")
     roles = app.get("appRoles")
     passwords = app.get("passwordCredentials")
@@ -972,47 +976,114 @@ def teardown(context: Context) -> None:
         graph.call("DELETE", f"applications/{app['id']}")
         removed.append(app["id"])
         context.record(f"deleted Entra app {app['appId']} (soft-deleted for 30 days)", "restore it from deleted items")
-    _purge_apps(context, graph, removed)
-    print("Teardown complete: secrets purged, RustFS runs without OpenID, reader policy restored, app removed.")
+    unpurged = _purge_apps(context, graph, removed)
+    note = f" ({unpurged} soft-deleted app object(s) left to expire; see the warning above)" if unpurged else ""
+    print(f"Teardown complete: secrets purged, RustFS runs without OpenID, reader policy restored, app removed{note}.")
 
 
-def _purge_apps(context: Context, graph: Graph, removed: list[str]) -> None:
+def _purge_command(identifier: str) -> str:
+    return f"az rest --method DELETE --url {GRAPH}directory/deletedItems/{identifier}"
+
+
+def _warn(context: Context, message: str) -> None:
+    print(f"Warning: {message}", file=sys.stderr)
+    context.record(f"WARNING {message}", "none")
+
+
+def _purge_apps(context: Context, graph: Graph, removed: list[str]) -> int:
+    """Permanently delete the soft-deleted app copies; never fail, because the app itself is already gone.
+
+    A soft-deleted app is purged by Entra after 30 days and does not block re-provisioning. Returns how many
+    known app objects could not be purged now; re-running teardown retries.
+    """
     lab = context.lab
     name = _filter(f"displayName eq '{lab.app_name}'")
     path = f"directory/deletedItems/microsoft.graph.application?{name}&$select=id,appId,displayName,tags"
     candidates = set(removed)
-    for item in graph.items(path):
-        tags = item.get("tags")
-        if isinstance(tags, list) and set(lab.app_tags) <= set(tags):
-            candidates.add(_guid(item.get("id"), "Deleted application id"))
+    try:
+        for item in graph.items(path):
+            tags = item.get("tags")
+            if isinstance(tags, list) and set(lab.app_tags) <= set(tags):
+                candidates.add(_guid(item.get("id"), "Deleted application id"))
+    except LabError as error:
+        known = ", ".join(sorted(removed)) or "none in this run"
+        _warn(
+            context,
+            f"listing deleted apps failed ({error}); only app object id(s) deleted in this run ({known}) are purged "
+            "now. Other soft-deleted copies expire after 30 days and do not block apply; re-run teardown to retry.",
+        )
+    unpurged = 0
     for identifier in sorted(candidates):
         try:
             graph.retry("DELETE", f"directory/deletedItems/{identifier}", None, attempts=6)
-        except LabError:
-            print(f"Warning: app object {identifier} stays soft-deleted for 30 days; purge it in Entra ID.")
+        except LabError as error:
+            unpurged += 1
+            _warn(
+                context,
+                f"app object {identifier} stays soft-deleted ({error}); Entra purges it after 30 days and it does "
+                f"not block apply. To purge now, run {_purge_command(identifier)}",
+            )
             continue
         context.record(f"permanently deleted Entra app object {identifier}", "none; re-run setup_run_evidence apply")
+    return unpurged
 
 
-def status(context: Context) -> None:
-    """Read-only summary of the app, the vault secrets and the storage VM."""
+def oidc_verdict(secret_present: bool | None, probe: str) -> tuple[str, bool]:
+    """Compare the fake-token probe with run-evidence-oidc; the bool is False when the state needs attention.
+
+    RustFS starts healthy even when it cannot reach the issuer's discovery URL at boot, so only the probe can tell.
+    """
+    if probe not in ("oidc-live", "oidc-off"):
+        return (
+            "OpenID provider UNKNOWN: the STS probe gave no recognizable reply; inspect inventory-rustfs.service.",
+            False,
+        )
+    live = probe == "oidc-live"
+    if secret_present is None:
+        state = "LIVE" if live else "not live"
+        return f"OpenID provider {state} (Key Vault not checked, so not compared with {OIDC_SECRET}).", True
+    if secret_present and live:
+        return "OpenID provider LIVE: RustFS trusts the Entra issuer; run-evidence writes can obtain credentials.", True
+    if secret_present:
+        return (
+            f"OpenID provider NOT LIVE: {OIDC_SECRET} exists but RustFS rejects the Entra issuer (untrusted issuer), "
+            "so run-evidence writes fail. RustFS probably could not reach the issuer at boot; re-run apply --confirm "
+            "or restart inventory-rustfs.service once Entra is reachable.",
+            False,
+        )
+    if live:
+        return f"OpenID provider LIVE although {OIDC_SECRET} is absent; run teardown --confirm to restore v2.4.", False
+    return f"OpenID provider off, as intended ({OIDC_SECRET} is absent).", True
+
+
+def status(context: Context) -> int:
+    """Read-only summary of the app, the vault secrets and the storage VM; non-zero when OpenID needs attention."""
     targets = resolve_targets(context)
-    graph = Graph(context)
-    apps = find_apps(graph, context.lab)
+    apps = find_apps(Graph(context), context.lab)
     if not apps:
         print(f"Entra app {context.lab.app_name}: absent")
     for app in apps:
         expiry = ", ".join(f"{key} expires {end:%Y-%m-%d}" for key, (_, end) in sorted(app["passwords"].items()))
         print(f"Entra app {context.lab.app_name}: appId {app['appId']}; passwords: {expiry or 'none'}")
+    secret_present = None
     if context.tunnel.configured:
         with open_vault(context, targets) as vault:
             live, deleted = vault.items("secrets"), vault.items("deletedsecrets")
         for name in OUR_SECRETS:
             state = "present" if name in live else "soft-deleted" if name in deleted else "absent"
             print(f"Key Vault {name}: {state}; tags {json.dumps(live.get(name, {}), sort_keys=True)}")
+        secret_present = OIDC_SECRET in live
     else:
         print("Key Vault: not checked (no tunnel options)")
-    print(f"Storage VM: {run_vm(context, vm_script(_vm_config(context, targets, 'status')), 'STATUS=')}")
+    token = run_vm(context, vm_script(_vm_config(context, targets, "status")), "STATUS=")
+    print(f"Storage VM: {token}")
+    match = re.fullmatch(r"start-(?:current|other)_evidence-[a-z]+_reader-[a-z0-9]+_(oidc-[a-z]+)", token)
+    if match is None:
+        print(f"setup_run_evidence: the storage VM status step failed ({token}).", file=sys.stderr)
+        return 1
+    message, healthy = oidc_verdict(secret_present, match.group(1))
+    print(message, file=sys.stdout if healthy else sys.stderr)
+    return 0 if healthy else 1
 
 
 def plan(context: Context, command: str) -> list[str]:
@@ -1077,8 +1148,7 @@ def main(argv: list[str] | None = None, *, build: Callable[[Lab, Tunnel], Contex
         tunnel = Tunnel(args.vault_tunnel_port, args.bastion_port, args.ssh_key, args.known_hosts, args.local_port)
         context = build(load_lab(args.config, args.tenant_id), tunnel)
         if args.command == "status":
-            status(context)
-            return 0
+            return status(context)
         if not args.confirm:
             print(f"Plan ({args.command}); nothing was contacted or changed. Re-run with --confirm to apply:")
             for index, step in enumerate(plan(context, args.command), 1):
