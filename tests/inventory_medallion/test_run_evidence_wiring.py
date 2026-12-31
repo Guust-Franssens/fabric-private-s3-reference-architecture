@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -23,6 +24,19 @@ from ..evidence_support import (
 from .support import CLIENT_ID, CLIENT_SECRET, TOKEN, execute, run_flow
 
 SECRETS = (CLIENT_ID, CLIENT_SECRET, TOKEN, *EVIDENCE_SECRETS)
+JOB_ID = str(uuid4())
+
+
+@pytest.fixture(name="make_run")
+def job_run_fixture(make_run):
+    """Every run here has a real platform job id (distinct from its execution id), so it must reach the receipt."""
+
+    def create(*args, **kwargs) -> dict:
+        namespace = make_run(*args, **kwargs)
+        namespace["PLATFORM_JOB_ID"] = JOB_ID
+        return namespace
+
+    return create
 
 
 def _clean(*texts: str) -> None:
@@ -58,6 +72,7 @@ def _assert_mirrored(namespace: dict, status: str) -> dict:
     document = json.loads(stored["receipt.json"])
     assert document["status"] == status
     assert (document["engine"], document["execution_id"]) == ("spark", namespace["EXECUTION_ID"])
+    assert document["platform_job_id"] == JOB_ID
     assert document["files"] == {
         name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in lakehouse.items()
     }
@@ -75,7 +90,7 @@ def test_success_copies_the_lakehouse_outputs_then_the_receipt(make_run, capsys:
     uri = f"s3://{namespace['S3_BUCKET']}/{_prefix(namespace)}"
     files = [*EVIDENCE_ORDER, "receipt.json"]
     assert check_s3_evidence(json.loads(exit_text), namespace["evidence"], uri, files) == document
-    expected_identity = (namespace["SNAPSHOT_DATE"], namespace["PLATFORM_JOB_ID"] or None)
+    expected_identity = (namespace["SNAPSHOT_DATE"], JOB_ID)
     assert (document["snapshot_date"], document["platform_job_id"]) == expected_identity
     assert set(EVIDENCE_SECRETS) <= namespace["SECRETS"]
     output = capsys.readouterr()
@@ -120,7 +135,7 @@ def test_a_failed_build_mirrors_what_reached_the_lakehouse(make_run) -> None:
     assert set(document["files"]) == {"dbt/manifest.json", "dbt/run_results.json", "openlineage/events.json"}
     assert document["notebook_receipt"] == {
         "execution_id": namespace["EXECUTION_ID"],
-        "platform_job_id": namespace["PLATFORM_JOB_ID"] or None,
+        "platform_job_id": JOB_ID,
         "engine": "spark",
         "snapshot_date": namespace["SNAPSHOT_DATE"],
         "error": message,
@@ -260,3 +275,19 @@ def test_a_bad_writer_secret_fails_before_dbt(make_run, secret: str, message: st
         run_flow(namespace)
     assert WRITER_SECRET not in str(failure.value)
     assert not namespace["dbt_invocations"] and not namespace["evidence"].calls and not namespace["files"].files
+
+
+@pytest.mark.parametrize("leak", ["file", "receipt"])
+def test_the_published_texts_are_scanned_before_any_request(make_run, leak: str) -> None:
+    """A secret in a mirrored file or in the receipt is refused by the notebook's scan before the token request."""
+    namespace = make_run()
+    if leak == "receipt":
+        namespace["PLATFORM_JOB_ID"] = WRITER_SECRET
+    run_flow(namespace, "verify")
+    if leak == "file":
+        path = next(path for path in namespace["published_texts"] if path.endswith("/manifest.json"))
+        namespace["published_texts"][path] += f" {WRITER_SECRET}"
+    with pytest.raises(namespace["SanitizedError"], match="Refusing to write the S3 evidence") as failure:
+        execute(namespace, "onelake")
+    assert namespace["evidence"].calls == [] and not namespace["evidence"].objects
+    _clean(str(failure.value))

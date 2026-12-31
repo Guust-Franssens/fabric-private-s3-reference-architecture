@@ -8,6 +8,7 @@ Entra, RustFS or Fabric.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from uuid import uuid4
 
 import pytest
 
@@ -23,6 +24,15 @@ from .support import BEARER_TOKEN, CLIENT_ID, CLIENT_SECRET, STORAGE_TOKEN, Harn
 
 SECRETS = (CLIENT_ID, CLIENT_SECRET, BEARER_TOKEN, STORAGE_TOKEN, "vended-secret-key-1", *EVIDENCE_SECRETS)
 AFTER_SETUP = ("build", "verify", "publish", "onelake", "finish")
+JOB_ID = str(uuid4())
+
+
+@pytest.fixture(name="harness")
+def job_harness_fixture(harness: Harness) -> Harness:
+    """Every run here has a real platform job id (distinct from its execution id), so it must reach the receipt."""
+    define = harness.define
+    harness.define = lambda **parameters: define(**{"PLATFORM_JOB_ID": JOB_ID} | parameters)
+    return harness
 
 
 def _clean(*texts: str) -> None:
@@ -79,7 +89,7 @@ def test_success_copies_the_lakehouse_outputs_then_the_receipt(harness: Harness,
         check_s3_evidence(json.loads(exit_text), harness.evidence, uri, [*EVIDENCE_ORDER, "receipt.json"]) == document
     )
     identity = (document["snapshot_date"], document["platform_job_id"])
-    assert identity == (namespace["SNAPSHOT_DATE"], namespace["PLATFORM_JOB_ID"] or None)
+    assert identity == (namespace["SNAPSHOT_DATE"], JOB_ID)
     assert set(EVIDENCE_SECRETS) <= namespace["known_secrets"]
     output = capsys.readouterr()
     assert f"Run evidence (succeeded) written to {uri}" in output.out
@@ -124,7 +134,7 @@ def test_a_failed_build_mirrors_what_reached_the_lakehouse(harness: Harness) -> 
     assert set(document["files"]) == {"dbt/manifest.json", "dbt/run_results.json", "openlineage/events.json"}
     assert document["notebook_receipt"] == {
         "execution_id": namespace["execution_id"],
-        "platform_job_id": namespace["PLATFORM_JOB_ID"] or None,
+        "platform_job_id": JOB_ID,
         "snapshot_date": namespace["SNAPSHOT_DATE"],
         "engine": "polars",
         "error": message,
@@ -264,3 +274,20 @@ def test_a_bad_writer_secret_fails_before_dbt(harness: Harness, secret: str, mes
         harness.run("build")
     assert str(raised.value).endswith("No artifacts were published.") and WRITER_SECRET not in str(raised.value)
     assert not harness.dbt.calls and not harness.evidence.calls and not harness.published()
+
+
+@pytest.mark.parametrize("leak", ["file", "receipt"])
+def test_the_published_texts_are_scanned_before_any_request(harness: Harness, leak: str) -> None:
+    """A secret in a mirrored file or in the receipt is refused by the notebook's scan before the token request."""
+    namespace = harness.define()
+    harness.run("setup")
+    if leak == "receipt":
+        namespace["PLATFORM_JOB_ID"] = WRITER_SECRET
+    harness.run(*AFTER_SETUP[:-1])
+    if leak == "file":
+        path = next(path for path in namespace["published_texts"] if path.endswith("/manifest.json"))
+        namespace["published_texts"][path] += f" {WRITER_SECRET}"
+    with pytest.raises((RuntimeError, PermissionError), match="Refusing to write the S3 evidence") as failure:
+        harness.run("finish")
+    assert harness.evidence.calls == [] and not harness.evidence.objects
+    _clean(str(failure.value))
