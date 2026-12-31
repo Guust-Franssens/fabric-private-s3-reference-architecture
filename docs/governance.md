@@ -232,19 +232,25 @@ since that setup.
 
    ```powershell
    uv run python -m scripts.om_govern register --confirm
-   uv run python -m scripts.om_govern dbt spark --confirm      # the latest complete run on S3
+   uv run python -m scripts.om_govern dbt spark --confirm      # the latest ingestible run on S3
    uv run python -m scripts.om_govern dbt polars --confirm
    uv run python -m scripts.om_govern glossary --confirm
    uv run python -m scripts.om_govern check          # exit code 1 when something is missing
    uv run python -m scripts.om_govern explain
    ```
 
-   `dbt <engine>` lists `run-evidence/v1/engine=<engine>/` with the reader identity, picks the newest run that has a
-   `receipt.json`, downloads its files, checks every size and SHA-256 against the receipt and only then ingests. A run
-   without a receipt, a mismatch, or a receipt that describes another run is refused. To ingest one specific run, add
-   `--execution-id <id>`. To ingest a folder you staged yourself, as in v2.4, add `--artifacts-root <folder>` (for
-   example `.cache/om/artifacts`); the folder and S3 paths are never mixed. Every task is idempotent: running it again
-   updates and does not duplicate.
+   `dbt <engine>` lists `run-evidence/v1/engine=<engine>/` with the reader identity and picks the newest
+   **ingestible** run: one whose `receipt.json` lists both `dbt/manifest.json` and `dbt/run_results.json`. Newer runs
+   that are not ingestible (typically a build that failed before dbt produced a manifest) are skipped and listed under
+   `skipped_runs` in the output, with their status and the reason; if no run qualifies, the error names each skipped run
+   and ends with "Pass --execution-id to name a run explicitly". The command then downloads the run's files, checks
+   every size and SHA-256 against the receipt and only then ingests. A mismatch, a receipt that describes another run,
+   a malformed receipt among the runs it examines, or an execution ID that appears under two run dates is refused.
+   A failed run that did produce both files is ingested, and its `run_status` is shown at the top level of the output so
+   it is not mistaken for a passing run. To ingest one specific run, add `--execution-id <id>`; that run keeps its
+   precise error if it is not ingestible. To ingest a folder you staged yourself, as in v2.4, add
+   `--artifacts-root <folder>` (for example `.cache/om/artifacts`); the folder and S3 paths are never mixed. Every task
+   is idempotent: running it again updates and does not duplicate.
 
 5. **Open the UI** by forwarding its port over the same tunnel, then browse to http://localhost:8585 and sign in as
    `admin@open-metadata.org`. The password is in `/etc/inventory-openmetadata/admin-password` on the VM; read it with

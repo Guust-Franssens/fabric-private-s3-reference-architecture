@@ -256,7 +256,9 @@ token in a local container, and are repeated here so nobody relies on more than 
 - Revocation lags. Deleting the app, its secret or its role stops new tokens (up to about an hour for the token already
   issued) and does not recall credentials already issued, which stay valid for the duration they were issued for.
 - The token endpoint is public. Fabric reaches Entra over its normal outbound path, and the storage VM needs outbound
-  access to Entra for discovery and signing keys (in the lab, through the NAT gateway). An on-premises deployment needs
+  access to Entra for discovery and signing keys (in the lab, through the NAT gateway). RustFS reads the discovery
+  document when it starts and still starts healthy if Entra is unreachable then, after which STS calls fail with
+  "untrusted issuer"; `setup_run_evidence status` detects this. An on-premises deployment needs
   the same reachability from RustFS, or a different OpenID provider it can reach.
 
 **Failure behaviour.** If the Lakehouse publish succeeds and the S3 publish does not, the notebook run fails and keeps

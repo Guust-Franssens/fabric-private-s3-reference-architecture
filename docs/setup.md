@@ -549,6 +549,17 @@ uv run python -m scripts.setup_run_evidence status --config .cache\lab.json --te
 `--ssh-key` and `--known-hosts` default to `$INVENTORY_LAB_SSH_KEY` and `$INVENTORY_LAB_KNOWN_HOSTS`. If you already
 have a vault forward open, pass `--vault-tunnel-port <port>` instead of the three Bastion options.
 
+`status` is read-only. It lists the app, the vault secrets and the storage VM, and runs the same fake-token probe as
+`apply`. It exits 1 when `run-evidence-oidc` exists but RustFS does not trust the Entra issuer (the probe answers
+"untrusted issuer"), when the probe gives no recognizable reply, or when the provider is live although the secret is
+absent. **Run `status` after the storage VM reboots.** RustFS reads the OpenID provider at start; if Entra cannot be
+reached at that moment, RustFS still starts and reports healthy, and every STS call then fails with "untrusted
+issuer". In one local experiment a RustFS container that had started without a reachable issuer was still rejecting
+tokens about 155 seconds after the issuer came back, but that run's positive control did not pass, so it does not show
+whether RustFS ever retries. Restart `inventory-rustfs.service` (or re-run `apply --confirm`, which restarts it only
+when needed) once Entra is reachable. Without the tunnel options `status` cannot read the vault, so it reports the
+probe without comparing it with the secret and exits 0.
+
 Then redeploy both notebooks so they carry the publisher (`deploy_fabric deploy`, as above; it replaces the remote
 notebook definition, including saved outputs) and run each once. Check the S3 prefix of a run for its four files and
 `receipt.json`, for example with the `inventory-reader` identity, which can list and read `run-evidence/`; the writer
@@ -560,6 +571,13 @@ they refuse once `run-evidence-writer` or `run-evidence-oidc` exist, or are soft
 **and purges** both secrets, removes the app, removes the policy and restores the reader policy, and restarts RustFS
 without OpenID. Run it before you re-provision the vault. It leaves the v2.5 start script in place; without the
 `run-evidence-oidc` secret that script starts RustFS exactly as v2.4 did.
+
+Deleting the app leaves a soft-deleted copy in Entra for 30 days. `teardown` tries to delete that copy permanently, but
+the app itself is already gone by then, so a failure of that step only prints a warning (naming the object and the
+`az rest --method DELETE https://graph.microsoft.com/v1.0/directory/deletedItems/<id>` command that finishes it), writes
+it to `changes.log` and still exits 0. A soft-deleted copy does not block `apply`; re-run `teardown --confirm` to retry
+the purge. If an app with the lab's name exists without the lab's tags, `apply` and `teardown` both refuse and leave it
+alone; delete or rename it in Entra ID (App registrations) and run the command again.
 
 ```powershell
 uv run python -m scripts.setup_run_evidence teardown --config .cache\lab.json --tenant-id <tenant-id> --bastion-port 50022 --ssh-key .cache\minio-lab-rsa --known-hosts .cache\minio-known-hosts --confirm

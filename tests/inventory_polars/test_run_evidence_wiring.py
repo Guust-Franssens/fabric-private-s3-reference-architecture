@@ -90,6 +90,7 @@ def test_success_copies_the_lakehouse_outputs_then_the_receipt(harness: Harness,
     )
     identity = (document["snapshot_date"], document["platform_job_id"])
     assert identity == (namespace["SNAPSHOT_DATE"], JOB_ID)
+    assert json.loads(exit_text)["platform_job_id"] == JOB_ID
     assert set(EVIDENCE_SECRETS) <= namespace["known_secrets"]
     output = capsys.readouterr()
     assert f"Run evidence (succeeded) written to {uri}" in output.out
