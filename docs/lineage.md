@@ -1,9 +1,11 @@
 # Lineage and data quality
 
 Both notebooks run the same dbt project and publish the same evidence after every run: the dbt artifacts and an
-OpenLineage export. You can open them in [Marquez](https://marquezproject.ai/) (OpenLineage),
-[OpenMetadata](https://open-metadata.org/) or the dbt docs site. The screenshots on this page come from one Spark run
-and one Polars run in the Azure lab, with the lab's identifiers and host names replaced.
+OpenLineage export. V2.4 loads the artifacts into [OpenMetadata](https://open-metadata.org/), the demo's single
+self-hosted governance tool (see [data governance](governance.md)). The OpenLineage export is an open-standard output
+that [Marquez](https://marquezproject.ai/) or any other OpenLineage consumer can read, and the dbt docs site shows the
+graph without a catalog. The OpenMetadata screenshots on this page come from the Azure lab; the Marquez ones are from the
+v2.3 lab. The lab's identifiers and host names are replaced.
 
 ## What each run publishes
 
@@ -42,8 +44,35 @@ has a type, so a catalog without one would stop the export: either notebook woul
 after its tables are built and verified and its dbt artifacts are published. Both adapters typed every column in the
 lab runs.
 
-## Marquez
+## OpenMetadata
 
+[OpenMetadata](https://open-metadata.org/) is the demo's catalog. Its dbt connector reads a run's `manifest.json`,
+`catalog.json` and `run_results.json`, adds lineage, descriptions and tags, and records every dbt test as a test case
+with its latest result. The connector only enriches tables that already exist, and OpenMetadata 2.1.2 cannot discover
+Iceberg tables from the private Polaris catalog, so `governance register` first creates the ten tables and the two raw
+files from what Polaris reports. `governance dbt` then ingests each engine's artifacts, with `searchAcrossDatabases`
+enabled because the Spark manifest has no database. [Data governance](governance.md) has the steps, the glossary, the
+"why 373 units?" walkthrough and the failing-test demo.
+
+The Spark graph, from the two raw files to both Gold tables and the rejected-rows audit table. Both engines read the
+same two raw files, and the registered files are shared, so the Polars graph starts from the same two nodes:
+
+![OpenMetadata lineage](images/governance-lineage.png)
+
+The test cases of the Polars Bronze table, here during the deliberately failing run of the data quality demo:
+
+![OpenMetadata data quality](images/governance-data-quality-failing.png)
+
+Seen with OpenMetadata 2.1.2:
+
+- A singular test is attached to one table, not to every table it reads.
+- OpenMetadata's OpenLineage endpoint added only table-to-table edges and ignored the test results, so the dbt
+  ingestion is the better route. The OpenLineage export is therefore an open output, not an input of this catalog.
+
+## Marquez (optional)
+
+Marquez was the OpenLineage viewer in v2.3. V2.4 dropped it from the demo, because OpenMetadata covers lineage, data
+quality and the glossary in one tool. The export remains, so you can still try Marquez or another OpenLineage consumer.
 Download the two OpenLineage files, start Marquez with Docker as its
 [quickstart](https://github.com/MarquezProject/marquez#quickstart) describes (`./docker/up.sh` from the Marquez
 repository), then post every event to its lineage API. Each file lists a run's `START` event before its `COMPLETE`
@@ -70,34 +99,12 @@ The data quality assertions of a table, with their results:
 
 ![Marquez data quality assertions](images/marquez-data-quality.png)
 
-## OpenMetadata
-
-OpenMetadata's dbt connector reads a run's `manifest.json`, `catalog.json` and `run_results.json`. It adds lineage,
-descriptions and tags, and records every dbt test as a test case with its latest result. The connector enriches tables
-that already exist in OpenMetadata. The Polaris catalog is private in this design, so register each engine's five tables
-and its two dbt sources first, for example through OpenMetadata's API with the columns from `catalog.json`. Then run
-the dbt ingestion once per engine, with `searchAcrossDatabases` enabled because the Spark manifest has no database. The
-Polars graph, from the two raw files to both gold tables:
-
-![OpenMetadata lineage](images/openmetadata-lineage.png)
-
-The test cases of the Polars bronze table, including both singular tests:
-
-![OpenMetadata data quality](images/openmetadata-data-quality.png)
-
-Differences from Marquez, seen with OpenMetadata 2.1.2:
-
-- OpenMetadata names the raw files after each engine's dbt sources, so the two engines do not join at the raw files.
-- A singular test is attached to one table, not to every table it reads.
-- OpenMetadata's OpenLineage endpoint added only table-to-table edges and ignored the test results, so the dbt
-  ingestion is the better route.
-
 ## dbt docs
 
 The dbt docs site needs no warehouse connection. Copy `dbt/task/docs/index.html` from an installed dbt-core (the
 notebooks pin 1.12.8) next to a run's `manifest.json` and `catalog.json`, serve that folder, for example with
 `python -m http.server`, and open "View Lineage Graph". Both engines run the same project, so the graph is the same for
 both; only the relations behind the sources differ (`global_temp.stock_001` in Spark, `exports.staging.stock_001` in
-Polars). The site shows test definitions, not their results; use Marquez or OpenMetadata for those.
+Polars). The site shows test definitions, not their results; use OpenMetadata for those.
 
 ![dbt docs lineage graph](images/dbt-docs-dag.png)

@@ -1,8 +1,34 @@
 """Shared test isolation for the lab helpers."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from scripts import local_secrets
+
+
+@pytest.fixture(name="config_file")
+def _config_file(tmp_path: Path) -> Path:
+    """A valid OpenMetadata lab configuration with placeholder identifiers and a throwaway public key."""
+    key = tmp_path / "om.pub"
+    key.write_text("ssh-rsa AAAAB3NzaC1yc2E test@example\n", encoding="ascii")
+    config = {
+        "subscription_id": "11111111-1111-1111-1111-111111111111",
+        "resource_group": "rg-inventory-s3-abc",
+        "lab_id": "abc",
+        "location": "swedencentral",
+        "polaris_fqdn": "polaris.example.com",
+        "s3_fqdn": "s3.example.com",
+        "storage_vm": "inventory-minio",
+        "storage_ip": "10.76.1.5",
+        "om_ip": "10.76.1.7",
+        "admin_username": "omadmin",
+        "ssh_public_key_file": str(key),
+    }
+    path = tmp_path / "lab.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
 
 
 @pytest.fixture(autouse=True)

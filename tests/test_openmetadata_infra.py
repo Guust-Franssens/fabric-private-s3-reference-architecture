@@ -256,28 +256,6 @@ def test_delete_removes_principal_and_both_roles_and_tolerates_absence() -> None
 # ---- Lab driver ---------------------------------------------------------------------------------------------------
 
 
-@pytest.fixture(name="config_file")
-def _config_file(tmp_path: Path) -> Path:
-    key = tmp_path / "om.pub"
-    key.write_text("ssh-rsa AAAAB3NzaC1yc2E test@example\n", encoding="ascii")
-    config = {
-        "subscription_id": "11111111-1111-1111-1111-111111111111",
-        "resource_group": "rg-inventory-s3-abc",
-        "lab_id": "abc",
-        "location": "swedencentral",
-        "polaris_fqdn": "polaris.example.com",
-        "s3_fqdn": "s3.example.com",
-        "storage_vm": "inventory-minio",
-        "storage_ip": "10.76.1.5",
-        "om_ip": "10.76.1.7",
-        "admin_username": "omadmin",
-        "ssh_public_key_file": str(key),
-    }
-    path = tmp_path / "lab.json"
-    path.write_text(json.dumps(config), encoding="utf-8")
-    return path
-
-
 class _Az:
     """Fake Azure CLI: records every call and answers the few read-only ones the driver makes."""
 
