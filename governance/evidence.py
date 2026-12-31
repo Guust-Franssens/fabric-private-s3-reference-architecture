@@ -8,8 +8,11 @@ receipt.json last, so a run without a receipt is incomplete (still uploading, or
 The receipt records the size and SHA-256 of every other file. Only bytes that match both are written to disk, and they
 are the bytes the dbt workflow reads, so an object replaced after the check cannot reach the catalog.
 
-"Latest" is the complete run whose receipt.json the server stored last (S3 LastModified, the server's clock rather
-than a time the writer claims), ties broken by the larger run_date and then the larger execution id.
+"Latest" is the newest run that has a receipt.json AND whose receipt lists dbt/manifest.json and dbt/run_results.json.
+Newest means the receipt the server stored last (S3 LastModified, the server's clock rather than a time the writer
+claims), ties broken by the larger run_date and then the larger execution id. A newer run that cannot be ingested (a
+failed build may publish only some files) is skipped and reported in the summary, never silently. A failed run that
+carries both files is ingested; its status is reported as run_status.
 """
 
 from __future__ import annotations
@@ -193,25 +196,68 @@ def list_runs(client: Any, bucket: str, engine: str) -> list[Run]:
     return list(runs.values())
 
 
-def choose_run(runs: list[Run], engine: str, execution_id: str | None = None) -> Run:
-    """The requested run, or the latest complete one; an incomplete or ambiguous run is refused, never guessed."""
+def choose_run(runs: list[Run], engine: str, execution_id: str) -> Run:
+    """The requested run; an unknown, ambiguous or incomplete run is refused with a precise error, never guessed."""
     where = engine_prefix(engine)
-    if execution_id is not None:
-        found = [run for run in runs if run.execution_id == execution_id]
-        if not found:
-            raise EvidenceError(f"No evidence of execution {execution_id} under {where}.")
-        if len(found) > 1:
-            raise EvidenceError(f"Execution {execution_id} appears under more than one run_date in {where}.")
-        if not found[0].complete:
-            raise EvidenceError(
-                f"Run {found[0].prefix} is incomplete: it has no {RECEIPT} (still uploading, or its upload failed)."
-            )
-        return found[0]
-    complete = [run for run in runs if run.complete]
+    found = [run for run in runs if run.execution_id == execution_id]
+    if not found:
+        raise EvidenceError(f"No evidence of execution {execution_id} under {where}.")
+    if len(found) > 1:
+        raise EvidenceError(f"Execution {execution_id} appears under more than one run_date in {where}.")
+    if not found[0].complete:
+        raise EvidenceError(
+            f"Run {found[0].prefix} is incomplete: it has no {RECEIPT} (still uploading, or its upload failed)."
+        )
+    return found[0]
+
+
+def complete_runs_newest_first(runs: list[Run], engine: str) -> list[Run]:
+    """The complete runs (those with a receipt), newest first; an engine without any is an error."""
+    complete = sorted((run for run in runs if run.complete), key=Run.order, reverse=True)
     if not complete:
         incomplete = len(runs)
+        where = engine_prefix(engine)
         raise EvidenceError(f"No complete run (one with {RECEIPT}) under {where}; incomplete runs: {incomplete}.")
-    return max(complete, key=Run.order)
+    return complete
+
+
+def _missing_required(receipt: dict[str, Any]) -> list[str]:
+    return [name for name in REQUIRED if name not in receipt["files"]]
+
+
+def choose_latest(
+    client: Any, bucket: str, runs: list[Run], engine: str
+) -> tuple[Run, dict[str, Any], list[dict[str, str]]]:
+    """The newest complete run whose receipt lists both required dbt files, its receipt, and the newer runs skipped.
+
+    A newer run that cannot be ingested (a failed build can publish only some files) is skipped and reported, so it
+    never hides an older good run. A malformed receipt or a duplicate execution id is an error, not a skip.
+    """
+    skipped: list[dict[str, str]] = []
+    for run in complete_runs_newest_first(runs, engine):
+        receipt = read_receipt(client, bucket, run)
+        missing = _missing_required(receipt)
+        if missing:
+            skipped.append(
+                {
+                    "execution_id": run.execution_id,
+                    "run_date": run.run_date,
+                    "status": receipt["status"],
+                    "reason": f"its receipt lists no {', '.join(missing)}",
+                }
+            )
+            continue
+        if sum(1 for item in runs if item.execution_id == run.execution_id) > 1:
+            raise EvidenceError(
+                f"Execution {run.execution_id} appears under more than one run_date in {engine_prefix(engine)}; "
+                "it is the newest ingestible run, so it is refused rather than guessed."
+            )
+        return run, receipt, skipped
+    detail = "; ".join(f"{item['execution_id']} ({item['reason']})" for item in skipped)
+    raise EvidenceError(
+        f"No ingestible run under {engine_prefix(engine)}: every complete run was skipped: {detail}. "
+        "Pass --execution-id to name a run explicitly."
+    )
 
 
 def _download(client: Any, bucket: str, key: str, limit: int) -> bytes:
@@ -313,19 +359,24 @@ def fetch(
     settings = settings or load_settings()
     client = client or s3_client(settings)
     runs = list_runs(client, settings.bucket, engine)
-    run = choose_run(runs, engine, execution_id)
-    receipt = read_receipt(client, settings.bucket, run)
+    skipped: list[dict[str, str]] = []
+    if execution_id is None:
+        run, receipt, skipped = choose_latest(client, settings.bucket, runs, engine)
+    else:
+        run = choose_run(runs, engine, execution_id)
+        receipt = read_receipt(client, settings.bucket, run)
     verified = verified_files(client, settings.bucket, run, receipt)
     for name, data in verified.items():  # written only after every file verified, so no partial set is ever used
         with (target / DBT_FILES[name]).open("xb") as handle:
             handle.write(data)
     return {
         "source": f"s3://{settings.bucket}/{run.prefix}",
-        "selected": "requested" if execution_id is not None else "latest complete run",
+        "selected": "requested" if execution_id is not None else "latest ingestible run",
         "execution_id": run.execution_id,
         "run_date": run.run_date,
-        "status": receipt["status"],
+        "run_status": receipt["status"],
         "published_at": receipt.get("published_at"),
         "verified": {name: receipt["files"][name] for name in verified},
+        "skipped_runs": skipped,
         "incomplete_runs_ignored": sum(1 for item in runs if not item.complete),
     }

@@ -4,7 +4,7 @@ purpose: ingest one engine's dbt artifacts (manifest, run results, optional cata
 usage:   python -m governance dbt <spark|polars> [--execution-id <id>]          (inside the ingestion container)
          python -m governance dbt <spark|polars> --artifacts /tmp/gov/extra/dbt (operator-staged alternative)
 
-By default the artifacts are a notebook run's evidence in S3 (the latest complete run, or --execution-id), verified
+By default the artifacts are a notebook run's evidence in S3 (the latest ingestible run, or --execution-id), verified
 against the run's receipt by governance.evidence and written to a temporary folder that is removed afterwards.
 
 The tables must already exist (python -m governance register). The Spark manifest has no database, so the lookup
@@ -85,7 +85,7 @@ def _ingest(directory: Path) -> dict[str, Any]:
 
 
 def run(engine: str, artifacts: Path | None = None, execution_id: str | None = None) -> dict[str, Any]:
-    """Ingest a local <artifacts>/<engine> folder, or else one run's verified S3 evidence (latest complete run)."""
+    """Ingest a local <artifacts>/<engine> folder, or else one run's verified S3 evidence (latest ingestible run)."""
     if engine not in ENGINES:
         raise ValueError(f"engine must be one of {ENGINES}")
     if artifacts is not None:
@@ -94,4 +94,11 @@ def run(engine: str, artifacts: Path | None = None, execution_id: str | None = N
         return {"engine": engine, "source": "local", **_ingest(artifacts / engine)}
     with tempfile.TemporaryDirectory(prefix="dbt-evidence-") as work:
         fetched = evidence.fetch(engine, Path(work), execution_id)
-        return {"engine": engine, "source": "s3", "evidence": fetched, **_ingest(Path(work))}
+        # run_status is top level on purpose: a failed run is ingested (its test failures are the demo) but must show.
+        return {
+            "engine": engine,
+            "source": "s3",
+            "run_status": fetched["run_status"],
+            "evidence": fetched,
+            **_ingest(Path(work)),
+        }

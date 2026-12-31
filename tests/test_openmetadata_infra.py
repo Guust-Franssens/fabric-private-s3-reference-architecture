@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -519,7 +520,15 @@ class _Response(io.BytesIO):
     """A urllib response body."""
 
 
-def _run_seal_program(monkeypatch: pytest.MonkeyPatch, vault: Any, openssl: Any) -> list[tuple[str, dict]]:
+def _run_seal_program(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Any,
+    openssl: Any,
+    *,
+    vault_url: str = "https://kv-abc.vault.azure.net/",
+    handlers: list[Any] | None = None,
+    public_key: str = "/work/om.pub",
+) -> list[tuple[str, dict]]:
     """Execute the storage VM's seal program with fake IMDS, Key Vault, systemctl and openssl."""
     requests: list[tuple[str, dict]] = []
 
@@ -536,12 +545,17 @@ def _run_seal_program(monkeypatch: pytest.MonkeyPatch, vault: Any, openssl: Any)
 
     def fake_run(command: list[str], **kwargs: Any) -> types.SimpleNamespace:
         if command[0] == "systemctl":
-            return types.SimpleNamespace(stdout="A=1 RUSTFS_VAULT_URL=https://kv-abc.vault.azure.net/ B=2\n")
+            return types.SimpleNamespace(stdout=f"A=1 RUSTFS_VAULT_URL={vault_url} B=2\n")
         return openssl(command, **kwargs)
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
+    def build_opener(*built: Any) -> Opener:
+        if handlers is not None:
+            handlers.extend(built)
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["seal.py", "/work/om.pub"])
+    monkeypatch.setattr(sys, "argv", ["seal.py", public_key])
     program = compile(openmetadata_lab._SEAL_PROGRAM, "seal.py", "exec")  # pylint: disable=protected-access
     exec(program, {"__name__": "__main__"})  # pylint: disable=exec-used
     return requests
@@ -596,6 +610,133 @@ def test_seal_program_errors_name_no_value(
     out = capsys.readouterr()
     for text in (message, out.out, out.err):
         assert SECRET not in text and "imds-token" not in text
+
+
+def _fake_vault(_request: urllib.request.Request) -> _Response:
+    return _Response(json.dumps({"value": SECRET}).encode())
+
+
+def _no_openssl(_command: list[str], **_kwargs: Any) -> types.SimpleNamespace:
+    return types.SimpleNamespace(stdout=b"\x07" * 384)
+
+
+def test_seal_program_uses_no_proxy_and_follows_no_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bearer token and the secret must not leave through an environment proxy or a redirect."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    handlers: list[Any] = []
+    _run_seal_program(monkeypatch, _fake_vault, _no_openssl, handlers=handlers)
+    proxies = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
+    redirects = [h for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    assert len(proxies) == len(redirects) == 2, "one of each for the token request and for the secret request"
+    assert all(h.proxies == {} for h in proxies)
+    request = urllib.request.Request("https://kv-abc.vault.azure.net/")
+    for redirect in redirects:
+        assert redirect.redirect_request(request, None, 302, "Found", {}, "https://evil.example/") is None
+
+
+@pytest.mark.parametrize(
+    "vault_url",
+    [
+        "https://evil.example.com",
+        "https://kv-abc.vault.azure.net.evil.example.com",
+        "https://evilvault.azure.net",
+        "http://kv-abc.vault.azure.net",
+    ],
+)
+def test_seal_program_refuses_a_vault_that_is_not_an_azure_https_vault(
+    monkeypatch: pytest.MonkeyPatch, vault_url: str
+) -> None:
+    """RUSTFS_VAULT_URL is only trusted when it is an https URL on .vault.azure.net; no secret request is made."""
+    requests = []
+
+    def vault(request: urllib.request.Request) -> _Response:
+        requests.append(request.full_url)
+        return _fake_vault(request)
+
+    with pytest.raises(SystemExit, match="names no Azure Key Vault"):
+        _run_seal_program(monkeypatch, vault, _no_openssl, vault_url=vault_url)
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    ("pem", "message"),
+    [
+        ("not a key", "other than a public key"),
+        ("-----BEGIN PUBLIC KEY-----\nAAAA\n-----BEGIN PRIVATE KEY-----\nBBBB\n", "other than a public key"),
+    ],
+)
+def test_only_a_public_key_is_sent_to_the_storage_vm(pem: str, message: str) -> None:
+    """The key the storage VM seals against must start like a public key and must not also hold a private one."""
+    encoded = base64.b64encode(pem.encode()).decode()
+    with pytest.raises(openmetadata_lab.LabError, match=message):
+        openmetadata_lab._public_key(encoded)  # pylint: disable=protected-access
+    good = base64.b64encode(b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").decode()
+    assert openmetadata_lab._public_key(good) == good  # pylint: disable=protected-access
+
+
+def _git_bash() -> str | None:
+    """A POSIX shell with openssl and base64 for the round trip; on Windows only Git's bash, never the WSL launcher."""
+    found = shutil.which("bash")
+    if not found or "system32" in found.lower():
+        return None
+    probe = subprocess.run([found, "-c", "command -v openssl base64"], capture_output=True, text=True, check=False)
+    return found if probe.returncode == 0 else None
+
+
+@pytest.mark.skipif(_git_bash() is None, reason="the round trip needs a bash with openssl and base64")
+# pylint: disable-next=too-many-locals
+def test_sealed_secret_round_trips_through_the_generated_programs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Run the real scripts: key pair on VM 3, seal on the storage VM, unseal on VM 3 (catches an OAEP mismatch)."""
+    bash = _git_bash() or ""
+    exchange = (tmp_path / "exchange").as_posix()
+    reader_file = (tmp_path / "s3-reader.json").as_posix()
+    etc = (tmp_path / "etc").as_posix()
+
+    def localized(script: str) -> str:
+        return (
+            script.replace(openmetadata_lab.S3_EXCHANGE_DIR, exchange)
+            .replace(openmetadata_lab.S3_READER_FILE, reader_file)
+            .replace("/etc/inventory-openmetadata", etc)
+            .replace("python3 ", f'"{Path(sys.executable).as_posix()}" ')
+        )
+
+    def bash_run(script: str, **env: str) -> str:
+        done = subprocess.run(
+            [bash, "-c", script], capture_output=True, text=True, check=True, env={**os.environ, **env}
+        )
+        return done.stdout
+
+    (tmp_path / "exchange").mkdir()
+    (tmp_path / "exchange" / "stale.txt").write_text("left over", encoding="ascii")
+    out = bash_run(localized(openmetadata_lab.om_s3_keypair_script()))
+    assert not (tmp_path / "exchange" / "stale.txt").exists(), "the key pair script starts from an empty folder"
+    public_b64 = out.strip().split("public-key:", 1)[1]
+    public_key = tmp_path / "om.pub"
+    public_key.write_bytes(base64.b64decode(public_b64))
+    assert (tmp_path / "exchange" / "key.pem").is_file()
+
+    real_run = subprocess.run
+
+    def real_openssl(command: list[str], **kwargs: Any) -> Any:
+        return real_run(command, **kwargs)  # pylint: disable=subprocess-run-check
+
+    _run_seal_program(monkeypatch, _fake_vault, real_openssl, public_key=str(public_key))
+    sealed = capsys.readouterr().out.strip().split("sealed:", 1)[1]
+    assert len(base64.b64decode(sealed)) == openmetadata_lab.SEALED_BYTES
+    unsealed = localized(openmetadata_lab.om_s3_credential_script())
+    bash_run(
+        unsealed,
+        SEALED_B64=sealed,
+        S3_ACCESS_KEY="inventory-reader",
+        S3_ENDPOINT="https://s3.example.com:9000",
+        S3_BUCKET="fabric-inventory-demo",
+        S3_REGION="us-east-1",
+    )
+    assert json.loads(Path(reader_file).read_text(encoding="utf-8"))["secret_access_key"] == SECRET
+    assert not (tmp_path / "exchange").exists(), "the one-time key is removed after unsealing"
 
 
 def test_write_program_stores_the_credential_atomically(
