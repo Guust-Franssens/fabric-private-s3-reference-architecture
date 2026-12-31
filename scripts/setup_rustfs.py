@@ -127,7 +127,7 @@ def _public_inputs(lab: Lab, ca_path: Path, seed_dir: Path) -> dict[str, Any]:
         "seeds": _seeds(seed_dir),
         "policies": {
             role: json.loads((directory / f"{role}-policy.json").read_text(encoding="utf-8"))
-            for role in ("reader", "reset", "polaris")
+            for role in ("reader", "reset", "polaris", "run-evidence")
         },
     }
 
@@ -194,6 +194,11 @@ def _run_vm(  # pylint: disable=too-many-locals
     finally:
         if path is not None:
             path.unlink(missing_ok=True)
+    return vm_output(result, value_prefix)
+
+
+def vm_output(result: Any, value_prefix: str | None) -> str | None:
+    """Parse a Run Command v1 reply strictly: success, no diagnostics, then _vm_value's contract."""
     values = result.get("value") if isinstance(result, dict) else None
     if (
         not isinstance(values, list)

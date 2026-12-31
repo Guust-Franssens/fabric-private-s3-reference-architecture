@@ -1,4 +1,11 @@
-"""Run RustFS in the foreground under systemd, using the VM identity for Key Vault."""
+"""Run RustFS in the foreground under systemd, using the VM identity for Key Vault.
+
+The optional, non-secret Key Vault secret run-evidence-oidc enables RustFS's OpenID provider for Entra
+AssumeRoleWithWebIdentity (v2.5 run evidence). It is "absent" only when Key Vault answers HTTP 404 with error code
+SecretNotFound; RustFS then starts exactly as in v2.4. Any other failure (401, 403 incl. a disabled secret, 5xx, a
+network error, a 404 without that code) or a malformed value stops the start, so a transient vault problem cannot
+silently start RustFS without the provider.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +13,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -16,6 +25,9 @@ RUNTIME_FILES = Path("/run/inventory-rustfs/files")
 RUSTFS_UID = 10001
 # The endpoint certificate is independent of the storage engine.
 SECRET_NAMES = ("rustfs-root-user", "rustfs-root-password", "minio-tls-cert", "minio-tls-key", "polaris-ca-bundle")
+# Optional, non-secret OpenID provider settings written by scripts/setup_run_evidence.py.
+OIDC_SECRET = "run-evidence-oidc"
+GUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -59,6 +71,50 @@ def _secrets(vault_url: str) -> dict[str, str]:
     return values
 
 
+def _secret_not_found(error: urllib.error.HTTPError) -> bool:
+    # Only Key Vault's documented "no such secret" reply means absent; any other failure must stop the start.
+    if error.code != 404:
+        return False
+    try:
+        body = json.loads(error.read())
+    except (OSError, ValueError):
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("code") == "SecretNotFound"
+
+
+def _oidc(vault_url: str) -> list[str]:
+    """Return the OpenID provider's container settings, or none when the optional secret does not exist."""
+    try:
+        data = _read_json(
+            f"{vault_url.rstrip('/')}/secrets/{OIDC_SECRET}?api-version=7.4",
+            {"Authorization": f"Bearer {_token()}"},
+        )
+    except urllib.error.HTTPError as error:
+        if _secret_not_found(error):
+            return []
+        raise RuntimeError(f"Key Vault secret {OIDC_SECRET} could not be read (HTTP {error.code}).") from None
+    try:
+        settings = json.loads(data["value"])
+    except (KeyError, TypeError, ValueError):
+        settings = None
+    if (
+        not isinstance(settings, dict)
+        or set(settings) != {"config_url", "client_id"}
+        or not all(isinstance(value, str) for value in settings.values())
+        or re.fullmatch(rf"https://login\.microsoftonline\.com/{GUID}/v2\.0", settings["config_url"]) is None
+        or re.fullmatch(GUID, settings["client_id"]) is None
+    ):
+        raise ValueError(f"Key Vault secret {OIDC_SECRET} must hold an Entra v2.0 issuer URL and a client GUID.")
+    return [
+        f"--env=RUSTFS_IDENTITY_OPENID_CONFIG_URL={settings['config_url']}",
+        f"--env=RUSTFS_IDENTITY_OPENID_CLIENT_ID={settings['client_id']}",
+        # Entra puts application roles in the roles claim; RustFS maps no claim to policies unless told which.
+        "--env=RUSTFS_IDENTITY_OPENID_ROLES_CLAIM=roles",
+        "--env=RUSTFS_IDENTITY_OPENID_HIDE_FROM_UI=on",
+    ]
+
+
 def _write_private(path: Path, value: str) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
@@ -91,7 +147,9 @@ def main() -> None:
     if not any(address in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
         raise ValueError("STORAGE_HOST_IP must be a private IPv4 address.")
     hostname = os.environ["S3_FQDN"]
-    _prepare_files(_secrets(vault_url))
+    values = _secrets(vault_url)
+    oidc = _oidc(vault_url)
+    _prepare_files(values)
     os.execv(
         "/usr/bin/docker",
         [
@@ -110,6 +168,7 @@ def main() -> None:
             "--env=RUSTFS_SECRET_KEY_FILE=/run/rustfs/secret_key",
             "--env=RUSTFS_TLS_PATH=/run/rustfs/tls",
             "--env=RUSTFS_CONSOLE_ENABLE=true",
+            *oidc,
             IMAGE,
         ],
     )
