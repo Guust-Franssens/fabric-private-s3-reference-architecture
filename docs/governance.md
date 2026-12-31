@@ -1,28 +1,42 @@
-# Data governance with OpenMetadata (v2.4)
+# Self-hosted data governance (v2.4)
 
-V2.4 adds a self-hosted data governance layer next to RustFS and Polaris. One tool, [OpenMetadata](https://open-metadata.org/),
-holds the lineage, the data quality results and a business glossary with owners, so you can answer questions such as
-*"Why are we proposing 373 replenishment units?"* without reading the pipeline code.
+V2.4 adds data governance as a supporting pillar of the architecture. What matters is what it provides, and where the
+metadata lives:
 
-It is a **supporting pillar** of the architecture, not a replacement for anything in it:
+- **Lineage:** from the raw files through Bronze and Silver to Gold, for both engines and every run.
+- **Data quality:** every dbt test with its latest result; a failing test raises a tracked incident.
+- **Business glossary:** terms with owners and a domain, linked to the tables and columns they define.
+- **Metadata in your control:** the catalog runs on your own infrastructure, next to Polaris and the storage. It holds
+  definitions, lineage and test results, never the data.
+
+Together they answer questions such as *"Why are we proposing 373 replenishment units?"* without reading the pipeline
+code. In this lab the catalog is [OpenMetadata](https://open-metadata.org/) 2.1.2; any catalog that provides these
+capabilities and can be self-hosted fits the same place in the architecture.
+
+In the [architecture diagram](architecture.png), the catalog is **VM 3** in the self-hosted infrastructure, next to the
+storage and Polaris VM. It reads Polaris with a read-only principal and ingests the run evidence (the dbt artifacts)
+that every notebook run publishes. The pillar below the diagram lists the four capabilities.
+
+The positioning, in short:
 
 - **It is data governance.** Lineage, data quality, glossary terms, owners and domains. It is not an "AI context layer".
 - **It is not a Microsoft Purview replacement.** Purview covers the Fabric estate; this layer documents the data that
   stays on your own infrastructure. The two can coexist.
-- **The metadata stays with the data.** Fabric still does the compute and the advanced analytics. The catalog runs on
-  the same private network as the storage, and it holds definitions, lineage and test results, never the data.
-- **One tool.** Marquez, which v2.3 used to show OpenLineage graphs, is dropped. OpenMetadata covers lineage,
-  data quality and the glossary, so there is one catalog to host. The OpenLineage export is kept as an open-standard
-  output for any other consumer (see [lineage and data quality](lineage.md)).
+- **Fabric still does the compute.** The cloud runs the transformations and the advanced analytics; the metadata stays
+  with the data.
+- **One catalog instead of two tools.** Marquez, which v2.3 used to show OpenLineage graphs, is dropped: one catalog
+  covers lineage, data quality and the glossary, so there is one thing to host. The OpenLineage export is kept as an
+  open-standard output for any other consumer (see [lineage and data quality](lineage.md)).
 
 ```mermaid
 flowchart LR
     subgraph Fabric
         N["dbt notebooks<br/>(Spark or Polars)"]
+        E["run evidence:<br/>dbt artifacts"]
     end
-    subgraph Private["Self-hosted, private network"]
-        P["Polaris REST catalog<br/>+ RustFS (Iceberg files)"]
-        subgraph OM["OpenMetadata VM (no public address)"]
+    subgraph Private["Self-hosted infrastructure, private network"]
+        P["VM 2: Polaris REST catalog<br/>+ RustFS (Iceberg files)"]
+        subgraph OM["VM 3: governance catalog (OpenMetadata in this lab, no public address)"]
             R["register: tables, raw files"]
             D["dbt ingestion: lineage, tests, results"]
             G["glossary, owners, domain"]
@@ -30,8 +44,9 @@ flowchart LR
         end
     end
     N -- "Iceberg data and commits" --> P
+    N --> E
     P -- "read-only reader: table list and schemas" --> R
-    N -. "dbt artifacts" .-> D
+    E -. "staged by an operator in this lab" .-> D
     R --> UI
     D --> UI
     G --> UI

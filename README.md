@@ -6,7 +6,7 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 
 <p align="center">
   <a href="docs/architecture.png">
-    <img src="docs/architecture.svg" alt="Fabric Spark writes Iceberg files to RustFS and commits metadata through Polaris. OneLake reads the files independently. A self-hosted OpenMetadata governance pillar documents the data without holding it." width="100%">
+    <img src="docs/architecture.svg" alt="Fabric Spark writes Iceberg files to RustFS and commits metadata through Polaris. OneLake reads the files independently. A third self-hosted VM runs a governance catalog for lineage, data quality and a business glossary, keeping the metadata on your own infrastructure." width="100%">
   </a>
 </p>
 
@@ -40,16 +40,18 @@ Each notebook carries the project as an embedded zip, so a run needs no upload s
 
 ## Data governance (v2.4)
 
-A self-hosted [OpenMetadata](https://open-metadata.org/) catalog next to RustFS and Polaris is the single governance
-tool for lineage, data quality and a business glossary. Fabric still does the compute; the metadata stays with the
-data, on your own private network. It is a supporting governance pillar, not an AI context layer and not a replacement
-for Microsoft Purview. It answers questions such as "Why are we proposing 373 replenishment units?" from the catalog
+V2.4 adds data governance as a supporting pillar: **lineage**, **data quality** and a **business glossary**, with the
+metadata self-hosted next to RustFS and Polaris so it stays under your control. Fabric still does the compute. In the
+diagram the catalog is VM 3 in the self-hosted infrastructure. It is not an AI context layer and not a replacement for
+Microsoft Purview. It answers questions such as "Why are we proposing 373 replenishment units?" from the catalog
 alone: the meaning of the number, the rule behind it, where the data comes from and which checks passed.
 
-OpenMetadata 2.1.2 has no connector that discovers Iceberg tables in Polaris, so a small registration script reads them
-from the private catalog with a read-only principal, and the dbt artifacts add lineage and test results.
-[Data governance](docs/governance.md) has the discovery result, the steps, the glossary and the failing-test demo.
-Marquez, the v2.3 lineage viewer, is no longer part of the demo; the OpenLineage export remains as an open output.
+This lab implements the pillar with [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with
+these capabilities fits the same place. OpenMetadata has no connector that discovers Iceberg tables in Polaris, so a
+small registration script reads them from the private catalog with a read-only principal, and the dbt artifacts add
+lineage and test results. [Data governance](docs/governance.md) has the discovery result, the steps, the glossary and
+the failing-test demo. Marquez, the v2.3 lineage viewer, is no longer part of the demo; the OpenLineage export remains
+as an open output.
 
 ## Version boundary and data paths
 

@@ -15,7 +15,8 @@ and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.4 
 - **Fabric:** a schema-enabled Lakehouse, read-only Iceberg table shortcuts and a Spark/PyIceberg notebook.
 - **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
   same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
-- **Governance (v2.4, supporting pillar):** a self-hosted OpenMetadata VM on the same private network; see
+- **VM 3 (v2.4):** a self-hosted governance catalog for lineage, data quality and a business glossary (OpenMetadata
+  in this lab), shown with the supporting data governance pillar below the diagram; see
   [V2.4](#v24-self-hosted-data-governance).
 
 V2.3 keeps these paths and adds a second notebook; see [one dbt project, two engines](#v23-one-dbt-project-two-engines).
@@ -153,11 +154,15 @@ artifact, lineage file or receipt that contains the credential or a bearer token
 
 ## V2.4: self-hosted data governance
 
-V2.4 adds a supporting pillar to the diagram: a self-hosted [OpenMetadata](https://open-metadata.org/) catalog for
-lineage, data quality and a business glossary. It is data governance, not an AI context layer and not a Microsoft
-Purview replacement. It changes neither the data paths nor the notebooks; the metadata simply stays where the data is.
+V2.4 adds data governance as a supporting pillar: lineage, data quality and a business glossary, with the metadata
+self-hosted next to the data so it stays under your control. In the diagram the catalog is **VM 3** in the self-hosted
+infrastructure. It reads Polaris with a read-only principal and ingests the run evidence (dbt artifacts) that each
+notebook run publishes, and the pillar below the diagram lists the four capabilities. It is data governance, not an AI
+context layer and not a Microsoft Purview replacement, and it changes neither the data paths nor the notebooks. This lab
+runs [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with these capabilities fits the same
+place.
 
-- **One extra VM.** `inventory-om` (Ubuntu 24.04, no public address) in the lab's virtual network runs OpenMetadata 2.1.2,
+- **VM 3.** `inventory-om` (Ubuntu 24.04, no public address) in the lab's virtual network runs OpenMetadata 2.1.2,
   MySQL, Elasticsearch and an ingestion container with Docker, every image pinned by digest. Only the web UI is
   published, and only on the VM's loopback address; operators reach it through Bastion.
 - **Metadata path.** A read-only Polaris principal (one catalog role with five read privileges on the demo catalog) lists
@@ -194,7 +199,7 @@ rules and load-balancer health probes must all be checked in the actual deployme
 ## From the Azure lab to on-premises infrastructure
 
 The diagram groups services by who runs them. In the lab, two Azure VMs stand in for customer-managed servers.
-An organization can host the data gateway, S3-compatible storage, Polaris, PostgreSQL and the OpenMetadata catalog on
+An organization can host the data gateway, S3-compatible storage, Polaris, PostgreSQL and the governance catalog on
 premises. In this
 pattern, Private Link Service, the internal load balancer and its TCP forwarder stay in Azure. The forwarder
 shares VM 1 with the gateway only in the lab.
