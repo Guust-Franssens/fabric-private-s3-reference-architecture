@@ -1,7 +1,8 @@
 # Lineage and data quality
 
-Both notebooks run the same dbt project and publish the same evidence after every run: the dbt artifacts and an
-OpenLineage export. V2.4 loads the artifacts into [OpenMetadata](https://open-metadata.org/), the demo's single
+Both notebooks run the same dbt project and publish the same evidence after every run, to the Lakehouse and to the
+private S3 storage: the dbt artifacts and an OpenLineage export. V2.4 loads the artifacts into
+[OpenMetadata](https://open-metadata.org/), the demo's single
 self-hosted governance tool (see [data governance](governance.md)). The OpenLineage export is an open-standard output
 that [Marquez](https://marquezproject.ai/) or any other OpenLineage consumer can read, and the dbt docs site shows the
 graph without a catalog. The OpenMetadata screenshots on this page come from the Azure lab; the Marquez ones are from the
@@ -17,6 +18,13 @@ v2.3 lab. The lab's identifiers and host names are replaced.
 | `Files/exports/dbt/<engine>/<execution-id>/run_results.json` | The result of every model and test in the run's `dbt build`. |
 | `Files/exports/dbt/<engine>/<execution-id>/catalog.json` | Column names and types from `dbt docs generate`; published only when that step succeeds, and the receipt records the outcome. |
 | `Files/exports/openlineage/<engine>/<execution-id>.json` | A JSON array of OpenLineage run events built from those artifacts. |
+
+Since v2.5 the same files, byte for byte, are also stored on the private S3 storage, under
+`run-evidence/v1/engine=<engine>/run_date=<YYYY-MM-DD>/execution_id=<execution-id>/` as `dbt/manifest.json`,
+`dbt/run_results.json`, `dbt/catalog.json` and `openlineage/events.json`. A `receipt.json` is written last. It lists
+the size and SHA-256 of every file, so a reader can tell a complete, intact run from a partial one, and it records the
+run's status, which is `failed` for a run whose build or verification failed. The governance catalog reads this copy.
+The [architecture notes](architecture.md#v25-run-evidence-on-private-s3) describe the layout and the credentials.
 
 ## What the OpenLineage events contain
 

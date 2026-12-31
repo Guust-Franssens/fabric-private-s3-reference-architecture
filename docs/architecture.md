@@ -115,7 +115,8 @@ before the first notebook cell runs, so an environment variable set in a cell co
 starts with protobuf's pure-Python implementation. The setup cell parses one dbt event before any other work and
 stops with this explanation if protobuf still cannot. The Python notebook does not have this conflict.
 
-**Lineage.** Each run publishes dbt's own artifacts and OpenLineage run events to the attached Lakehouse:
+**Lineage.** Each run publishes dbt's own artifacts and OpenLineage run events to the attached Lakehouse and, since
+[v2.5](#v25-run-evidence-on-private-s3), to the private S3 storage as well:
 
 ```text
 Files/exports/dbt/<engine>/<execution-id>/        manifest.json, run_results.json, catalog.json (best effort)
@@ -171,7 +172,8 @@ place.
   (`8181`) and RustFS (`9000`).
 - **Discovery by script.** OpenMetadata 2.1.2 has no Iceberg, Iceberg REST or Polaris connector, so `governance register`
   creates the tables and the two raw files in the catalog. The dbt artifacts of each engine then add lineage, test
-  results and the glossary links. The operator stages the artifacts over the private Bastion path.
+  results and the glossary links. In v2.4 the operator staged the artifacts over the private Bastion path; since
+  [v2.5](#v25-run-evidence-on-private-s3) the ingestion fetches them from the private S3 storage.
 - **Outside the data path.** OneLake shortcuts, the gateway, the notebooks and Fabric's own governance are unchanged
   and are not read by the catalog.
 - **Hosting.** The catalog needs only Polaris, RustFS metadata reads and its own storage, so on premises it would run on a
@@ -179,6 +181,94 @@ place.
 
 The [data governance guide](governance.md) has the discovery result, the Trino option, the steps, the demo
 walkthrough and the boundaries.
+
+## V2.5: run evidence on private S3
+
+Run evidence is what shows what a run did: the dbt artifacts, the OpenLineage events and a receipt. Until v2.4 it lived
+only in the Lakehouse, which is OneLake storage managed by Fabric, and an operator had to move it to the catalog by
+hand. V2.5 also stores every run's evidence on the private S3 storage, next to the tables it describes, and the
+governance catalog reads it from there. The Lakehouse copy is unchanged.
+
+**Layout.** One prefix per run, under a version prefix so the structure can change later without moving old runs:
+
+```text
+run-evidence/v1/engine=<spark|polars>/run_date=<YYYY-MM-DD>/execution_id=<execution-id>/
+    dbt/manifest.json
+    dbt/run_results.json
+    dbt/catalog.json            only when dbt docs generate succeeded
+    openlineage/events.json     only when the export succeeded; the same bytes as the Lakehouse copy
+    receipt.json                written last
+```
+
+`engine` and `run_date` (the UTC date the run started) are the Hive-style partitions you would filter on; the
+execution ID makes the prefix unique. `receipt.json` is written last and lists the `bytes` and `sha256` of every other
+file, so a prefix without a receipt is an incomplete run and readers ignore it. It also carries `evidence_version`,
+`engine`, `execution_id`, `run_date`, `started_at`, `published_at`, `snapshot_date`, `platform_job_id`, a `status`
+(`succeeded` or `failed`) and the notebook's own sanitized receipt. A run that fails in dbt or verification still stores
+whatever it published, with status `failed`, so the failure can be investigated and shown in the catalog.
+
+**Write path, with no static S3 key in the notebook.** The notebooks still hold no S3 key. Each run does this:
+
+```mermaid
+sequenceDiagram
+    participant N as Notebook (Spark or Polars)
+    participant K as Key Vault
+    participant E as Microsoft Entra ID
+    participant S as RustFS on the storage VM
+    N->>K: read run-evidence-writer (client credential)
+    N->>E: client-credentials token for the run-evidence app (roles: inventory-lab-run-evidence)
+    N->>S: AssumeRoleWithWebIdentity, private route :9000, session policy = this run's prefix
+    S->>E: signing keys, discovered at startup (outbound only)
+    S-->>N: credentials for 15 minutes, put-only on run-evidence/
+    N->>S: PUT each file with If-None-Match *, receipt.json last
+```
+
+| Piece | What it is | What it can do |
+| --- | --- | --- |
+| Entra app `inventory-run-evidence-writer-<lab8>` | One app that is both the client and the resource (`<lab8>` is the first eight characters of the lab ID). v2 tokens, one app role `inventory-lab-run-evidence`, assigned to the app's own service principal. | Get a token whose audience is its own client ID. |
+| Key Vault secret `run-evidence-writer` | The app's tenant ID, client ID and a 30-day client secret. The notebooks read it the way they read the Polaris credential. | Nothing without the app and RustFS. |
+| Key Vault secret `run-evidence-oidc` | Non-secret: the Entra issuer and the app's client ID. The storage VM reads it when it starts RustFS. | Absent, RustFS starts exactly as in v2.4. |
+| RustFS OpenID provider | `RUSTFS_IDENTITY_OPENID_CONFIG_URL`, `…_CLIENT_ID` and `…_ROLES_CLAIM=roles`. RustFS verifies the token's signature, issuer, audience and expiry and maps its `roles` to a RustFS policy of the same name. | Issue STS credentials for a valid token that carries the role. |
+| RustFS policy `inventory-lab-run-evidence` | `s3:PutObject` on `run-evidence/*` and nothing else. The notebook narrows each session further to its own run prefix. | Create objects under the run prefix. No read, list or delete, and no access to `iceberg/` or `staging/`. |
+| `inventory-reader` (unchanged key) | The gateway's read-only identity, which now may also read `run-evidence/`. | Governance fetches evidence with it. |
+
+The first four rows are created by `scripts.setup_run_evidence` (see [setup](setup.md#v25-run-evidence-on-s3)); the
+policy and the OpenID provider are the only RustFS changes.
+
+**Why RustFS's own STS and not Polaris.** Polaris vends credentials only for the table paths it manages, and a
+sibling `run-evidence/` prefix is not one of them; widening Polaris's own storage role would also have given a catalog
+service write access to a prefix it does not own. RustFS can verify an Entra token itself, so the evidence writer is a
+separate identity with a separate, put-only policy. The alternative of writing evidence as Iceberg tables through
+Polaris would reuse the credentials Polaris vends and make the evidence queryable, but OpenMetadata's dbt ingestion
+reads JSON files, and the evidence would share Polaris's failure domain.
+
+**What this does and does not protect.** These points come from running the pinned RustFS 1.1.0 with a real Entra v2
+token in a local container, and are repeated here so nobody relies on more than the design gives:
+
+- The notebook holds an Entra client secret, in Key Vault like the Polaris one. Whoever has it can obtain put-only
+  credentials; they cannot read, list or delete objects or touch `iceberg/` and `staging/`.
+- The 15 minutes are asked for by the notebook (`DurationSeconds=900`). RustFS accepts any value from 900 seconds to
+  12 hours from a valid token, so the lifetime is not a server-side limit. The scope of the policy is.
+- Write-once is a client behaviour. The notebook sends `If-None-Match: *`, and RustFS answers `412` for an existing
+  key, but the policy cannot require the header: a holder of valid credentials who omits it can overwrite an object.
+  The receipt's hashes detect corruption and mix-ups, not a deliberate rewrite of both a file and its receipt. Bucket
+  versioning would close that gap and is not enabled.
+- Revocation lags. Deleting the app, its secret or its role stops new tokens (up to about an hour for the token already
+  issued) and does not recall credentials already issued, which stay valid for the duration they were issued for.
+- The token endpoint is public. Fabric reaches Entra over its normal outbound path, and the storage VM needs outbound
+  access to Entra for discovery and signing keys (in the lab, through the NAT gateway). An on-premises deployment needs
+  the same reachability from RustFS, or a different OpenID provider it can reach.
+
+**Failure behaviour.** If the Lakehouse publish succeeds and the S3 publish does not, the notebook run fails and keeps
+the Lakehouse copy. The error names only HTTP statuses and S3 or Entra error codes; the client secret, the token and
+the STS credentials are masked. A `412` means the execution ID was reused, and a retry needs a new one. If the build
+or the verification fails, the evidence that was published is mirrored to S3 with status `failed`, and the original
+error is raised unchanged.
+
+**Read path.** `om_govern dbt <engine>` lists `run-evidence/v1/engine=<engine>/`, picks the newest run that has a
+receipt, downloads its files, checks every size and hash against the receipt and only then hands the folder to the
+existing dbt ingestion. A run without a receipt, a mismatch or a receipt that describes another run is refused. The
+v2.4 folder-based path still works with `--artifacts-root`. See the [governance guide](governance.md#run-it).
 
 ## V1 Delta read and write paths
 
