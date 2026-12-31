@@ -169,6 +169,12 @@ def test_apply_is_idempotent_without_a_restart(host: FakeHost) -> None:
     assert host.restarts == 0
 
 
+def test_restart_flag_forces_a_restart_even_when_everything_looks_current(host: FakeHost) -> None:
+    _live(host)
+    assert vm.execute(apply_config(restart=True)).endswith("_restart-1_oidc-live")
+    assert host.restarts == 1
+
+
 def test_apply_restarts_when_the_container_uses_another_client(host: FakeHost) -> None:
     _live(host, OTHER_CLIENT)
     host.vault_openid = sre.openid_environment(LAB, CLIENT)
