@@ -1,0 +1,123 @@
+name: inventory-openmetadata
+
+# OpenMetadata 2.1.2, adapted from the project's all-in-one docker-compose.yml. Differences from upstream:
+# - images are pinned by digest (the tag stays for readability);
+# - only the web UI is published, and only on the VM's loopback address (reach it through a Bastion SSH forward);
+# - the MySQL root password and the Fernet key are generated on first boot by inventory-openmetadata-start.py;
+# - self-signup is off, and the ingestion runner trusts the lab's private CA.
+# The vendor's internal service accounts (openmetadata_user, airflow_user, the Airflow admin) keep their documented
+# defaults: the Compose network is internal to the VM and publishes none of those services.
+
+x-server-environment: &server-environment
+  OPENMETADATA_CLUSTER_NAME: openmetadata
+  LOG_LEVEL: INFO
+  DB_HOST: mysql
+  ELASTICSEARCH_HOST: elasticsearch
+  SEARCH_TYPE: elasticsearch
+  PIPELINE_SERVICE_CLIENT_ENDPOINT: http://ingestion:8080
+  SERVER_HOST_API_URL: http://openmetadata-server:8585/api
+  AUTHENTICATION_ENABLE_SELF_SIGNUP: "false"
+  FERNET_KEY: ${FERNET_KEY:?}
+  OPENMETADATA_HEAP_OPTS: -Xmx1G -Xms1G
+
+services:
+  mysql:
+    image: docker.getcollate.io/openmetadata/db:2.1.2@sha256:8f71d0e918034993de994627badceb98237acf392c5c898dafe4b89d6c4e8f83
+    command: --sort_buffer_size=10M
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?}
+    volumes:
+      - om-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: mysql --user=root --password=$$MYSQL_ROOT_PASSWORD --silent --execute "use openmetadata_db"
+      interval: 15s
+      timeout: 10s
+      retries: 20
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.3.0@sha256:4f6bdcb742e892539c6ac49b0dd3e4e182e90218546e8c6a22db378c344acb60
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms1024m -Xmx1024m
+      - xpack.security.enabled=false
+    volumes:
+      - om-es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: "curl -s http://localhost:9200/_cluster/health?pretty | grep status | grep -qE 'green|yellow' || exit 1"
+      interval: 15s
+      timeout: 10s
+      retries: 20
+
+  execute-migrate-all:
+    image: docker.getcollate.io/openmetadata/server:2.1.2@sha256:0a9eebfc52f076373d3e4b2fb7cc9986b638f0ee3d75a2ef532ee3eee2ced515
+    command: ./bootstrap/openmetadata-ops.sh migrate
+    restart: "no"
+    environment:
+      <<: *server-environment
+      MIGRATION_LIMIT_PARAM: "1200"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+
+  openmetadata-server:
+    image: docker.getcollate.io/openmetadata/server:2.1.2@sha256:0a9eebfc52f076373d3e4b2fb7cc9986b638f0ee3d75a2ef532ee3eee2ced515
+    restart: unless-stopped
+    environment: *server-environment
+    ports:
+      - "127.0.0.1:8585:8585"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      execute-migrate-all:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8586/healthcheck"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  ingestion:
+    image: docker.getcollate.io/openmetadata/ingestion:2.1.2@sha256:551c00788e3ebd912fa57f009dca057d305f3a3fbae6b0beec1f2c393db49b52
+    restart: unless-stopped
+    entrypoint: /bin/bash
+    command:
+      - /opt/airflow/ingestion_dependency.sh
+    environment:
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__OPENMETADATA_AIRFLOW_APIS__DAG_GENERATED_CONFIGS: /opt/airflow/dag_generated_configs
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      AIRFLOW_DB: airflow_db
+      DB_SCHEME: mysql+mysqldb
+      DB_USER: airflow_user
+      DB_PASSWORD: airflow_pass
+      FERNET_KEY: ${FERNET_KEY:?}
+      # The lab's private CA signs Polaris and RustFS; Python clients in this container must trust it.
+      REQUESTS_CA_BUNDLE: /etc/inventory-ca/ca.pem
+      SSL_CERT_FILE: /etc/inventory-ca/ca.pem
+      AWS_CA_BUNDLE: /etc/inventory-ca/ca.pem
+    depends_on:
+      mysql:
+        condition: service_healthy
+      openmetadata-server:
+        condition: service_healthy
+    volumes:
+      - ingestion-volume-dag-airflow:/opt/airflow/dag_generated_configs
+      - ingestion-volume-dags:/opt/airflow/dags
+      - ingestion-volume-tmp:/tmp
+      - /etc/inventory-openmetadata/ca:/etc/inventory-ca:ro
+
+volumes:
+  om-mysql-data:
+  om-es-data:
+  ingestion-volume-dag-airflow:
+  ingestion-volume-dags:
+  ingestion-volume-tmp:
