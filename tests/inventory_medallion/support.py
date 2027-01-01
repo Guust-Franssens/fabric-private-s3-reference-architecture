@@ -32,6 +32,7 @@ import requests
 
 from scripts.build_inventory_raw_dumps import RAW_FIELDS, build
 from scripts.polaris_targets import TABLES
+from tests.evidence_support import WRITER, EvidenceServer
 from tests.support import public_certificate
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,8 @@ def openlineage_events(project_dir, target_dir, *, engine, catalog_uri, warehous
     run_id = manifest["metadata"]["invocation_id"]
     return [{"eventType": "COMPLETE", "run": {"runId": run_id}, "job": {"namespace": "fabric-inventory-" + engine}}]
 """
+# The real publisher travels in the payload, so the notebook's S3 copy runs its actual code against EvidenceServer.
+RUN_EVIDENCE_MODULE = (ROOT / "lineage" / "run_evidence.py").read_text(encoding="utf-8")
 
 
 def cells() -> dict[str, str]:
@@ -160,7 +163,7 @@ def payload_zip(members: dict[str, str]) -> tuple[str, str]:
 
 
 def synthetic_members() -> dict[str, str]:
-    """A minimal allowlisted project plus a fake lineage module that records its calls."""
+    """A minimal allowlisted project, a fake lineage module that records its calls and the real run_evidence."""
     return {
         "dbt/dbt_project.yml": "name: inventory\nprofile: inventory\n",
         "dbt/models/bronze/br_inventory_stock.sql": "select 1 as synthetic\n",
@@ -168,6 +171,7 @@ def synthetic_members() -> dict[str, str]:
         "dbt/macros/spark_only.sql": "{% macro spark_only() %}{% endmacro %}\n",
         "dbt/tests/complete_inventory.sql": "select 1 where false\n",
         "lineage/inventory_lineage.py": LINEAGE_MODULE,
+        "lineage/run_evidence.py": RUN_EVIDENCE_MODULE,
     }
 
 
@@ -867,6 +871,8 @@ def notebook_run(  # pylint: disable=too-many-locals,too-many-statements
         return namespace["vend"](action, key)
 
     def fake_post(url, **kwargs):
+        if namespace["evidence"].handles(url):
+            return namespace["evidence"].post(url, **kwargs)
         posts.append((url, kwargs))
         return namespace["oauth_response"]()
 
@@ -879,19 +885,24 @@ def notebook_run(  # pylint: disable=too-many-locals,too-many-statements
     files = FakeFiles(onelake, local_list)
     bundle = root / "ca.pem"
     bundle.write_text(TWO_CA_PEM, encoding="ascii")
+    evidence = EvidenceServer(namespace["S3_ENDPOINT"], namespace["S3_BUCKET"], namespace["S3_REGION"])
 
     namespace.update(
         open_catalog=lambda: RecordingCatalog(catalog, calls, current_vend),
         polaris_credentials=lambda: dict(namespace["principal"]),
         principal=principal(),
         configure_tls=lambda _public: str(bundle),
-        requests=SimpleNamespace(post=fake_post, RequestException=requests.RequestException),
+        requests=SimpleNamespace(post=fake_post, put=evidence.put, RequestException=requests.RequestException),
         oauth_response=lambda: FakeResponse(200, {"access_token": TOKEN, "token_type": "bearer"}),
+        evidence=evidence,
+        key_vault={"run-evidence-writer": json.dumps(WRITER)},
         tempfile=SimpleNamespace(mkdtemp=mkdtemp),
         notebookutils=SimpleNamespace(
             fs=files,
             notebook=SimpleNamespace(exit=exits.append),
             conf=SimpleNamespace(get=lambda _key: f"https://{onelake_host}"),
+            # Polaris credentials come from polaris_credentials above; Key Vault serves only the evidence writer.
+            credentials=SimpleNamespace(getSecret=lambda _vault, name: namespace["key_vault"][name]),
             runtime=SimpleNamespace(
                 context={"defaultLakehouseWorkspaceId": workspace_id, "defaultLakehouseId": lakehouse_id}
             ),
@@ -955,6 +966,7 @@ def fake_protobuf_modules() -> dict[str, ModuleType]:
 
 
 def cleanup_modules(root: Path) -> None:
-    """Forget the extracted lineage module and its sys.path entry."""
+    """Forget the extracted payload modules and their sys.path entry."""
     sys.modules.pop("inventory_lineage", None)
+    sys.modules.pop("run_evidence", None)
     sys.path[:] = [entry for entry in sys.path if not entry.startswith(str(root))]

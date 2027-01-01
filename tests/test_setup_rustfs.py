@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from infra.rustfs import lab_admin
-from scripts import deploy_lab, provision_rustfs, setup_rustfs as setup
+from scripts import deploy_lab, provision_rustfs, setup_run_evidence, setup_rustfs as setup
 from scripts.build_inventory_raw_dumps import build
 from tests.support import isolated_lab, public_certificate, write_lab_record
 
@@ -198,6 +198,92 @@ def test_vm_resolves_three_distinct_roles(inputs: tuple, monkeypatch: pytest.Mon
     assert users["reader"] == {"access_key": "inventory-reader", "secret_key": "reader-password"}
     lab_admin._validate(public, root, users)
     public["policies"]["reset"]["Statement"][0]["Action"].append("s3:DeleteObject")
+    with pytest.raises(ValueError, match="policy"):
+        lab_admin._validate(public, root, users)
+
+
+class _Bootstrap:
+    """A fake rc client that records the bootstrap order and stores (optionally altered) policies."""
+
+    alter = False
+    last: "_Bootstrap"
+
+    def __init__(self, container: str) -> None:
+        assert container == "inventory-rustfs"
+        self.home = "/dev/shm/inventory-test"
+        self.calls: list[tuple] = []
+        self.stored: dict[str, dict] = {}
+        _Bootstrap.last = self
+
+    def run(self, *args: str, data: str = "") -> str:
+        del data
+        self.calls.append(args[:3])
+        return ""
+
+    def alias(self, role: str, *_: object) -> None:
+        self.calls.append(("alias", role))
+
+    def require_empty(self) -> None:
+        self.calls.append(("require_empty",))
+
+    def policy(self, role: str, document: dict) -> None:
+        self.calls.append(("policy", role))
+        stored = json.loads(json.dumps(document))
+        if self.alter:
+            stored["Statement"][0]["Action"].append("s3:GetObject")
+        self.stored[f"inventory-lab-{role}"] = stored
+
+    def query(self, *args: str) -> dict:
+        assert args[:4] == ("admin", "policy", "info", "admin")
+        return {"policy": {"name": args[4], "policy": self.stored[args[4]]}}
+
+    def check_access(self, _: dict) -> None:
+        self.calls.append(("check_access",))
+
+
+@pytest.mark.parametrize("alter", [False, True])
+def test_bootstrap_creates_and_verifies_the_userless_policy(
+    inputs: tuple, monkeypatch: pytest.MonkeyPatch, alter: bool
+) -> None:
+    _, public = inputs
+    root = {"access_key": "admin", "secret_key": "admin-password"}
+    users = {
+        "reader": {"access_key": "inventory-reader", "secret_key": "reader-password"},
+        "reset": {"access_key": "reset", "secret_key": "reset-password"},
+        "polaris": {"access_key": "polaris", "secret_key": "polaris-password"},
+    }
+    monkeypatch.setattr(lab_admin, "_Client", _Bootstrap)
+    monkeypatch.setattr(_Bootstrap, "alter", alter)
+    if alter:
+        with pytest.raises(ValueError, match="user-less policy"):
+            lab_admin.provision("inventory-rustfs", public, root, users)
+    else:
+        lab_admin.provision("inventory-rustfs", public, root, users)
+    client = _Bootstrap.last
+    if not alter:
+        assert client.stored["inventory-lab-run-evidence"] == public["policies"]["run-evidence"]
+    policies = [call[1] for call in client.calls if call[0] == "policy"]
+    assert policies == (["run-evidence"] if alter else ["run-evidence", "reader", "reset", "polaris"])
+    assert client.calls.index(("require_empty",)) < client.calls.index(("policy", "run-evidence"))
+    assert client.calls[-1] == ("rm", "-rf", "--")
+
+
+@pytest.mark.parametrize("fault", ["missing", "altered", "v24-reader"])
+def test_bootstrap_rejects_unreviewed_run_evidence_policies(inputs: tuple, fault: str) -> None:
+    _, public = inputs
+    root = {"access_key": "admin", "secret_key": "admin-password"}
+    users = {
+        "reader": {"access_key": "inventory-reader", "secret_key": "reader-password"},
+        "reset": {"access_key": "reset", "secret_key": "reset-password"},
+        "polaris": {"access_key": "polaris", "secret_key": "polaris-password"},
+    }
+    lab_admin._validate(public, root, users)
+    if fault == "missing":
+        del public["policies"]["run-evidence"]
+    elif fault == "altered":
+        public["policies"]["run-evidence"]["Statement"][0]["Action"].append("s3:GetObject")
+    else:
+        public["policies"]["reader"] = setup_run_evidence.reader_v24()
     with pytest.raises(ValueError, match="policy"):
         lab_admin._validate(public, root, users)
 

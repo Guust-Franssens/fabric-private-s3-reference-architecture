@@ -13,7 +13,9 @@
         "arn:aws:s3:::fabric-inventory-demo/staging",
         "arn:aws:s3:::fabric-inventory-demo/staging/*",
         "arn:aws:s3:::fabric-inventory-demo/iceberg",
-        "arn:aws:s3:::fabric-inventory-demo/iceberg/*"
+        "arn:aws:s3:::fabric-inventory-demo/iceberg/*",
+        "arn:aws:s3:::fabric-inventory-demo/run-evidence",
+        "arn:aws:s3:::fabric-inventory-demo/run-evidence/*"
       ]
     }
   ]

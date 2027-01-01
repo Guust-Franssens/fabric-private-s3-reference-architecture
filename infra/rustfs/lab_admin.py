@@ -14,9 +14,14 @@ BUCKET = "fabric-inventory-demo"
 # Pin the reviewed JSON documents, not their whitespace. The default inventory is from RustFS 1.1.0.
 DEFAULT_POLICIES = "01eeb958bb9dbd47835f94d37986c7b659ad69e65d785f837624a67a011d6460"
 POLICIES = {
-    "reader": "02ee0784c8200032a4c768892b2af27fceb6b3655721e196103d6806b777216b",
+    "reader": "fe9ebcd5ad1cd89cc9ab13440f01b28f85780e4c260fc6cd7ab37ae5ac241883",
     "reset": "cd907c3d7386104d7e57baa20cf432acda1ccc2eef16711175dc3e1a4d31d000",
     "polaris": "ac6b9b50fa678808922d19064639c81bbe8cf8803e370bb037bcf69cebcc349e",
+}
+# Policies without a static user. RustFS maps the Entra app role value inventory-lab-run-evidence to this policy
+# for AssumeRoleWithWebIdentity sessions (scripts/setup_run_evidence.py enables the OpenID provider).
+USERLESS_POLICIES = {
+    "run-evidence": "eac25deb971923c325f7e7b938b7525991ab833a3b6e53ee14faa10407970ec3",
 }
 
 
@@ -29,7 +34,7 @@ def _validate(public: dict, root: dict, users: dict) -> None:
         raise ValueError("A trusted TLS endpoint is required.")
     if set(users) != set(POLICIES) or users["reader"]["access_key"] != "inventory-reader":
         raise ValueError("Unexpected RustFS roles or reader identity.")
-    if {role: _digest(policy) for role, policy in public["policies"].items()} != POLICIES:
+    if {role: _digest(policy) for role, policy in public["policies"].items()} != POLICIES | USERLESS_POLICIES:
         raise ValueError("Unexpected RustFS policy.")
     identities = [root, *users.values()]
     for identity in identities:
@@ -59,6 +64,11 @@ class _Client:
     def query(self, *args: str) -> dict:
         """Read a machine-formatted rc reply."""
         return json.loads(self.run("rc", "--json", *args))
+
+    def policy(self, role: str, document: dict) -> None:
+        """Create the inventory-lab-<role> policy from a reviewed document."""
+        self.run("sh", "-ec", 'cat > "$HOME/policy.json"', data=json.dumps(document))
+        self.run("rc", "admin", "policy", "create", "admin", f"inventory-lab-{role}", f"{self.home}/policy.json")
 
     def alias(self, role: str, endpoint: str, identity: dict) -> None:
         """Create a scoped user if needed and bind rc to the supplied endpoint."""
@@ -123,11 +133,14 @@ def provision(container: str, public: dict, root: dict, users: dict) -> None:
         client.alias("admin", public["endpoint"], root)
         client.require_empty()
         client.run("rc", "bucket", "create", f"admin/{BUCKET}")
+        for role in USERLESS_POLICIES:
+            client.policy(role, public["policies"][role])
+            # Condition-free documents round-trip unchanged in RustFS 1.1.0, so an exact comparison is safe here.
+            stored = client.query("admin", "policy", "info", "admin", f"inventory-lab-{role}")["policy"]["policy"]
+            if stored != public["policies"][role]:
+                raise ValueError("RustFS stored an unexpected user-less policy.")
         for role, identity in users.items():
-            client.run("sh", "-ec", 'cat > "$HOME/policy.json"', data=json.dumps(public["policies"][role]))
-            client.run(
-                "rc", "admin", "policy", "create", "admin", f"inventory-lab-{role}", f"{client.home}/policy.json"
-            )
+            client.policy(role, public["policies"][role])
             client.alias(role, public["endpoint"], identity)
         for key, body in public["seeds"].items():
             client.run("rc", "pipe", f"admin/{BUCKET}/{key}", data=body)

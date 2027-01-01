@@ -473,7 +473,8 @@ Make changes locally and rebind before publishing them. Binding and import were 
 Azure lab; repeat the checks for each new deployment.
 
 Each v2.3 notebook runs its cells in order: it checks the two raw files, builds the dbt project (five models and
-eight data tests), verifies the committed tables, publishes its dbt artifacts and OpenLineage events, and finally
+eight data tests), verifies the committed tables, publishes its dbt artifacts and OpenLineage events (to the Lakehouse,
+and since v2.5 to S3 as well), and finally
 checks its five OneLake table shortcuts (`onelake_interop`). A failed OneLake check does not fail the run; it means
 OneLake interoperability was not shown for that run. Conversion can take several minutes after a commit, so
 `ONELAKE_TIMEOUT_SECONDS` defaults to `600`. The check reads the five tables concurrently: in the lab, one Spark read
@@ -487,8 +488,10 @@ tables only after a metadata refresh (the endpoint's `refreshMetadata` API).
 
 A rerun rebuilds the engine's five tables in place; no reset is needed between runs. `EXECUTION_ID` is written to
 the tables and names the output folders, `Files/exports/dbt/<engine>/<execution-id>/` and
-`Files/exports/openlineage/<engine>/<execution-id>.json`. A run refuses to start when its output folder already
-exists, so a retry needs a new `EXECUTION_ID`; leave it empty to generate one.
+`Files/exports/openlineage/<engine>/<execution-id>.json`, and, since v2.5, the S3 prefix
+`run-evidence/v1/engine=<engine>/run_date=<YYYY-MM-DD>/execution_id=<execution-id>/`. A run refuses to start when its
+output folder already exists, so a retry needs a new `EXECUTION_ID`; leave it empty to generate one. S3 refuses to
+overwrite an existing evidence object (`If-None-Match: *`), which is another reason a rerun needs a new ID.
 
 The verification step re-reads the engine's five tables with a separate PyIceberg client through Polaris, using
 vended credentials: the table location, the execution ID columns, the complete 144-pair Silver domain and the Gold
@@ -499,6 +502,148 @@ generation failed, returns it as the notebook's exit value. The receipt records 
 engine, the snapshot date, the source files, the row counts, the dbt invocation and node results, the published
 outputs, the number of lineage events, `polaris_commits` (per table, the snapshot ID, row count and metadata location
 that Polaris returned) and `onelake_interop`; the Spark receipt also records its JVM trust and catalog checks.
+
+## v2.5: run evidence on S3
+
+V2.5 notebooks also store each run's evidence on the private S3 storage. They read a second Key Vault secret,
+`run-evidence-writer`, **before dbt starts**, so a v2.5 notebook fails at setup until this section has been applied.
+Nothing here changes the notebook parameters, the shortcuts or the tables. See the
+[architecture notes](architecture.md#v25-run-evidence-on-private-s3) for the design and its limits.
+
+`scripts.setup_run_evidence` does the lab side, and is plan-only unless you pass `--confirm`:
+
+1. Read-only checks: the signed-in account is in the lab's tenant and subscription, the resource group
+   `rg-inventory-s3-<lab-id>` belongs to this lab and holds exactly one private Key Vault, and `inventory-minio` is
+   running. The ordering guard also runs here, before any change. The script does not need the deployment's ownership
+   record under `.cache`.
+2. It creates or reuses the Entra app `inventory-run-evidence-writer-<lab8>` (v2 tokens), its service principal, the
+   app role `inventory-lab-run-evidence` and its assignment to that service principal.
+3. It writes `run-evidence-oidc` (non-secret issuer and client ID) and, when none is valid, a new 30-day client secret
+   into `run-evidence-writer`. The secret goes from Graph straight into Key Vault; it is never printed or logged, and is
+   removed again from the app if the Key Vault write fails. It renews a secret with less than seven days left, or on
+   `--rotate-secret`, and then removes the app's older writer secrets.
+4. On the storage VM it installs the v2.5 `rustfs_start.py` (the previous one is kept as
+   `/var/lib/inventory-run-evidence/inventory-rustfs-start.py.before-v25`), creates the policy
+   `inventory-lab-run-evidence` (put-only on `run-evidence/*`) and widens `inventory-lab-reader` to read `run-evidence/`.
+   RustFS restarts only when its OpenID settings change, which briefly interrupts S3 and Polaris, so stop the notebooks
+   first. It then sends a fake token to the STS endpoint and checks that RustFS rejects it for the expected reason,
+   which shows the provider is live.
+
+Every tenant or lab change is appended with its rollback to `.cache\v25-run-evidence\changes.log`.
+
+**Prerequisites.** `az login` to the lab's tenant and subscription; the right to create app registrations; Key Vault
+Secrets Officer on the lab vault; the storage VM running; and the Bastion tunnel to its SSH port from the
+[private vault tunnel](#private-vault-tunnel) ("Terminal 1"). The script opens the vault forward itself and refreshes
+the VM's host key through Run Command; it connects with strict host-key checking. The lab file is a `lab.json` with the
+non-secret `subscription_id`, `lab_id`, `location`, `s3_fqdn` and `polaris_fqdn`.
+
+```powershell
+# Terminal 1: the Bastion tunnel, as in the private vault tunnel section.
+az network bastion tunnel --subscription <subscription-id> --resource-group <lab-resource-group> --name inventory-bastion --target-resource-id <minio-vm-resource-id> --resource-port 22 --port 50022
+
+# Terminal 2: review the plan, then repeat with --confirm.
+uv run python -m scripts.setup_run_evidence apply --config .cache\lab.json --tenant-id <tenant-id> --bastion-port 50022 --ssh-key .cache\minio-lab-rsa --known-hosts .cache\minio-known-hosts
+uv run python -m scripts.setup_run_evidence status --config .cache\lab.json --tenant-id <tenant-id> --bastion-port 50022 --ssh-key .cache\minio-lab-rsa --known-hosts .cache\minio-known-hosts
+```
+
+`--ssh-key` and `--known-hosts` default to `$INVENTORY_LAB_SSH_KEY` and `$INVENTORY_LAB_KNOWN_HOSTS`. If you already
+have a vault forward open, pass `--vault-tunnel-port <port>` instead of the three Bastion options.
+
+`status` is read-only. It lists the app, the vault secrets and the storage VM, and runs the same fake-token probe as
+`apply`. It exits 1 when `run-evidence-oidc` exists but RustFS does not trust the Entra issuer (the probe answers
+"untrusted issuer"), when the probe gives no recognizable reply, or when the provider is live although the secret is
+absent. **Run `status` after the storage VM reboots.** RustFS reads the OpenID provider at start; if Entra cannot be
+reached at that moment, RustFS still starts and reports healthy, and every STS call then fails with "untrusted
+issuer". In one local experiment a RustFS container that had started without a reachable issuer was still rejecting
+tokens about 155 seconds after the issuer came back, but that run's positive control did not pass, so it does not show
+whether RustFS ever retries. Restart `inventory-rustfs.service` (or re-run `apply --confirm`, which restarts it only
+when needed) once Entra is reachable. Without the tunnel options `status` cannot read the vault, so it reports the
+probe without comparing it with the secret and exits 0.
+
+Then redeploy both notebooks so they carry the publisher (`deploy_fabric deploy`, as above; it replaces the remote
+notebook definition, including saved outputs) and run each once. Check the S3 prefix of a run for its four files and
+`receipt.json`, for example with the `inventory-reader` identity, which can list and read `run-evidence/`; the writer
+can do neither.
+
+**Order on a fresh lab.** Run `setup_run_evidence` after `setup_rustfs` (including its `--polaris` step).
+`provision_rustfs` and `setup_rustfs` require the vault to hold exactly their own secrets and no soft-deleted ones, so
+they refuse once `run-evidence-writer` or `run-evidence-oidc` exist, or are soft-deleted. `teardown` therefore deletes
+**and purges** both secrets, removes the app, removes the policy and restores the reader policy, and restarts RustFS
+without OpenID. Run it before you re-provision the vault. It leaves the v2.5 start script in place; without the
+`run-evidence-oidc` secret that script starts RustFS exactly as v2.4 did.
+
+Deleting the app leaves a soft-deleted copy in Entra for 30 days. `teardown` tries to delete that copy permanently, but
+the app itself is already gone by then, so a failure of that step only prints a warning (naming the object and the
+`az rest --method DELETE https://graph.microsoft.com/v1.0/directory/deletedItems/<id>` command that finishes it), writes
+it to `changes.log` and still exits 0. A soft-deleted copy does not block `apply`; re-run `teardown --confirm` to retry
+the purge. If an app with the lab's name exists without the lab's tags, `apply` and `teardown` both refuse and leave it
+alone; delete or rename it in Entra ID (App registrations) and run the command again.
+
+```powershell
+uv run python -m scripts.setup_run_evidence teardown --config .cache\lab.json --tenant-id <tenant-id> --bastion-port 50022 --ssh-key .cache\minio-lab-rsa --known-hosts .cache\minio-known-hosts --confirm
+```
+
+Credentials that were already issued stay valid for the duration they were issued for (the notebook asks for 15
+minutes; RustFS accepts up to 12 hours from anyone holding a valid token), and a token that was already issued works
+for up to about an hour, so removing the app does not stop a run that is in flight at once.
+
+### v2.5 lab results
+
+Observed on the two-VM lab with the pinned RustFS 1.1.0. The per-step change log with its rollbacks is kept locally in
+`.cache\v25-evidence\changes.log` (and the setup script's own in `.cache\v25-run-evidence\changes.log`); neither is
+committed.
+
+- **Apply.** `setup_run_evidence apply --confirm` succeeded on its first run: the app, service principal and role
+  assignment, the two Key Vault secrets, the two RustFS policies and the new start script, with one RustFS restart.
+  `status` then reported the OpenID provider live.
+- **After a cold reboot.** Both VMs were deallocated by another principal about 3.5 hours after they had been
+  started (the lab resource group has no DevTest auto-shutdown schedule), and started again. `status` reported the
+  provider live, so the boot-time discovery worked from a cold start. That is one observation; it does not show that
+  RustFS retries a failed discovery.
+- **From a Fabric notebook.** A temporary Python notebook read `run-evidence-writer` from Key Vault and got a v2 token
+  (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`, `aud` the app's client ID, `ver` 2.0, `roles`
+  `["inventory-lab-run-evidence"]`). RustFS's STS over the private route returned credentials that lived 900 seconds.
+  With them a PUT to the run's own prefix returned 200, the same key again 412, and a PUT to a sibling run prefix,
+  `iceberg/` or `staging/` returned 403. GET, list and delete returned 403, and a token with a tampered signature
+  was refused with "invalid signature". The temporary notebook and its scratch files were deleted.
+- **Both real notebooks.** The v2.5 Polars and Spark notebooks ran to completion (the Spark run took about nine minutes).
+  Each stored `dbt/manifest.json`, `dbt/run_results.json`, `dbt/catalog.json`, `openlineage/events.json` and
+  `receipt.json`. Read as root on the storage VM, each receipt listed exactly the stored objects, every size and
+  SHA-256 matched, and `status` was `succeeded`. `platform_job_id` was `null` because these jobs were started with
+  `fab job run`, which supplied none. No receipt holds a token, secret or credential value; the Spark receipt only
+  contains the Spark setting name `token-refresh-enabled` and the check `token_in_session_conf: false`.
+- **Governance read.** On the storage VM, `governance.evidence.fetch` ran as the real `inventory-reader` (its secret read
+  from Key Vault by the VM's identity, in memory only). For both engines it selected the latest ingestible run and,
+  separately, a run by its explicit ID, and downloaded its three dbt files, each verified against the receipt. A PUT and
+  a DELETE by the reader into `run-evidence/` were both refused with 403.
+- **Catalog rebuilt and ingested from S3.** A second session rebuilt the catalog VM with `openmetadata_lab deploy`
+  (`Standard_D4s_v5`, as in v2.4; the what-if created only the VM, NIC and NSG) and re-ran the governance tasks against
+  the two real runs above:
+  - `reader create` staged the S3 reader credential through the seal/unseal exchange. The file on the catalog VM was
+    mode 600, root-only, and the one-time key folder was gone. The credential then worked: ingestion read S3 with it.
+  - `register` found 10 tables, 2 raw files and 4 lineage edges. `dbt spark` and `dbt polars` each fetched the latest
+    ingestible run from S3 as `inventory-reader`, verified the sizes and hashes against the receipt (the same values as
+    in the root-side check above) and ingested it with no failures.
+  - `glossary` linked 10 terms. `check` printed exactly the JSON shown in the [governance guide](governance.md#what-the-catalog-holds)
+    (10 tables, 16 test cases, eight per engine, all `Success`, no problems), and `explain` matched the guide's sample
+    output except that the dbt model path now reads `models/gold/...`, as written by the Linux notebook, instead of the
+    Windows `models\gold\...` of the locally built artifacts.
+  - The catalog UI was not opened in a browser; the checks above read the catalog through its API.
+  - Cleanup then showed that `reader delete` left the catalog VM's `polaris-reader.json` (a dead credential, its
+    principal already deleted) although it is documented to remove both reader files. That is fixed and covered by a
+    test; the file was removed from the lab by re-running the fixed command.
+
+**Not verified in the lab.** `teardown` of the run-evidence setup (including the permanent delete of the Entra app
+through Microsoft Graph) was not run, and a corrupt receipt was only tested offline. Whether RustFS retries a failed
+OpenID discovery is still unknown. The listing that finds the latest run grows with the number of runs under an
+engine; nothing here bounds it.
+
+**Adding a key to the storage VM.** The acceptance run needed a temporary SSH key for the vault tunnel, and the
+`az vm user update` command that adds one (VMAccessForLinux 1.5.25) did more than append the key: it also added the line
+`ChallengeResponseAuthentication no` to `/etc/ssh/sshd_config`, left that file with mode 600, and restarted `ssh`. If you
+do this on a lab, remove that line and the extension afterwards. The run reverted it by deleting the extension, the key
+and exactly that one line, and confirmed the `sshd_config` hash, the drop-in hashes, the single original authorized key
+and the extension list (`MDE.Linux` only) against the values recorded beforehand.
 
 ## Reset Polaris v2 for another take
 
@@ -623,3 +768,8 @@ V2.4 adds one more VM (`inventory-om`, about €0.19 per hour plus its disk) for
 [governance catalog](governance.md). It is separate from everything above: `scripts.openmetadata_lab teardown` deletes
 only the resources that carry its own tag, and its `nsg-rule remove` and `reader delete` commands undo the temporary
 NSG rule and the read-only Polaris principal. See [costs and cleanup](governance.md#costs-and-cleanup) for the order.
+
+V2.5 adds no VM. Its Entra app registration and two Key Vault secrets have no direct charge, and the run evidence is a
+few small files per run on the existing storage VM's disk. `setup_run_evidence teardown` removes the app, purges the
+secrets and restores the reader policy (see [v2.5](#v25-run-evidence-on-s3)); the objects under `run-evidence/` stay
+until you delete them with the storage administrator identity.

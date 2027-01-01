@@ -32,10 +32,10 @@ The positioning, in short:
 flowchart LR
     subgraph Fabric
         N["dbt notebooks<br/>(Spark or Polars)"]
-        E["run evidence:<br/>dbt artifacts"]
     end
     subgraph Private["Self-hosted infrastructure, private network"]
         P["VM 2: Polaris REST catalog<br/>+ RustFS (Iceberg files)"]
+        E["run-evidence/ on RustFS:<br/>dbt artifacts + receipt"]
         subgraph OM["VM 3: governance catalog (OpenMetadata in this lab, no public address)"]
             R["register: tables, raw files"]
             D["dbt ingestion: lineage, tests, results"]
@@ -44,9 +44,9 @@ flowchart LR
         end
     end
     N -- "Iceberg data and commits" --> P
-    N --> E
+    N -- "put-only run evidence" --> E
     P -- "read-only reader: table list and schemas" --> R
-    E -. "staged by an operator in this lab" .-> D
+    E -- "read-only reader: fetch and verify" --> D
     R --> UI
     D --> UI
     G --> UI
@@ -119,7 +119,7 @@ Why are we proposing 373 replenishment units?  (engine: spark)
 inventory_lakehouse.inventory.gold.gd_fct_replenishment (owner: Inventory Planning, domain: Inventory)
 Gold: one row per at-risk site and product pair with the suggested replenishment units. This is the table behind the proposed-units total. Written by dbt on Spark (Fabric notebook).
 
-dbt model models\gold\gd_fct_replenishment.sql:
+dbt model models/gold/gd_fct_replenishment.sql:
     {{ inventory_model_config() }}
     select snapshot_date_id, snapshot_date, site_id, product_id, on_hand_units,
            daily_demand_units * lead_time_days + safety_stock_units as reorder_point_units,
@@ -177,9 +177,12 @@ In practice, rerun the pipeline and ingest its artifacts.
 
 The lab is the one from [setup and replay](setup.md). Everything below is a plan until you add `--confirm`, and
 `status`, `check` and `explain` are read-only. The commands add a new VM with its NIC and NSG, one temporary NSG rule on
-the storage VM's NSG (it lets the OpenMetadata VM reach Polaris on `8181` and RustFS on `9000`) and one read-only
-Polaris principal, and they start or deallocate the storage VM. They do not touch Fabric capacity, the gateway VM,
-Key Vault or any other rule, and every change has a matching rollback command (see [Costs and cleanup](#costs-and-cleanup)).
+the storage VM's NSG (it lets the OpenMetadata VM reach Polaris on `8181` and RustFS on `9000`), one read-only
+Polaris principal and, since v2.5, a copy of the `inventory-reader` S3 credential on the new VM, and they start or
+deallocate the storage VM. They do not touch Fabric capacity, the gateway VM, Key Vault or any other rule, and every
+change has a matching rollback command (see [Costs and cleanup](#costs-and-cleanup)). The run evidence the catalog
+ingests is written by the notebooks (see [setup](setup.md#v25-run-evidence-on-s3)), so the notebooks must have run
+since that setup.
 
 1. **Configure and deploy.** Copy `infra/openmetadata-lab.example.json` to `.cache/om/lab.json` (ignored by git), fill
    in the existing lab's non-secret identifiers and create an SSH key
@@ -191,17 +194,23 @@ Key Vault or any other rule, and every change has a matching rollback command (s
    uv run python -m scripts.openmetadata_lab storage-vm start --confirm  # only if the storage VM is deallocated
    uv run python -m scripts.openmetadata_lab deploy --confirm            # VM, NIC and NSG; no public address
    uv run python -m scripts.openmetadata_lab nsg-rule add --confirm
-   uv run python -m scripts.openmetadata_lab reader create --confirm     # read-only Polaris principal
+   uv run python -m scripts.openmetadata_lab reader create --confirm     # read-only Polaris principal + S3 reader credential
    uv run python -m scripts.openmetadata_lab probe --confirm             # optional: repeats the discovery test
    ```
+
+   The reader command also stages the `inventory-reader` S3 credential on VM 3 (`/etc/inventory-openmetadata/s3-reader.json`,
+   root-only). The storage VM's managed identity reads the secret from Key Vault, seals it to a one-time key that VM 3
+   made, and VM 3 decrypts it, so the secret never appears in a command line or log.
 
    The first start pulls several gigabytes of images and takes a while. The stack (OpenMetadata 2.1.2, MySQL,
    Elasticsearch and an ingestion container, every image pinned by digest) starts by itself at every boot. Only the web
    UI is published, and only on the VM's loopback address.
 
-2. **Build the dbt artifacts** for each engine (`manifest.json`, `run_results.json`, `catalog.json`). The notebooks
-   publish them to the Lakehouse after each run. If you do not have them at hand, build them locally in an
-   environment with the CI `dbt-toolchain` packages:
+2. **Make sure the evidence is on S3.** Each notebook run stores its dbt artifacts (`manifest.json`,
+   `run_results.json`, `catalog.json`), its OpenLineage events and a `receipt.json` under `run-evidence/` on the private
+   storage, after the [v2.5 setup](setup.md#v25-run-evidence-on-s3). Run each notebook once if you have not. Without a
+   lab run at hand you can still build artifacts locally in an environment with the CI `dbt-toolchain` packages and
+   ingest them from a folder (see the `--artifacts-root` option in step 4):
 
    ```powershell
    <dbt-toolchain-python> -m scripts.build_demo_artifacts   # writes .cache/om/artifacts/dbt/{spark,polars}/
@@ -217,20 +226,31 @@ Key Vault or any other rule, and every change has a matching rollback command (s
    az network bastion tunnel --name <bastion> --resource-group <group> --target-resource-id <inventory-om-id> --resource-port 22 --port 22022
    ```
 
-4. **Run the tasks.** Each copies the `governance/` package (and, for `dbt`, the artifact folder) to the VM, runs it in
-   the ingestion container and removes it again. The OpenMetadata admin password and the Polaris reader credential
-   are read on the VM and never leave it.
+4. **Run the tasks.** Each copies the `governance/` package (and, for a local artifact folder, that folder) to the VM,
+   runs it in the ingestion container and removes it again. The OpenMetadata admin password, the Polaris reader
+   credential and the S3 reader credential are read on the VM and never leave it.
 
    ```powershell
    uv run python -m scripts.om_govern register --confirm
-   uv run python -m scripts.om_govern dbt spark --confirm
+   uv run python -m scripts.om_govern dbt spark --confirm      # the latest ingestible run on S3
    uv run python -m scripts.om_govern dbt polars --confirm
    uv run python -m scripts.om_govern glossary --confirm
    uv run python -m scripts.om_govern check          # exit code 1 when something is missing
    uv run python -m scripts.om_govern explain
    ```
 
-   Every task is idempotent: running it again updates and does not duplicate.
+   `dbt <engine>` lists `run-evidence/v1/engine=<engine>/` with the reader identity and picks the newest
+   **ingestible** run: one whose `receipt.json` lists both `dbt/manifest.json` and `dbt/run_results.json`. Newer runs
+   that are not ingestible (typically a build that failed before dbt produced a manifest) are skipped and listed under
+   `skipped_runs` in the output, with their status and the reason; if no run qualifies, the error names each skipped run
+   and ends with "Pass --execution-id to name a run explicitly". The command then downloads the run's files, checks
+   every size and SHA-256 against the receipt and only then ingests. A mismatch, a receipt that describes another run,
+   a malformed receipt among the runs it examines, or an execution ID that appears under two run dates is refused.
+   A failed run that did produce both files is ingested, and its `run_status` is shown at the top level of the output so
+   it is not mistaken for a passing run. To ingest one specific run, add `--execution-id <id>`; that run keeps its
+   precise error if it is not ingestible. To ingest a folder you staged yourself, as in v2.4, add
+   `--artifacts-root <folder>` (for example `.cache/om/artifacts`); the folder and S3 paths are never mixed. Every task
+   is idempotent: running it again updates and does not duplicate.
 
 5. **Open the UI** by forwarding its port over the same tunnel, then browse to http://localhost:8585 and sign in as
    `admin@open-metadata.org`. The password is in `/etc/inventory-openmetadata/admin-password` on the VM; read it with
@@ -252,10 +272,11 @@ Key Vault or any other rule, and every change has a matching rollback command (s
 - **Fabric's own metadata was not audited.** There is no OneLake or Fabric Lakehouse connector in OpenMetadata
   2.1.2; its Power BI connector covers BI objects only. The lineage here is the dbt pipeline, not Fabric's own lineage or
   logging.
-- **Artifacts are staged by the operator.** In the lab, the notebooks write their artifacts to the Lakehouse, so
-  getting them to the OpenMetadata VM is a manual step. Publishing them to a private S3 `governance/` prefix from the
-  notebooks would need a new RustFS write identity and would change the "no static key" statement
-  of the design, so it is left as a follow-up that needs your approval.
+- **Evidence is read with a static reader key.** The catalog fetches evidence with `inventory-reader`, the gateway's
+  read-only identity, now also allowed on `run-evidence/`. It cannot write. The evidence's integrity rests on the
+  receipt's hashes, which detect corruption and a partial run, not an attacker who can rewrite a file and its receipt
+  (see the [limits of the write path](architecture.md#v25-run-evidence-on-private-s3)). The S3 reader credential is a
+  copy of the gateway's secret and stays on VM 3 until `reader delete`.
 - **Lab-grade hosting.** One OpenMetadata node with a local admin password and no SSO, backups or high availability.
 - **The failing run is a scratch fixture** (see above), and the Spark `run_results.json` is the captured result of a real lab
   run, not a new one.
@@ -268,7 +289,7 @@ separately. Check current prices before you leave the lab running.
 
 ```powershell
 uv run python -m scripts.openmetadata_lab nsg-rule remove --confirm
-uv run python -m scripts.openmetadata_lab reader delete --confirm
+uv run python -m scripts.openmetadata_lab reader delete --confirm   # the Polaris principal and both reader files on VM 3
 uv run python -m scripts.openmetadata_lab teardown --confirm   # VM, NIC, NSG and OS disk, only if they carry the v2.4 tag
 uv run python -m scripts.openmetadata_lab storage-vm stop --confirm   # deallocates the storage VM
 ```

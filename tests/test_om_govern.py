@@ -1,6 +1,7 @@
 """Offline tests for the governance task runner: nothing here starts ssh or touches a lab."""
 
 from pathlib import Path
+import re
 import sys
 import tarfile
 
@@ -51,6 +52,7 @@ def test_read_only_tasks_run_without_confirm_and_the_script_holds_no_secret(conf
     assert "python3 -m governance explain --engine spark --units 373" in script
     assert "-e POLARIS_FQDN=polaris.example.com -e S3_FQDN=s3.example.com" in script
     assert "OM_ADMIN_PASSWORD=" in script and "password" not in script.replace("admin-password", "")
+    assert "S3_READER_JSON" not in script and "s3-reader.json" not in script
 
 
 def test_task_arguments_are_shell_quoted() -> None:
@@ -100,3 +102,76 @@ def test_a_failed_copy_stops_before_the_script_runs(config_file: Path, capsys: p
     assert om_govern.main(["check", "--config", str(config_file)], run=recorder) == 255
     assert len(recorder.calls) == 1
     assert "Bastion tunnel" in capsys.readouterr().err
+
+
+def _dbt(config_file: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> tuple[_Recorder, list[Path | None]]:
+    """Run a confirmed dbt task against the recorder; return it and the artifact folders that were packaged."""
+    packaged: list[Path | None] = []
+    monkeypatch.setattr(om_govern, "build_package", lambda target, artifacts: packaged.append(artifacts))
+    recorder = _Recorder()
+    assert om_govern.main(["dbt", *options, "--config", str(config_file), "--confirm"], run=recorder) == 0
+    return recorder, packaged
+
+
+def test_dbt_reads_the_latest_s3_run_by_default(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without options nothing local is packaged and the container gets the root-only S3 reader credential by name."""
+    recorder, packaged = _dbt(config_file, monkeypatch, "spark")
+    assert packaged == [None]
+    script = recorder.calls[1][1] or ""
+    assert "python3 -m governance dbt spark\n" in script
+    assert "test -r /etc/inventory-openmetadata/s3-reader.json || {" in script
+    assert 'export S3_READER_JSON="$(cat /etc/inventory-openmetadata/s3-reader.json)"' in script
+    assert re.search(r"docker exec -w /tmp/gov [^\n]* -e S3_READER_JSON [^\n]*python3 -m governance dbt", script)
+
+
+def test_dbt_passes_a_chosen_execution_id(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--execution-id selects one run; it reaches the container as one argument."""
+    recorder, packaged = _dbt(config_file, monkeypatch, "polars", "--execution-id", "5a-run_2.1")
+    script = recorder.calls[1][1] or ""
+    assert packaged == [None] and "python3 -m governance dbt polars --execution-id 5a-run_2.1\n" in script
+    assert "-e S3_READER_JSON" in script
+
+
+def test_dbt_staged_folder_stays_an_explicit_alternative(
+    config_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--artifacts-root packages the folder and points governance at it; no S3 credential is handed over."""
+    root = _artifacts(tmp_path / "artifacts")
+    recorder, packaged = _dbt(config_file, monkeypatch, "spark", "--artifacts-root", str(root))
+    script = recorder.calls[1][1] or ""
+    assert packaged == [root] and "python3 -m governance dbt spark --artifacts /tmp/gov/extra/dbt\n" in script
+    assert "S3_READER_JSON" not in script
+
+
+@pytest.mark.parametrize("execution_id", ["../spark", "a/b", "x; rm -rf /", "-rf", ".hidden", "a" * 129, ""])
+def test_unsafe_execution_ids_are_refused_before_any_connection(
+    config_file: Path, capsys: pytest.CaptureFixture[str], execution_id: str
+) -> None:
+    """An id that is not one plain path segment never reaches the VM, with or without --confirm."""
+    for confirm in ([], ["--confirm"]):
+        recorder = _Recorder()
+        argv = ["dbt", "spark", f"--execution-id={execution_id}", "--config", str(config_file), *confirm]
+        assert om_govern.main(argv, run=recorder) == 1
+        assert not recorder.calls
+        assert "--execution-id must be one path segment" in capsys.readouterr().err
+
+
+def test_dbt_sources_are_mutually_exclusive(config_file: Path, tmp_path: Path) -> None:
+    """An execution id names an S3 run, so it cannot be combined with a staged folder."""
+    with pytest.raises(SystemExit) as raised:
+        om_govern.main(
+            ["dbt", "spark", "--execution-id", "x1", "--artifacts-root", str(tmp_path), "--config", str(config_file)],
+            run=_Recorder(),
+        )
+    assert raised.value.code == 2
+
+
+def test_dbt_plan_says_which_s3_run_it_would_ingest(config_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The plan names the run selection and the receipt check."""
+    recorder = _Recorder()
+    assert om_govern.main(["dbt", "spark", "--config", str(config_file)], run=recorder) == 0
+    assert om_govern.main(["dbt", "polars", "--execution-id", "x1", "--config", str(config_file)], run=recorder) == 0
+    out = capsys.readouterr().out
+    assert "reads the latest ingestible run of spark from S3" in out
+    assert "reads execution x1 of polars from S3" in out and "matches the run's receipt" in out
+    assert not recorder.calls
