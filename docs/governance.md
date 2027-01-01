@@ -119,7 +119,7 @@ Why are we proposing 373 replenishment units?  (engine: spark)
 inventory_lakehouse.inventory.gold.gd_fct_replenishment (owner: Inventory Planning, domain: Inventory)
 Gold: one row per at-risk site and product pair with the suggested replenishment units. This is the table behind the proposed-units total. Written by dbt on Spark (Fabric notebook).
 
-dbt model models\gold\gd_fct_replenishment.sql:
+dbt model models/gold/gd_fct_replenishment.sql:
     {{ inventory_model_config() }}
     select snapshot_date_id, snapshot_date, site_id, product_id, on_hand_units,
            daily_demand_units * lead_time_days + safety_stock_units as reorder_point_units,

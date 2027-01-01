@@ -616,12 +616,27 @@ committed.
   from Key Vault by the VM's identity, in memory only). For both engines it selected the latest ingestible run and,
   separately, a run by its explicit ID, and downloaded its three dbt files, each verified against the receipt. A PUT and
   a DELETE by the reader into `run-evidence/` were both refused with 403.
+- **Catalog rebuilt and ingested from S3.** A second session rebuilt the catalog VM with `openmetadata_lab deploy`
+  (`Standard_D4s_v5`, as in v2.4; the what-if created only the VM, NIC and NSG) and re-ran the governance tasks against
+  the two real runs above:
+  - `reader create` staged the S3 reader credential through the seal/unseal exchange. The file on the catalog VM was
+    mode 600, root-only, and the one-time key folder was gone. The credential then worked: ingestion read S3 with it.
+  - `register` found 10 tables, 2 raw files and 4 lineage edges. `dbt spark` and `dbt polars` each fetched the latest
+    ingestible run from S3 as `inventory-reader`, verified the sizes and hashes against the receipt (the same values as
+    in the root-side check above) and ingested it with no failures.
+  - `glossary` linked 10 terms. `check` printed exactly the JSON shown in the [governance guide](governance.md#what-the-catalog-holds)
+    (10 tables, 16 test cases, eight per engine, all `Success`, no problems), and `explain` matched the guide's sample
+    output except that the dbt model path now reads `models/gold/...`, as written by the Linux notebook, instead of the
+    Windows `models\gold\...` of the locally built artifacts.
+  - The catalog UI was not opened in a browser; the checks above read the catalog through its API.
+  - Cleanup then showed that `reader delete` left the catalog VM's `polaris-reader.json` (a dead credential, its
+    principal already deleted) although it is documented to remove both reader files. That is fixed and covered by a
+    test; the file was removed from the lab by re-running the fixed command.
 
-**Not verified in the lab.** The OpenMetadata VM of the v2.4 lab no longer existed, so the catalog ingestion and its
-seal/unseal exchange were not re-run against the S3-fetched files. `teardown` (including the permanent delete of the
-Entra app through Microsoft Graph) was not run on the lab, and a corrupt receipt was only tested offline. Whether
-RustFS retries a failed OpenID discovery is still unknown. The listing that finds the latest run grows with the number
-of runs under an engine; nothing here bounds it.
+**Not verified in the lab.** `teardown` of the run-evidence setup (including the permanent delete of the Entra app
+through Microsoft Graph) was not run, and a corrupt receipt was only tested offline. Whether RustFS retries a failed
+OpenID discovery is still unknown. The listing that finds the latest run grows with the number of runs under an
+engine; nothing here bounds it.
 
 **Adding a key to the storage VM.** The acceptance run needed a temporary SSH key for the vault tunnel, and the
 `az vm user update` command that adds one (VMAccessForLinux 1.5.25) did more than append the key: it also added the line

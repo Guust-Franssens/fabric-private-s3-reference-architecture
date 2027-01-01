@@ -492,6 +492,7 @@ def test_failed_s3_staging_stops_and_drops_the_one_time_key(
     script = cleanup[cleanup.index("--script") + 1]
     assert "rm -rf /run/inventory-openmetadata-s3-exchange" in script
     assert "s3-reader.json" not in script  # a failed refresh leaves a previously staged credential alone
+    assert "polaris-reader.json" not in script
 
 
 def test_reader_delete_also_removes_the_s3_reader_credential(config_file: Path) -> None:
@@ -502,6 +503,7 @@ def test_reader_delete_also_removes_the_s3_reader_credential(config_file: Path) 
     assert list(runs) == ["om-reader-delete", "om-s3-reader-cleanup"]
     script = runs["om-s3-reader-cleanup"][runs["om-s3-reader-cleanup"].index("--script") + 1]
     assert "rm -f /etc/inventory-openmetadata/s3-reader.json" in script
+    assert script.splitlines()[-2].endswith(" /etc/inventory-openmetadata/polaris-reader.json")  # on the same rm -f
     failing = _Az()
     failing.runs["om-s3-reader-cleanup"] = {"exitCode": 1, "error": "rm: cannot remove"}
     assert openmetadata_lab.main(["reader", "delete", "--config", str(config_file), "--confirm"], failing) == 1
@@ -513,7 +515,10 @@ def test_reader_plan_names_the_s3_credential(config_file: Path, capsys: pytest.C
     plan = capsys.readouterr().out
     assert "inventory-reader" in plan and "inventory-s3-reader-secret-key" in plan and "s3-reader.json" in plan
     openmetadata_lab.main(["reader", "delete", "--config", str(config_file)], _Az())
-    assert "remove the S3 reader credential /etc/inventory-openmetadata/s3-reader.json" in capsys.readouterr().out
+    assert (
+        "remove the S3 reader credential /etc/inventory-openmetadata/s3-reader.json "
+        "and /etc/inventory-openmetadata/polaris-reader.json" in capsys.readouterr().out
+    )
 
 
 class _Response(io.BytesIO):

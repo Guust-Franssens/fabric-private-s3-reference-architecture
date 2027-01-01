@@ -52,6 +52,7 @@ OM_VM = "inventory-om"
 S3_READER_ACCESS_KEY = "inventory-reader"
 S3_READER_VAULT_SECRET = "inventory-s3-reader-secret-key"
 S3_READER_FILE = "/etc/inventory-openmetadata/s3-reader.json"
+POLARIS_READER_FILE = "/etc/inventory-openmetadata/polaris-reader.json"
 S3_EXCHANGE_DIR = "/run/inventory-openmetadata-s3-exchange"  # tmpfs: the one-time private key never reaches a disk
 S3_BUCKET = "fabric-inventory-demo"
 S3_REGION = "us-east-1"
@@ -495,10 +496,10 @@ def om_s3_credential_script() -> str:
 
 
 def om_s3_cleanup_script(remove_credential: bool) -> str:
-    """On the OpenMetadata VM: drop the one-time key and, for reader delete, the S3 reader credential too."""
+    """On the OpenMetadata VM: drop the one-time key and, for reader delete, both reader credentials too."""
     lines = ["set -eu", f"rm -rf {S3_EXCHANGE_DIR}"]
     if remove_credential:
-        lines += [f"rm -f {S3_READER_FILE} {S3_READER_FILE}.tmp", "echo s3-credential-removed"]
+        lines += [f"rm -f {S3_READER_FILE} {S3_READER_FILE}.tmp {POLARIS_READER_FILE}", "echo s3-credential-removed"]
     return "\n".join(lines) + "\n"
 
 
@@ -519,7 +520,7 @@ def _confirmed(view: dict[str, Any], line: str, step: str) -> None:
 
 
 def _drop_s3_reader(config: dict[str, Any], run: Runner, remove_credential: bool) -> dict[str, Any] | None:
-    """Remove the one-time key (and with remove_credential the S3 reader file); warn instead of masking an error."""
+    """Remove the one-time key (and with remove_credential both reader files); warn instead of masking an error."""
     try:
         return _run_command(config, run, OM_VM, "om-s3-reader-cleanup", om_s3_cleanup_script(remove_credential))
     except LabError:
@@ -592,7 +593,7 @@ def cmd_reader(config: dict[str, Any], confirm: bool, run: Runner, action: str) 
                 f"key of {OM_VM}, so the secret never passes through this machine in clear text."
             )
         else:
-            print(f"Then remove the S3 reader credential {S3_READER_FILE} from {OM_VM}.")
+            print(f"Then remove the S3 reader credential {S3_READER_FILE} and {POLARIS_READER_FILE} from {OM_VM}.")
         return 0
     name = f"om-reader-{action}"
     if action == "delete":
