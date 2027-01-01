@@ -34,3 +34,7 @@ report.[0-9]*.json
 
 .DS_Store
 Thumbs.db
+
+# Power BI Desktop local state (cache and cached data); the PBIR/TMDL definitions are the source of truth.
+.pbi/
+*.abf

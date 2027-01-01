@@ -149,3 +149,100 @@ def test_report_files_swap_by_path_for_by_connection(tmp_path):
     }
     assert sorted(files) == ["definition.pbir", "definition/report.json"]
     assert files["definition/report.json"] == b"{}\n"
+
+
+def report_visuals() -> list[dict]:
+    """Every visual.json of the committed report."""
+    return [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(powerbi_defs.REPORT_DIR.glob("definition/pages/*/visuals/*/visual.json"))
+    ]
+
+
+def field_references(node) -> list[tuple[str, str, str]]:
+    """(kind, entity, property) of every Column or Measure a visual's queries read."""
+    found = []
+    if isinstance(node, dict):
+        for kind in ("Column", "Measure"):
+            if kind in node and "Property" in node[kind]:
+                found.append((kind, node[kind]["Expression"]["SourceRef"]["Entity"], node[kind]["Property"]))
+        for value in node.values():
+            found.extend(field_references(value))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(field_references(value))
+    return found
+
+
+def test_report_is_bound_to_the_repo_model_by_path():
+    """Desktop opens the report against the committed model, not a name that happens to match."""
+    pbir = json.loads((powerbi_defs.REPORT_DIR / "definition.pbir").read_text(encoding="utf-8"))
+    target = (powerbi_defs.REPORT_DIR / pbir["datasetReference"]["byPath"]["path"]).resolve()
+    assert target == powerbi_defs.MODEL_DIR.resolve()
+
+
+def test_every_report_field_exists_in_the_model(tables):
+    """A visual can only read model columns and measures, so a model rename cannot silently blank a visual."""
+    references = {ref for visual in report_visuals() for ref in field_references(visual.get("visual", {}))}
+    assert references
+    for kind, entity, prop in references:
+        group = "columns" if kind == "Column" else "measures"
+        assert prop in tables[entity][group], f"{entity}[{prop}] is not a model {kind.lower()}"
+
+
+def test_report_renames_live_in_the_report_not_in_the_model(tables):
+    """Friendly names are per-visual display names; a model column keeps its Gold name so column lineage holds."""
+    display_names = {
+        projection["displayName"]
+        for visual in report_visuals()
+        for state in visual.get("visual", {}).get("query", {}).get("queryState", {}).values()
+        for projection in state["projections"]
+        if "displayName" in projection
+    }
+    model_names = {name for table in tables.values() for name in (*table["columns"], *table["measures"])}
+    assert display_names
+    assert not display_names & model_names
+
+
+def test_report_visuals_fit_the_page_without_overlap():
+    """One 1920 x 1080 page, every visual inside it and none on top of another."""
+    pages = list(powerbi_defs.REPORT_DIR.glob("definition/pages/*/page.json"))
+    assert len(pages) == 1
+    page = json.loads(pages[0].read_text(encoding="utf-8"))
+    boxes = [visual["position"] for visual in report_visuals()]
+    assert len(boxes) == 7
+    for box in boxes:
+        assert 0 <= box["x"] and box["x"] + box["width"] <= page["width"]
+        assert 0 <= box["y"] and box["y"] + box["height"] <= page["height"]
+    for index, first in enumerate(boxes):
+        for second in boxes[index + 1 :]:
+            apart = (
+                first["x"] + first["width"] <= second["x"]
+                or second["x"] + second["width"] <= first["x"]
+                or first["y"] + first["height"] <= second["y"]
+                or second["y"] + second["height"] <= first["y"]
+            )
+            assert apart
+
+
+def test_registered_theme_file_matches_its_registration():
+    """Power BI resolves a custom theme by the file name in report.json; the name inside must match too."""
+    report = json.loads((powerbi_defs.REPORT_DIR / "definition" / "report.json").read_text(encoding="utf-8"))
+    custom = report["themeCollection"]["customTheme"]
+    package = next(item for item in report["resourcePackages"] if item["name"] == "RegisteredResources")
+    (item,) = package["items"]
+    assert custom["name"] == item["name"] == item["path"]
+    theme = json.loads((powerbi_defs.REPORT_DIR / "StaticResources" / "RegisteredResources" / item["path"]).read_text())
+    assert theme["name"] == custom["name"]
+
+
+def test_committed_report_payload_carries_every_part_and_no_local_state():
+    """The real report goes to Fabric with its pages, visuals and theme, bound to the model by connection."""
+    files = powerbi_defs.report_files(WORKSPACE_ID)
+    assert "definition.pbir" in files
+    assert "definition/report.json" in files
+    assert sum(name.endswith("/visual.json") for name in files) == 7
+    assert any(name.startswith("StaticResources/RegisteredResources/") for name in files)
+    assert ".platform" not in files
+    assert not any(".pbi/" in name for name in files)
+    assert b"byPath" not in files["definition.pbir"]

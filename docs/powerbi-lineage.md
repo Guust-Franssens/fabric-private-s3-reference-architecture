@@ -17,7 +17,7 @@ trace: pick one measure in the report and follow it back to the source CSV colum
 | Piece | Where | Notes |
 |---|---|---|
 | Direct Lake semantic model `inventory_sm_replenishment` | `fabric/semantic-models/inventory_sm_replenishment.SemanticModel/` | TMDL. Two tables, the Spark Gold tables, with their exact Gold names and columns. Six measures. |
-| Report `inventory_rpt_replenishment` | `fabric/reports/` | One page, authored after the report spec is approved (see [Report](#report)). |
+| Report `inventory_rpt_replenishment` | `fabric/reports/` | One page: four cards, a bar chart and a table over the two Gold tables (see [Report](#report)). |
 | Scanner identity | `scripts/powerbi_identity.py` | Entra app, security group and three tenant settings. Plan by default. |
 | Model and report deploy | `scripts/deploy_powerbi.py` | Deploy, refresh, DAX query, status, rollback. Plan by default. |
 | Connector runner and column audit | `infra/powerbi_ingest.py`, `scripts/om_powerbi.py` | Runs the OpenMetadata `powerbi` connector in the ingestion container and walks the column lineage. |
@@ -115,11 +115,32 @@ Caveats on this experiment, so nobody over-reads it:
 
 ## Report
 
-One page, built as PBIR in `fabric/reports/` with the `powerbi-report-cli` workflow (requirements, design,
-authoring). The report is bound to the model by path in the repository and rewritten to a connection to the deployed
-model by `scripts/deploy_powerbi.py`. Planned content: three cards (Suggested Units, Proposed Units, At-Risk Pairs),
-a bar of Proposed Units by site, and a table of proposals. Friendly names appear only as per-visual display names
-and titles.
+One page, built as PBIR in `fabric/reports/inventory_rpt_replenishment.Report/` with the `powerbi-report-cli`
+workflow (planning, design, authoring). The approved spec is `fabric/reports/_brief/report-spec.md`. The report is
+bound to the model by path in the repository and rewritten to a connection to the deployed model by
+`scripts/deploy_powerbi.py`.
+
+| Visual | Reads | Accent |
+|---|---|---|
+| Card | `gd_fct_replenishment[Suggested Units]` | blue |
+| Card | `gd_agg_inventory_site[Proposed Units]` | green |
+| Card | `gd_agg_inventory_site[At Risk Pairs]` | vermillion |
+| Card | `gd_agg_inventory_site[At Risk Share]` | purple |
+| Bar chart, highest first | `gd_agg_inventory_site[site_name]` by `[Proposed Units]` | green |
+| Table, largest order first | six `gd_fct_replenishment` columns, ending at `suggested_units` | none |
+
+- **Friendly names are in the report only:** per-visual projection display names (for example `suggested_units` shown
+  as "Suggested order") and visual titles. The model keeps the Gold names, so column lineage holds.
+- **No slicers and no cross-filtering.** The two tables have different grains and are deliberately not related, so
+  every visual pair is set to `NoFilter` rather than letting a click filter only half the page.
+- **Checked without Power BI Desktop:** `powerbi-report-author validate` reports 0 errors and 0 warnings, and
+  `tests/test_powerbi_defs.py` pins every field a visual reads to a column or measure that exists in the model, pins
+  that display names never collide with model names, and checks that the seven visuals fit the 1920 x 1080 page
+  without overlap.
+- **Not yet rendered.** The skill's Desktop screenshot review could not run here (`PBIDesktop.exe` was not found by
+  the CLI, and a local TMDL model cannot load Direct Lake data in Desktop anyway). The first real render is the
+  service preview in the lab phase, against the deployed model; fix anything it shows before the screenshots in the
+  walkthrough are taken.
 
 ## Runbook
 
