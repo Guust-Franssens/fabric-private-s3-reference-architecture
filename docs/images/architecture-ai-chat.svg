@@ -1,0 +1,298 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="Segoe UI, Arial, sans-serif" font-size="18" fill="#16202A">
+<title>Private S3 + Microsoft Fabric</title>
+<defs>
+  <style>
+    .private,.pillar.private{fill:#EEEFF1;stroke:#BDC1C7}.owner{fill:#39414B}
+    .fabric{fill:#EFF8F6;stroke:#C2DFD9}.teal{fill:#03675F}
+    .chat{fill:#F7F4FC;stroke:#DCD3EE}.purple{fill:#6643AA}
+    .zone{stroke-width:1.25}.name{font-size:24px;font-weight:700}
+    .card,.pillar{fill:#FFFFFF;stroke:#D5DCE4;stroke-width:1.25;filter:url(#shadow)}
+    .pillar{stroke:#BFCAD6;stroke-width:1.5}.rule{stroke:#E2E8F0}
+    .private-rule{stroke:#D5D9DE}
+    .head{font-size:21px;font-weight:700}.sub{font-size:19px;font-weight:700}
+    .body{fill:#475569}.label{font-weight:600}.muted{fill:#334155}
+    .read{fill:#1B5E9D}.write{fill:#176944}.red{fill:#A03F5D}.amber{fill:#955300}
+    .r,.w,.m,.q{fill:none;stroke-width:2.4;stroke-linejoin:miter}
+    .r{stroke:#1B5E9D;marker-end:url(#ar)}.w{stroke:#176944;marker-end:url(#aw)}
+    .q{stroke:#6643AA;marker-end:url(#aq)}.m{stroke:#A03F5D;marker-end:url(#am)}
+    .m,.standby{stroke-width:2;stroke-dasharray:7 5}.fade{opacity:.6}
+    .glyph{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+  </style>
+  <filter id="shadow" x="-4%" y="-8%" width="108%" height="120%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#16202A" flood-opacity=".05"/></filter>
+  <marker id="ar" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto-start-reverse"><path class="read" d="M1 1 11 5 1 9Z"/></marker>
+  <marker id="aw" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto-start-reverse"><path class="write" d="M1 1 11 5 1 9Z"/></marker>
+  <marker id="am" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto-start-reverse"><path class="red" d="M1 1 11 5 1 9Z"/></marker>
+  <marker id="aq" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto-start-reverse"><path class="purple" d="M1 1 11 5 1 9Z"/></marker>
+  <symbol id="s3" viewBox="0 0 24 24" class="glyph" color="#16202A"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.5"/><path d="M4.5 5.5V18.5A7.5 2.5 0 0 0 19.5 18.5V5.5M4.5 12A7.5 2.5 0 0 0 19.5 12"/></symbol>
+  <symbol id="nodes" viewBox="0 0 24 24" class="glyph" color="#475569"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M10.6 7.6 6.4 15.4M13.4 7.6l4.2 7.8M8 18h8"/></symbol>
+  <symbol id="spark" viewBox="0 0 24 24" class="glyph" color="#6643AA"><path d="M10 5Q10 13 18 13Q10 13 10 21Q10 13 2 13Q10 13 10 5ZM18.5 3.5V8.5M16 6H21"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24" class="glyph" color="#955300"><circle cx="7" cy="12" r="5"/><path d="M12 12h10v4m-4-4v3"/></symbol>
+  <symbol id="lineage" viewBox="0 0 24 24" class="glyph" color="#A03F5D"><circle cx="5" cy="12" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/><path d="M8 12h1q3 0 3-3V8q0-3 3-3h1M9 12q3 0 3 3v1q0 3 3 3h1"/></symbol>
+  <symbol id="quality" viewBox="0 0 24 24" class="glyph" color="#A03F5D"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5ZM8.5 11.8l2.5 2.5 4.8-5"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24" class="glyph" color="#A03F5D"><path d="M12 6Q7 3 2 4v15q5-1 10 2 5-3 10-2V4q-5-1-10 2v15"/></symbol>
+  <symbol id="pbi" viewBox="0 0 24 24" fill="currentColor"><path fill="url(#i9585e0-a)" d="M12.833 2a.833.833 0 0 0-.833.833V22h6.167c.46 0 .833-.373.833-.833V2.833A.833.833 0 0 0 18.167 2z"/><path fill="#000" fill-opacity=".5" d="M8.833 7A.833.833 0 0 0 8 7.833V12h-.5v10h1V8h5.667c.184 0 .333.15.333.333V22h1V8.333C15.5 7.597 14.903 7 14.167 7z" opacity=".25"/><path fill="url(#i9585e0-b)" d="M8.833 7A.833.833 0 0 0 8 7.833V22h7V7.833A.833.833 0 0 0 14.167 7z"/><path fill="url(#i9585e0-c)" d="M4.833 12a.833.833 0 0 0-.833.833v8.334c0 .46.373.833.833.833H11v-9.167a.833.833 0 0 0-.833-.833z"/><defs><linearGradient id="i9585e0-a" x1="10.833" x2="19.35" y1="2" y2="20.956" gradientUnits="userSpaceOnUse"><stop stop-color="#E6AD10"/><stop offset="1" stop-color="#C87E0E"/></linearGradient><linearGradient id="i9585e0-b" x1="7.999" x2="15.181" y1="7" y2="21.624" gradientUnits="userSpaceOnUse"><stop stop-color="#F6D751"/><stop offset="1" stop-color="#E6AD10"/></linearGradient><linearGradient id="i9585e0-c" x1="3.999" x2="7.946" y1="12" y2="21.821" gradientUnits="userSpaceOnUse"><stop stop-color="#F9E589"/><stop offset="1" stop-color="#F6D751"/></linearGradient></defs></symbol>
+  <symbol id="lakehouse" viewBox="0 0 24 24" fill="currentColor"><path fill="url(#i9e73b4-a)" d="M3 4a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"/><path fill="url(#i9e73b4-b)" fill-opacity=".2" d="M3 4a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"/><path fill="url(#i9e73b4-c)" fill-rule="evenodd" d="M18 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2M6 1a3 3 0 0 0-3 3v16a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3V4a3 3 0 0 0-3-3z" clip-rule="evenodd"/><path fill="url(#i9e73b4-d)" d="M10.99 17.69a1.5 1.5 0 0 0-.154.31H8a2 2 0 0 1-2-2v-4.209a2 2 0 0 1 .662-1.487l4-3.6a2 2 0 0 1 2.676 0l4 3.6A2 2 0 0 1 18 11.791v2.25l-.04-.01-.01-.02a.6.6 0 0 1-.06-.12c-.07-.19-.18-.36-.33-.52-.14-.14-.31-.25-.49-.33l-.09-.04a1.5 1.5 0 0 0-.94-.01l-.12.05c-.37.15-.66.44-.81.81-.01.02-.05.07-.11.13-.06-.05-.11-.11-.11-.13a1.49 1.49 0 0 0-1.39-.93h-.14c-.57.05-1.05.42-1.26.95-.04.08-.06.13-.06.13a.3.3 0 0 1-.09.03l-.03.01a1.5 1.5 0 0 0-1.13 1.79 1.46 1.46 0 0 0 1.264 1.15l-.004.01q-.012.01-.09.03l-.03.01c-.39.09-.73.32-.94.66Z"/><path fill="url(#i9e73b4-e)" d="M16.347 13.935a.5.5 0 0 0-.31.287c-.071.176-.22.379-.422.536-.2.157-.418.242-.622.242s-.417-.085-.613-.24a1.4 1.4 0 0 1-.417-.537.5.5 0 0 0-.929.007c-.103.265-.218.426-.343.533s-.294.191-.55.25a.5.5 0 1 0 .219.975c.369-.083.7-.224.982-.466q.1-.087.188-.185.107.111.23.207c.325.258.751.456 1.233.456.48 0 .909-.197 1.238-.453a3 3 0 0 0 .238-.213q.087.1.19.188c.28.242.613.383.982.466a.5.5 0 1 0 .22-.976c-.257-.058-.426-.141-.551-.249-.126-.107-.24-.268-.343-.533a.5.5 0 0 0-.278-.282h-.002a.5.5 0 0 0-.34-.013"/><path fill="url(#i9e73b4-f)" d="M13.342 18.522q.1-.087.188-.185.107.111.23.207c.325.258.751.456 1.233.456.48 0 .909-.197 1.238-.453q.126-.1.238-.212.087.1.19.187c.28.242.613.383.982.466a.5.5 0 1 0 .22-.976c-.257-.058-.426-.141-.551-.249-.126-.107-.24-.268-.343-.533a.498.498 0 0 0-.813-.18.5.5 0 0 0-.117.173c-.071.175-.22.378-.422.535-.2.157-.418.242-.622.242s-.417-.085-.613-.24a1.4 1.4 0 0 1-.417-.537.5.5 0 0 0-.929.007c-.103.265-.218.426-.343.533s-.294.191-.55.25a.5.5 0 1 0 .219.975c.369-.083.7-.224.982-.466"/><defs><linearGradient id="i9e73b4-a" x1="8" x2="11.376" y1="1" y2="23.095" gradientUnits="userSpaceOnUse"><stop stop-color="#fff"/><stop offset="1" stop-color="#EBEBEB"/></linearGradient><linearGradient id="i9e73b4-c" x1="8.813" x2="12.402" y1="1" y2="23.026" gradientUnits="userSpaceOnUse"><stop stop-color="#BBB"/><stop offset="1" stop-color="#888"/></linearGradient><linearGradient id="i9e73b4-d" x1="6" x2="18.796" y1="6.191" y2="18.429" gradientUnits="userSpaceOnUse"><stop stop-color="#3477EA"/><stop offset="1" stop-color="#1D53A4"/></linearGradient><linearGradient id="i9e73b4-e" x1="6" x2="18.796" y1="6.191" y2="18.429" gradientUnits="userSpaceOnUse"><stop stop-color="#3477EA"/><stop offset="1" stop-color="#1D53A4"/></linearGradient><linearGradient id="i9e73b4-f" x1="6" x2="18.796" y1="6.191" y2="18.429" gradientUnits="userSpaceOnUse"><stop stop-color="#3477EA"/><stop offset="1" stop-color="#1D53A4"/></linearGradient><radialGradient id="i9e73b4-b" cx="0" cy="0" r="1" gradientTransform="matrix(9.5 17.41665 -13.72809 7.48806 8.75 6.73)" gradientUnits="userSpaceOnUse"><stop offset=".177" stop-color="#fff"/><stop offset="1" stop-color="#B8B8B8"/></radialGradient></defs></symbol>
+  <symbol id="notebook" viewBox="0 0 24 24" fill="currentColor"><path fill="url(#i16a5c6-a)" fill-rule="evenodd" d="M18 1.5H6.5c-1.243 0-3 1.257-3 2.5v17c.5 1 2.265 1.5 3 1.5h11c.828 0 3-1.672 3-2.5V4c0-.828-1.672-2.5-2.5-2.5" clip-rule="evenodd"/><path fill="url(#i16a5c6-b)" fill-opacity=".2" fill-rule="evenodd" d="M18 1.5H6.5c-1.243 0-3 1.257-3 2.5v17c.5 1 2.265 1.5 3 1.5h11c.828 0 3-1.672 3-2.5V4c0-.828-1.672-2.5-2.5-2.5" clip-rule="evenodd"/><path fill="url(#i16a5c6-c)" d="M13.676 5.032a.5.5 0 0 1 .292.644l-3 8a.5.5 0 1 1-.936-.351l3-8a.5.5 0 0 1 .644-.293"/><path fill="url(#i16a5c6-d)" d="M15.146 7.146a.5.5 0 0 1 .707 0l1.93 1.93a.6.6 0 0 1 0 .848l-1.93 1.93a.5.5 0 0 1-.707-.708L16.793 9.5l-1.647-1.646a.5.5 0 0 1 0-.708"/><path fill="url(#i16a5c6-e)" d="M8.105 7.146a.5.5 0 1 1 .707.708L7.167 9.5l1.646 1.646a.5.5 0 0 1-.707.708l-1.929-1.93a.6.6 0 0 1 0-.848l1.93-1.93Z"/><path fill="url(#i16a5c6-f)" fill-rule="evenodd" d="M17.5 23a3.5 3.5 0 0 0 3.5-3.5v-15A3.5 3.5 0 0 0 17.5 1h-11A3.5 3.5 0 0 0 3 4.5v15.625h.003A3 3 0 0 0 6 23zm0-1a2.5 2.5 0 0 0 2.5-2.5v-.05a3.5 3.5 0 0 1-2.5 1.05h-11a.5.5 0 0 1 0-1h11A2.5 2.5 0 0 0 20 17v-.05A3.5 3.5 0 0 1 17.5 18H6a2 2 0 1 0 0 4zM4 17.764A3 3 0 0 1 6 17h11.5a2.5 2.5 0 0 0 2.5-2.5v-10A2.5 2.5 0 0 0 17.5 2h-11A2.5 2.5 0 0 0 4 4.5z" clip-rule="evenodd"/><defs><linearGradient id="i16a5c6-a" x1="8.222" x2="11.477" y1="1.5" y2="22.581" gradientUnits="userSpaceOnUse"><stop stop-color="#fff"/><stop offset="1" stop-color="#EBEBEB"/></linearGradient><linearGradient id="i16a5c6-c" x1="6" x2="14.649" y1="5" y2="16.491" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><linearGradient id="i16a5c6-d" x1="6" x2="14.649" y1="5" y2="16.491" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><linearGradient id="i16a5c6-e" x1="6" x2="14.649" y1="5" y2="16.491" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><linearGradient id="i16a5c6-f" x1="8.813" x2="12.402" y1="1" y2="23.026" gradientUnits="userSpaceOnUse"><stop stop-color="#BBB"/><stop offset="1" stop-color="#888"/></linearGradient><radialGradient id="i16a5c6-b" cx="0" cy="0" r="1" gradientTransform="rotate(61.645 -1.375 10.968)scale(18.8916 14.8045)" gradientUnits="userSpaceOnUse"><stop offset=".177" stop-color="#fff"/><stop offset="1" stop-color="#B8B8B8"/></radialGradient></defs></symbol>
+  <symbol id="agent" viewBox="0 0 24 24" fill="currentColor"><path fill="url(#ia66fb9-i9e942f-a)" d="M2 5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z"/><path fill="url(#ia66fb9-i9e942f-b)" fill-opacity=".2" d="M2 5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z"/><path fill="url(#ia66fb9-i9e942f-c)" fill-rule="evenodd" d="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2M5 2a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3V5a3 3 0 0 0-3-3z" clip-rule="evenodd"/><path fill="url(#ia66fb9-i9e942f-d)" d="M12.5 6.586a1 1 0 0 0-1 0l-1.665.961a1 1 0 0 0-.5.866v1.923a1 1 0 0 0 .5.866l1.665.962a1 1 0 0 0 1 0l1.665-.962a1 1 0 0 0 .5-.866V8.413a1 1 0 0 0-.5-.866l-1.665-.96Z"/><path fill="url(#ia66fb9-i9e942f-e)" fill-rule="evenodd" d="M9.5 11.836a1 1 0 0 0-1 0l-1.665.961a1 1 0 0 0-.5.867v1.922a1 1 0 0 0 .5.866l1.665.961a1 1 0 0 0 1 0l1.665-.96a1 1 0 0 0 .5-.867v-1.922a1 1 0 0 0-.5-.867zm-.5.866 1.665.962v1.922L9 16.547l-1.665-.96v-1.923z" clip-rule="evenodd"/><path fill="url(#ia66fb9-i9e942f-f)" d="M15.5 11.836a1 1 0 0 0-1 0l-1.665.961a1 1 0 0 0-.5.867v1.922a1 1 0 0 0 .5.866l1.665.961a1 1 0 0 0 1 0l1.665-.96a1 1 0 0 0 .5-.867v-1.922a1 1 0 0 0-.5-.867z"/><defs><linearGradient id="ia66fb9-i9e942f-a" x1="7.556" x2="10.085" y1="2" y2="22.239" gradientUnits="userSpaceOnUse"><stop stop-color="#fff"/><stop offset="1" stop-color="#EBEBEB"/></linearGradient><linearGradient id="ia66fb9-i9e942f-c" x1="8.458" x2="11.151" y1="2" y2="22.197" gradientUnits="userSpaceOnUse"><stop stop-color="#BBB"/><stop offset="1" stop-color="#888"/></linearGradient><linearGradient id="ia66fb9-i9e942f-d" x1="6.335" x2="17.428" y1="6.452" y2="17.78" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><linearGradient id="ia66fb9-i9e942f-e" x1="6.335" x2="17.428" y1="6.452" y2="17.78" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><linearGradient id="ia66fb9-i9e942f-f" x1="6.335" x2="17.428" y1="6.452" y2="17.78" gradientUnits="userSpaceOnUse"><stop stop-color="#4BA446"/><stop offset="1" stop-color="#3F7D35"/></linearGradient><radialGradient id="ia66fb9-i9e942f-b" cx="0" cy="0" r="1" gradientTransform="rotate(56.31 -2.54 11.442)scale(19.0293 16.4677)" gradientUnits="userSpaceOnUse"><stop offset=".177" stop-color="#fff"/><stop offset="1" stop-color="#B8B8B8"/></radialGradient></defs></symbol>
+  <symbol id="tbl-bronze" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="#EDD4BC"/><path d="M5.5 4.5H18.5A2.5 2.5 0 0 1 21 7V9.5H3V7A2.5 2.5 0 0 1 5.5 4.5Z" fill="#C48F64"/><g fill="none" stroke="#7A4520" stroke-width="1.5"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9.5H21M3 14.5H21M9 9.5V19.5"/></g></symbol>
+  <symbol id="tbl-silver" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="#E2E6EB"/><path d="M5.5 4.5H18.5A2.5 2.5 0 0 1 21 7V9.5H3V7A2.5 2.5 0 0 1 5.5 4.5Z" fill="#A9B4C0"/><g fill="none" stroke="#4E5B6A" stroke-width="1.5"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9.5H21M3 14.5H21M9 9.5V19.5"/></g></symbol>
+  <symbol id="tbl-gold" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="#F6E4AC"/><path d="M5.5 4.5H18.5A2.5 2.5 0 0 1 21 7V9.5H3V7A2.5 2.5 0 0 1 5.5 4.5Z" fill="#D4A52C"/><g fill="none" stroke="#7A5A0C" stroke-width="1.5"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9.5H21M3 14.5H21M9 9.5V19.5"/></g></symbol>
+  <symbol id="entra" viewBox="0 0 18 18"><path d="m3.802,14.032c.388.242,1.033.511,1.715.511.621,0,1.198-.18,1.676-.487,0,0,.001,0,.002-.001l1.805-1.128v4.073c-.286,0-.574-.078-.824-.234l-4.374-2.734Z" fill="#225086"/><path d="m7.853,1.507L.353,9.967c-.579.654-.428,1.642.323,2.111,0,0,2.776,1.735,3.126,1.954.388.242,1.033.511,1.715.511.621,0,1.198-.18,1.676-.487,0,0,.001,0,.002-.001l1.805-1.128-4.364-2.728,4.365-4.924V1s0,0,0,0c-.424,0-.847.169-1.147.507Z" fill="#6df"/><polygon points="4.636 10.199 4.688 10.231 9 12.927 9.001 12.927 9.001 12.927 9.001 5.276 9 5.275 4.636 10.199" fill="#cbf8ff"/><path d="m17.324,12.078c.751-.469.902-1.457.323-2.111l-4.921-5.551c-.397-.185-.842-.291-1.313-.291-.925,0-1.752.399-2.302,1.026l-.109.123h0s4.364,4.924,4.364,4.924h0s0,0,0,0l-4.365,2.728v4.073c.287,0,.573-.078.823-.234l7.5-4.688Z" fill="#074793"/><path d="m9.001,1v4.275s.109-.123.109-.123c.55-.627,1.377-1.026,2.302-1.026.472,0,.916.107,1.313.291l-2.579-2.909c-.299-.338-.723-.507-1.146-.507Z" fill="#0294e4"/><polygon points="13.365 10.199 13.365 10.199 13.365 10.199 9.001 5.276 9.001 12.926 13.365 10.199" fill="#96bcc2"/></symbol>
+  <symbol id="directlake" viewBox="0 0 24 24" fill="currentColor"><path d="M6.25 3A3.25 3.25 0 0 0 3 6.25v11.5A3.25 3.25 0 0 0 6.25 21h1.264a2.25 2.25 0 0 1 .821-1.5H6.25a1.75 1.75 0 0 1-1.75-1.75V6.25c0-.966.784-1.75 1.75-1.75h11.5c.966 0 1.75.784 1.75 1.75v5.31a2.27 2.27 0 0 1 1.5 1.158V6.25A3.25 3.25 0 0 0 17.75 3z"/><path d="M17.743 14.548c.1-.134.186-.269.257-.396v.002a4 4 0 0 0 .259-.555l.018-.05.002-.008.004-.01a.75.75 0 0 1 1.441.02l.003.008.017.054a3.3 3.3 0 0 0 .504.923c.384.49.996.963 2.002.963a.75.75 0 0 1 0 1.5c-1.574 0-2.587-.777-3.183-1.537l-.02-.027-.048-.062-.056.076c-.473.631-1.238 1.32-2.358 1.503a3.7 3.7 0 0 1-1.191-.003c-1.109-.188-1.868-.873-2.338-1.5L13 15.373l-.068.09c-.596.76-1.609 1.536-3.183 1.536a.75.75 0 0 1 0-1.5c1.006 0 1.618-.473 2.002-.963a3.3 3.3 0 0 0 .504-.923l.015-.047.002-.007.003-.009a.75.75 0 0 1 1.441-.02l.004.011.02.058a3.7 3.7 0 0 0 .259.555v-.002c.071.127.157.262.257.396.337.45.802.84 1.453.93a2.1 2.1 0 0 0 .623-.006c.628-.1 1.08-.484 1.409-.924zM18 19.152a4 4 0 0 1-.257.396h-.002c-.329.44-.781.823-1.409.924a2.1 2.1 0 0 1-.623.006c-.651-.09-1.116-.48-1.453-.93a4 4 0 0 1-.257-.396v.002a3.7 3.7 0 0 1-.259-.555l-.02-.058-.004-.01a.751.751 0 0 0-1.441.02l-.003.008q-.004.017-.017.054a3.3 3.3 0 0 1-.504.923c-.384.49-.996.963-2.002.963a.75.75 0 0 0 0 1.5c1.574 0 2.587-.777 3.183-1.537l.068-.089.056.076c.47.627 1.229 1.312 2.338 1.5a3.7 3.7 0 0 0 1.191.003c1.12-.183 1.885-.872 2.358-1.503l.056-.076.068.09c.596.76 1.609 1.536 3.183 1.536a.75.75 0 0 0 0-1.5c-1.006 0-1.618-.473-2.002-.963a3.3 3.3 0 0 1-.521-.977l-.003-.009a.75.75 0 0 0-1.441-.02l-.004.011-.02.058a4 4 0 0 1-.259.555z"/></symbol>
+  <linearGradient id="polaris-bg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#007D86"/><stop offset=".25" stop-color="#015E69"/><stop offset=".5" stop-color="#004755"/><stop offset=".9" stop-color="#013646"/></linearGradient>
+  <symbol id="polaris-mark" viewBox="0 0 225 225"><rect width="225" height="225" fill="url(#polaris-bg)"/><path transform="translate(37.5 37.5)" fill="#FFFFFF" d="M0.759941 5.24864C-1.67735 2.26969 2.26966 -1.67736 5.24859 0.759936L73.1833 56.3423C74.4097 57.3457 76.1492 57.426 77.4628 56.5396L114.566 31.5048C117.473 29.5435 120.955 33.0263 118.994 35.9331L93.9585 73.0383C93.0727 74.3511 93.1522 76.0892 94.1541 77.3156L149.242 144.753C151.675 147.731 147.732 151.675 144.753 149.241L77.3156 94.154C76.0891 93.1522 74.351 93.0728 73.0383 93.9585L35.933 118.995C33.0264 120.956 29.5435 117.473 31.5048 114.567L56.5396 77.4628C57.4259 76.1493 57.3457 74.4098 56.3422 73.1833L0.759941 5.24864Z"/></symbol>
+</defs>
+
+<rect width="1600" height="900" fill="#FFFFFF"/>
+
+<!-- Header -->
+<text x="48" y="56" font-size="36" font-weight="700">Private S3 + Microsoft Fabric</text>
+<text class="body" x="48" y="88" font-size="20">Complete architecture with a close-up of AI chat through Fabric MCP</text>
+<path class="rule" d="M48 104H1552"/>
+
+<!-- ZONE 1: PRIVATE NETWORK (graphite, self-hosted, includes Governance white card) -->
+<rect class="zone private" x="48" y="124" width="400" height="458" rx="14"/>
+<text class="owner name" x="78" y="152">Private network</text>
+<text class="owner label" x="432" y="152" text-anchor="end">Self-hosted</text>
+
+<!-- Private S3 -->
+<rect class="card" x="80" y="162" width="352" height="112" rx="10"/>
+<use href="#s3" x="92" y="171" width="24" height="24"/>
+<text class="head" x="124" y="190">Private S3</text>
+<rect x="296" y="169" width="124" height="28" rx="7" fill="#F1F4F7" stroke="#CBD5E1"/>
+<text class="label" x="358" y="189" text-anchor="middle">Source CSVs</text>
+<rect x="92" y="204" width="328" height="28" rx="7" fill="#F1F4F7" stroke="#CBD5E1"/>
+<text class="label" x="106" y="224">Iceberg tables</text>
+<text class="body" x="236" y="224">Bronze, Silver, Gold</text>
+<rect x="92" y="238" width="328" height="28" rx="7" fill="#FCF1F4" stroke="#D9ACB9" stroke-dasharray="4 3"/>
+<text class="muted" x="106" y="258">Evidence from every run</text>
+
+<!-- Apache Polaris -->
+<rect class="card" x="80" y="284" width="352" height="44" rx="10"/>
+<use href="#polaris-mark" x="94" y="296" width="20" height="20"/>
+<text class="sub" x="124" y="313">Apache Polaris</text>
+<text class="body" x="420" y="313" text-anchor="end">Iceberg catalog</text>
+
+<!-- Polaris -> Trino fallback dashed read -->
+<path class="r standby" d="M256 328V352"/>
+<text class="read label" x="268" y="346">Read</text>
+
+<!-- Trino fallback -->
+<rect x="80" y="352" width="352" height="44" rx="10" fill="#F8FAFC" stroke="#8FA3B5" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text class="sub muted" x="94" y="381">Trino</text>
+<text class="body" x="152" y="381">Reads S3 via Polaris</text>
+<rect x="334" y="361" width="86" height="26" rx="13" fill="#EEF2F6" stroke="#CBD5E1"/>
+<text class="muted label" x="377" y="380" text-anchor="middle">fallback</text>
+
+<!-- S3 evidence row -> Governance catalog (Run evidence) -->
+<path class="m" d="M80 252H64V456H80"/>
+<text class="red label" x="76" y="425">Run evidence</text>
+
+<!-- Governance catalog (white card at bottom of graphite private-network column) -->
+<rect class="card" x="80" y="440" width="352" height="130" rx="10"/>
+<text class="sub red" x="94" y="463">Governance catalog</text>
+<text class="body" x="418" y="463" text-anchor="end">Metadata only</text>
+<path class="rule" d="M94 473H418"/>
+<use href="#lineage" x="94" y="479" width="22" height="22"/>
+<text class="body" x="124" y="496">Column lineage: source files →<tspan x="124" dy="20">Bronze → Silver → Gold → Power BI</tspan></text>
+<use href="#quality" x="94" y="522" width="22" height="22"/>
+<text class="body" x="124" y="539">Data quality · dbt test results</text>
+<use href="#book" x="94" y="546" width="22" height="22"/>
+<text class="body" x="124" y="563">Business glossary · shared terms</text>
+
+<!-- ZONE 2: MICROSOFT FABRIC (teal) -->
+<rect class="zone fabric" x="640" y="124" width="700" height="458" rx="14"/>
+<text class="teal name" x="658" y="154">Microsoft Fabric</text>
+
+<!-- Own encryption keys: white card inside Fabric zone (zero arrows) -->
+<rect class="pillar" x="658" y="446" width="542" height="108" rx="12"/>
+<use href="#key" x="676" y="458" width="26" height="26"/>
+<text class="head amber" x="712" y="478">Your own encryption keys</text>
+<path class="rule" d="M676 490H1182"/>
+<text class="body" x="676" y="528"><tspan class="label" fill="#16202A">Your Azure Key Vault key</tspan> encrypts all Fabric items and cache</text>
+
+<!-- Build: OneLake Lakehouse -->
+<rect class="card" x="658" y="178" width="248" height="112" rx="10"/>
+<use href="#lakehouse" x="670" y="188" width="26" height="26"/>
+<text class="sub" x="704" y="208">OneLake Lakehouse</text>
+<text class="body" x="672" y="233">Shortcuts to your S3 tables</text>
+<g>
+  <g><title>Bronze</title><use href="#tbl-bronze" x="694" y="245" width="32" height="32"/></g>
+  <g><title>Silver</title><use href="#tbl-silver" x="766" y="245" width="32" height="32"/></g>
+  <g><title>Gold</title><use href="#tbl-gold" x="838" y="245" width="32" height="32"/></g>
+  <path d="M744 256l4 5-4 5M816 256l4 5-4 5" fill="none" stroke="#8FA3B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+
+<!-- Build: Notebooks -->
+<rect class="card" x="658" y="334" width="248" height="84" rx="10"/>
+<use href="#notebook" x="670" y="342" width="26" height="26"/>
+<text class="sub" x="704" y="362">Notebooks</text>
+<text class="label" x="672" y="387">One dbt project</text>
+<text class="body" x="672" y="409">Spark or Polars</text>
+
+<!-- Lakehouse -> Notebooks read -->
+<path class="r" d="M782 290V334"/>
+<text class="read label" x="794" y="318">Read CSVs</text>
+
+<!-- Serve cards -->
+<rect class="card" x="956" y="178" width="244" height="90" rx="10"/>
+<use href="#pbi" x="970" y="188" width="26" height="26"/>
+<text class="sub" x="1004" y="208">Power BI</text>
+<text class="body" x="970" y="234">Semantic model + report</text>
+<use href="#directlake" x="970" y="241" width="22" height="22" style="color:#1B5E9D"/>
+<text class="read label" x="998" y="258">Direct Lake</text>
+
+<rect class="card" x="956" y="293" width="244" height="50" rx="10"/>
+<use href="#nodes" x="970" y="306" width="24" height="24"/>
+<text class="sub" x="1004" y="325">Ontology</text>
+
+<rect class="card" x="956" y="368" width="244" height="50" rx="10"/>
+<use href="#agent" x="970" y="381" width="24" height="24"/>
+<text class="sub" x="1004" y="400">Data agent</text>
+
+<!-- Lakehouse (next to Gold) -> Serve read arrows -->
+<path class="r" d="M906 261H931V223H956"/>
+<path class="r" d="M931 261V318H956"/>
+<path class="r" d="M931 318V393H956"/>
+
+<!-- Fabric MCP strip (inside Fabric) -->
+<rect class="chat" x="1244" y="178" width="78" height="386" rx="10" stroke-width="1.5"/>
+<text class="purple head" x="1283" y="362" text-anchor="middle">Fabric<tspan x="1283" dy="26">MCP</tspan></text>
+
+<!-- MCP <-> Serve arrows (two-way) -->
+<path class="q" d="M1244 223H1200" marker-start="url(#aq)"/>
+<path class="q" d="M1244 318H1200" marker-start="url(#aq)"/>
+<path class="q" d="M1244 393H1200" marker-start="url(#aq)"/>
+
+<!-- CHANNEL ARROWS: Private S3 / Polaris <-> Microsoft Fabric (drawn above zones) -->
+<path class="r" d="M432 192H658"/>
+<text class="read label" x="544" y="132" text-anchor="middle">Read-only shortcuts</text>
+<text class="body" x="544" y="153" text-anchor="middle">via on-premises<tspan x="544" dy="19">data gateway</tspan></text>
+
+<path class="w" d="M658 376H540V306H432"/>
+<path class="w" d="M540 306V218H432"/>
+<circle class="write" cx="540" cy="306" r="3.25"/>
+<text class="write label" x="491" y="244" text-anchor="middle">Write</text>
+<text class="write label" x="496" y="332" text-anchor="middle">Commit</text>
+<text class="write label" x="556" y="404" text-anchor="middle">Managed private<tspan x="556" dy="22">endpoint</tspan></text>
+
+<!-- Power BI metadata -> Governance catalog (scanner reads Fabric metadata) -->
+<path class="m" d="M640 488H432"/>
+<text class="red label" x="544" y="472" text-anchor="middle">Power BI metadata</text>
+
+<!-- ZONE 3: AI CHAT (external, outside Fabric) -->
+<rect class="zone chat" x="1374" y="124" width="170" height="458" rx="14"/>
+<g text-anchor="middle">
+  <circle cx="1459" cy="172" r="24" fill="#FFFFFF" stroke="#DCD3EE" stroke-width="1.5"/>
+  <use href="#spark" x="1446" y="159" width="26" height="26"/>
+  <text class="purple" x="1459" y="224" font-size="21" font-weight="700">Copilot or<tspan x="1459" dy="26">any AI chat</tspan></text>
+  <text class="label" x="1459" y="296" font-size="19">Why replenish<tspan x="1459" dy="24">373 units?</tspan></text>
+  <rect class="card" x="1384" y="352" width="150" height="132" rx="10"/>
+  <use href="#entra" x="1446" y="364" width="26" height="26"/>
+  <text class="label" x="1459" y="410">Microsoft Entra<tspan class="body" font-weight="400" x="1459" dy="24">sign-in</tspan></text>
+  <text class="purple label" x="1459" y="466">Your permissions</text>
+  <text class="body" x="1459" y="534">Via MCP only</text>
+</g>
+
+<!-- Bidirectional AI arrow: Fabric MCP <-> AI chat -->
+<path class="q" d="M1322 370H1374" marker-start="url(#aq)"/>
+
+<!-- Plain purple 2 px zoom frame on the AI chat column + straight vertical connector to the close-up -->
+<rect x="1374" y="124" width="170" height="458" rx="14" fill="none" stroke="#6643AA" stroke-width="2"/>
+<path d="M1459 582V598" fill="none" stroke="#6643AA" stroke-width="2.4"/>
+
+<!-- ====================================================================== -->
+<!-- CLOSE-UP PANEL: AI CHAT VIA FABRIC MCP (1 Find -> 2 Rank -> 3 Pick -> 4 Query) -->
+<!-- ====================================================================== -->
+<rect class="pillar" x="48" y="598" width="1504" height="270" rx="12" stroke="none"/>
+<path d="M48 610A12 12 0 0 1 60 598H1540A12 12 0 0 1 1552 610V642H48Z" fill="#F7F4FC"/>
+<path d="M48 642H1552" stroke="#DCD3EE" stroke-width="1.25"/>
+<rect x="48" y="598" width="1504" height="270" rx="12" fill="none" stroke="#6643AA" stroke-width="2"/>
+<text class="head" x="70" y="627">Close-up: how AI chat queries Fabric through MCP (Model Context Protocol)</text>
+
+<!-- Entra permissions pill in close-up header -->
+<rect x="1193" y="603" width="339" height="34" rx="17" fill="#FFFFFF" stroke="#DCD3EE" stroke-width="1.25"/>
+<use href="#entra" x="1207" y="608" width="24" height="24"/>
+<text class="purple label" x="1239" y="626">Signed-in user's Entra permissions</text>
+
+<!-- STEP 1: FIND -->
+<rect x="70" y="652" width="296" height="200" rx="10" fill="#FAF8FD" stroke="#DCD3EE" stroke-width="1.25"/>
+<circle cx="100" cy="676" r="14" fill="#EFEAF8"/>
+<text class="purple label" x="100" y="682" text-anchor="middle">1</text>
+<text class="sub purple" x="124" y="683">Find via MCP</text>
+<rect class="card" x="86" y="698" width="264" height="140" rx="8"/>
+<use href="#pbi" x="102" y="709" width="24" height="24"/>
+<text class="muted" x="136" y="728">Semantic models</text>
+<path class="rule" d="M102 745H334"/>
+<use href="#nodes" x="102" y="756" width="24" height="24"/>
+<text class="muted" x="136" y="775">Ontologies</text>
+<path class="rule" d="M102 791H334"/>
+<use href="#agent" x="102" y="802" width="24" height="24"/>
+<text class="muted" x="136" y="821">Data agents</text>
+
+<!-- Arrow 1 -> 2 -->
+<path class="q" d="M366 752H396"/>
+
+<!-- STEP 2: RANK -->
+<rect x="396" y="652" width="400" height="200" rx="10" fill="#FAF8FD" stroke="#DCD3EE" stroke-width="1.25"/>
+<circle cx="426" cy="676" r="14" fill="#EFEAF8"/>
+<text class="purple label" x="426" y="682" text-anchor="middle">2</text>
+<text class="sub purple" x="450" y="683">Rank by relevance</text>
+
+<rect x="412" y="698" width="368" height="42" rx="8" fill="#F7F4FC" stroke="#6643AA" stroke-width="1.75"/>
+<use href="#pbi" x="424" y="707" width="24" height="24"/>
+<text class="label" x="456" y="725">1. Inventory semantic model</text>
+<rect x="716" y="715" width="50" height="8" rx="4" fill="#6643AA"/>
+
+<rect class="card" x="412" y="747" width="368" height="42" rx="8"/>
+<use href="#nodes" x="424" y="756" width="24" height="24"/>
+<text class="body" x="456" y="774">2. Inventory ontology</text>
+<rect x="716" y="764" width="32" height="8" rx="4" fill="#94A3B8"/>
+
+<rect class="card" x="412" y="796" width="368" height="42" rx="8"/>
+<use href="#agent" x="424" y="805" width="24" height="24"/>
+<text class="body" x="456" y="823">3. Inventory data agent</text>
+<rect x="716" y="813" width="18" height="8" rx="4" fill="#CBD5E1"/>
+
+<!-- Arrow 2 -> 3 -->
+<path class="q" d="M796 752H826"/>
+
+<!-- STEP 3: PICK -->
+<rect x="826" y="652" width="328" height="200" rx="10" fill="#FAF8FD" stroke="#DCD3EE" stroke-width="1.25"/>
+<circle cx="856" cy="676" r="14" fill="#EFEAF8"/>
+<text class="purple label" x="856" y="682" text-anchor="middle">3</text>
+<text class="sub purple" x="880" y="683">Pick</text>
+
+<rect x="842" y="698" width="296" height="80" rx="8" fill="#F7F4FC" stroke="#6643AA" stroke-width="1.75"/>
+<use href="#pbi" x="856" y="710" width="24" height="24"/>
+<text class="label" x="888" y="729">Inventory semantic model</text>
+<circle cx="868" cy="755" r="10" fill="#6643AA"/>
+<path d="M863.5 755l3.2 3.2 6.3-6.4" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text class="purple label" x="888" y="761">Your pick</text>
+
+<rect x="842" y="788" width="296" height="50" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25" stroke-dasharray="5 4"/>
+<text class="body" x="990" y="819" text-anchor="middle">Not picked: ontology, agent</text>
+
+<!-- Arrow 3 -> 4 -->
+<path class="q" d="M1154 752H1184"/>
+
+<!-- STEP 4: QUERY -->
+<rect x="1184" y="652" width="348" height="200" rx="10" fill="#FAF8FD" stroke="#DCD3EE" stroke-width="1.25"/>
+<circle cx="1214" cy="676" r="14" fill="#EFEAF8"/>
+<text class="purple label" x="1214" y="682" text-anchor="middle">4</text>
+<text class="sub purple" x="1238" y="683">Query</text>
+
+<rect x="1200" y="698" width="112" height="42" rx="8" fill="#FFFFFF" stroke="#6643AA" stroke-width="1.5"/>
+<text class="label" x="1256" y="725" text-anchor="middle">AI chat</text>
+
+<path class="q" d="M1312 719H1366" marker-start="url(#aq)"/>
+
+<rect x="1366" y="698" width="150" height="42" rx="8" fill="#F7F4FC" stroke="#6643AA" stroke-width="1.5"/>
+<text class="purple label" x="1441" y="725" text-anchor="middle">Fabric MCP</text>
+
+<path class="q" d="M1441 740V776" marker-start="url(#aq)"/>
+
+<rect class="card" x="1200" y="776" width="316" height="62" rx="8"/>
+<use href="#pbi" x="1216" y="795" width="24" height="24"/>
+<text class="label" x="1248" y="814">Inventory semantic model</text>
+</svg>

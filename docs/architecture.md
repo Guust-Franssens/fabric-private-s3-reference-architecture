@@ -1,5 +1,59 @@
 # Architecture
 
+## Architecture drawings
+
+Four drawings show the **target architecture**, the design to discuss with a customer. They show more than this lab
+builds:
+
+- **Built in the lab:** private S3 storage (RustFS; MinIO earlier) with the source CSVs, the Iceberg tables and the
+  evidence from every run; Apache Polaris; one dbt project on Spark or Polars; Fabric writes and commits over the
+  managed private endpoint; read-only OneLake shortcuts through the on-premises data gateway; the self-hosted
+  governance catalog with lineage, data quality and a business glossary; and a Power BI Direct Lake semantic model and
+  report, with their lineage in the catalog.
+- **Target only, not built:** Copilot or any AI chat querying Fabric through Fabric MCP, the ontology, the data agent,
+  your own encryption keys (customer-managed keys) and the Trino fallback. Fabric's
+  [customer-managed keys for workspaces](https://learn.microsoft.com/en-us/fabric/security/workspace-customer-managed-keys)
+  cover supported item types only, and Microsoft lists data they do not protect, such as Spark shuffle and cache data.
+
+The drawings do not label the lab's VMs or show its load balancer, TCP forwarder and Private Link Service; the sections
+below describe the lab itself. Each PNG is a 3200 × 1800 render of the editable SVG next to it. The SVG text was laid
+out with Segoe UI, and GitHub shows an SVG with the viewer's fonts, so the Markdown shows the PNGs; after editing an
+SVG, render its PNG again at twice its size.
+
+### Overview
+
+What goes where? Private S3 stores the data, Fabric builds and serves it, and AI chat asks through MCP, with the
+governance catalog and your own keys below. [SVG](architecture.svg)
+
+![Overview: private S3 and Polaris in a self-hosted private network, Fabric building and serving the data, and AI chat asking through Fabric MCP, with the governance catalog and your own encryption keys below](architecture.png)
+
+### Who controls what
+
+Who controls the data, the metadata, the keys and the identities, and which routes connect them to the part Microsoft
+operates? [SVG](images/architecture-ownership.svg)
+
+![Ownership: rows for data, metadata, keys and identities that you control, next to the Fabric services that Microsoft operates and what the AI chat can reach](images/architecture-ownership.png)
+
+### Where an answer comes from
+
+Where does one AI-chat answer, "Why replenish 373 units?", come from? It follows the answer through Fabric MCP, the
+semantic model and the shortcuts back to the private S3 data; the build loop is faded.
+[SVG](images/architecture-answer-trace.svg)
+
+![Answer trace: a question in AI chat, answered through Fabric MCP and the inventory semantic model, traced back through the OneLake shortcuts to the private S3 data](images/architecture-answer-trace.png)
+
+### How AI chat queries Fabric
+
+How does AI chat choose what to query? The overview, with a close-up of Fabric MCP: find, rank, pick and query, with
+the signed-in user's Entra permissions. [SVG](images/architecture-ai-chat.svg)
+
+![AI chat through Fabric MCP: the overview, with a close-up of the find, rank, pick and query steps](images/architecture-ai-chat.png)
+
+For presenting, the close-up alone is also available enlarged: [PNG](images/architecture-ai-chat-slide.png),
+[SVG](images/architecture-ai-chat-slide.svg).
+
+Apache Polaris and the Polaris logo are trademarks of the Apache Software Foundation.
+
 ## Rehearsed v1 baseline
 
 The tagged `v1.0.0` rehearsal used two Azure VMs: a Windows VM for the on-premises data gateway and TCP forwarder,
@@ -7,8 +61,7 @@ and a Linux VM running MinIO. The notebook wrote Delta tables to MinIO through a
 Azure Private Link Service and an internal load balancer. The lab was manually configured and recovered. This
 demonstrates a private S3 path in Azure, not writeback to a physical on-premises server.
 
-The editable [logo-based SVG](architecture.svg), also available as a [high-resolution PNG](architecture.png)
-and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.4 design**:
+The v2 lab consists of:
 
 - **VM 1:** Windows on-premises data gateway plus a separate TCP forwarder.
 - **VM 2:** RustFS for Iceberg data, Polaris for the REST Catalog, and PostgreSQL on a private service network.
@@ -16,11 +69,9 @@ and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.4 
 - **Azure networking:** a Standard Load Balancer and Private Link Service. A new lab with `polaris_fqdn` uses the
   same private frontend and Windows forwarder for S3 on `9000` and Polaris on `8181`.
 - **VM 3 (v2.4):** a self-hosted governance catalog for lineage, data quality and a business glossary (OpenMetadata
-  in this lab), shown with the supporting data governance pillar below the diagram; see
-  [V2.4](#v24-self-hosted-data-governance).
+  in this lab); see [V2.4](#v24-self-hosted-data-governance).
 - **Power BI (v2.6):** a Direct Lake semantic model and a one-page report over the Gold tables, in the same Fabric
-  workspace, with their lineage ingested into the catalog. The diagram does not show them yet; see
-  [V2.6](#v26-lineage-to-power-bi).
+  workspace, with their lineage ingested into the catalog; see [V2.6](#v26-lineage-to-power-bi).
 
 V2.3 keeps these paths and adds a second notebook; see [one dbt project, two engines](#v23-one-dbt-project-two-engines).
 V2.4 adds the governance pillar without changing any of them.
@@ -159,12 +210,12 @@ artifact, lineage file or receipt that contains the credential or a bearer token
 ## V2.4: self-hosted data governance
 
 V2.4 adds data governance as a supporting pillar: lineage, data quality and a business glossary, with the metadata
-self-hosted next to the data so it stays under your control. In the diagram the catalog is **VM 3** in the self-hosted
-infrastructure. It reads Polaris with a read-only principal and ingests the run evidence (dbt artifacts) that each
-notebook run publishes, and the pillar below the diagram lists the four capabilities. It is data governance, not an AI
-context layer and not a Microsoft Purview replacement, and it changes neither the data paths nor the notebooks. This lab
-runs [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with these capabilities fits the same
-place.
+self-hosted next to the data so it stays under your control. The [drawings](#architecture-drawings) show the catalog
+inside your private network; in the lab it is **VM 3** in the self-hosted infrastructure. It reads Polaris with a
+read-only principal and ingests the run evidence (dbt artifacts) that each notebook run publishes. It is data
+governance, not an AI context layer and not a Microsoft Purview replacement, and it changes neither the data paths nor
+the notebooks. This lab runs [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with these
+capabilities fits the same place.
 
 - **VM 3.** `inventory-om` (Ubuntu 24.04, no public address) in the lab's virtual network runs OpenMetadata 2.1.2,
   MySQL, Elasticsearch and an ingestion container with Docker, every image pinned by digest. Only the web UI is
@@ -330,7 +381,8 @@ rules and load-balancer health probes must all be checked in the actual deployme
 
 ## From the Azure lab to on-premises infrastructure
 
-The diagram groups services by who runs them. In the lab, two Azure VMs stand in for customer-managed servers.
+The [ownership drawing](#who-controls-what) groups services by who runs them. In the lab, three Azure VMs stand in for
+customer-managed servers.
 An organization can host the data gateway, S3-compatible storage, Polaris, PostgreSQL and the governance catalog on
 premises. In this
 pattern, Private Link Service, the internal load balancer and its TCP forwarder stay in Azure. The forwarder

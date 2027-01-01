@@ -6,9 +6,15 @@ Apache Polaris. OneLake reads the same files through a separate gateway connecti
 
 <p align="center">
   <a href="docs/architecture.png">
-    <img src="docs/architecture.svg" alt="A Fabric notebook runs one dbt project on Spark or Polars, writes Iceberg files to RustFS and commits metadata through Polaris. It also stores each run's evidence on the private S3 storage. OneLake reads the files independently. A third self-hosted VM runs a governance catalog for lineage, data quality and a business glossary, keeping the metadata on your own infrastructure." width="100%">
+    <img src="docs/architecture.png" alt="Target architecture in three steps. Store: private S3 in a self-hosted private network holds the source CSVs, the Iceberg tables and the evidence from every run, with Apache Polaris as the Iceberg catalog and Trino as a fallback. Build and serve: Microsoft Fabric reads the data through read-only OneLake shortcuts, a notebook runs one dbt project on Spark or Polars and writes and commits through a managed private endpoint, and Power BI, an ontology and a data agent serve the results. Ask: Copilot or any AI chat reaches the data only through Fabric MCP, with the user's Entra permissions. Below, a self-hosted governance catalog holds lineage, data quality and a business glossary, next to a panel for your own encryption keys." width="100%">
   </a>
 </p>
+
+The drawing shows the target architecture. The lab builds the private storage, Polaris, the dbt notebooks, the
+shortcuts, the governance catalog and the Power BI semantic model and report; AI chat through Fabric MCP, the ontology,
+the data agent, customer-managed keys and the Trino fallback are not built. The
+[architecture notes](docs/architecture.md#architecture-drawings) have three more drawings. Apache Polaris and the
+Polaris logo are trademarks of the Apache Software Foundation.
 
 > **v2.2 known limitations:** The existing Fabric notebook wrote all five tables to
 > [RustFS 1.1.0](https://github.com/rustfs/rustfs/releases/tag/1.1.0) without changing the connection or
@@ -42,10 +48,11 @@ Each notebook carries the project as an embedded zip, so a run needs no upload s
 ## Data governance (v2.4)
 
 V2.4 adds data governance as a supporting pillar: **lineage**, **data quality** and a **business glossary**, with the
-metadata self-hosted next to RustFS and Polaris so it stays under your control. Fabric still does the compute. In the
-diagram the catalog is VM 3 in the self-hosted infrastructure. It is not an AI context layer and not a replacement for
-Microsoft Purview. It answers questions such as "Why are we proposing 373 replenishment units?" from the catalog
-alone: the meaning of the number, the rule behind it, where the data comes from and which checks passed.
+metadata self-hosted next to RustFS and Polaris so it stays under your control. Fabric still does the compute. The
+catalog runs inside the private network, next to the storage; in the lab that is a third VM. It is not an AI context
+layer and not a replacement for Microsoft Purview. It answers questions such as "Why are we proposing 373 replenishment
+units?" from the catalog alone: the meaning of the number, the rule behind it, where the data comes from and which
+checks passed.
 
 This lab implements the pillar with [OpenMetadata](https://open-metadata.org/) 2.1.2; any self-hosted catalog with
 these capabilities fits the same place. OpenMetadata has no connector that discovers Iceberg tables in Polaris, so a
@@ -113,9 +120,9 @@ managed private endpoint; the two-VM v2 lab then used that route end to end. The
 `--polaris-route-verified`, in addition to its `--confirm --exclusive-lab` cost and ownership gates.
 
 The v1 Delta writer and its acceptance evidence remain in the `v1.0.0` tag. The original v2 design and MinIO
-acceptance record remain in the [`v2.0.0` development spec](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.0.0/docs/polaris-v2-development-spec.md). The diagram above is editable in
-[SVG](docs/architecture.svg), with a [high-resolution PNG](docs/architecture.png) and an
-[Excalidraw schematic](docs/architecture.excalidraw); [architecture notes](docs/architecture.md) distinguish
+acceptance record remain in the [`v2.0.0` development spec](https://github.com/Guust-Franssens/fabric-private-s3-reference-architecture/blob/v2.0.0/docs/polaris-v2-development-spec.md). The drawing above is a
+[high-resolution PNG](docs/architecture.png) of the editable [SVG](docs/architecture.svg);
+[architecture notes](docs/architecture.md) add three more drawings and distinguish
 the v1 baseline from the v2 catalog path.
 
 ## What to show
@@ -189,8 +196,9 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
 - Each notebook re-reads its five committed tables with a separate PyIceberg client through Polaris, using vended
   credentials, rather than through its own engine. OneLake conversion is asynchronous, and a successful
   conversion log alone does not establish that the current Delta files are readable.
-- Customer-managed keys are not implemented as part of this demo. The Power BI report is a one-page proof of the
-  lineage, not a reporting product.
+- The architecture drawings show the target design. Customer-managed keys, AI chat through Fabric MCP, the ontology,
+  the data agent and a Trino fallback are not implemented as part of this demo. The Power BI report is a one-page proof
+  of the lineage, not a reporting product.
 - The OpenMetadata catalog (v2.4) documents the data and does not enforce access to it. It does not audit Fabric's
   own metadata or logging, and the Iceberg tables are registered by a script, not discovered automatically. See
   [data governance](docs/governance.md#boundaries).
