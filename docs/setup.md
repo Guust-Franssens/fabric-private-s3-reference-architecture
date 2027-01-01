@@ -587,6 +587,49 @@ Credentials that were already issued stay valid for the duration they were issue
 minutes; RustFS accepts up to 12 hours from anyone holding a valid token), and a token that was already issued works
 for up to about an hour, so removing the app does not stop a run that is in flight at once.
 
+### v2.5 lab results
+
+Observed on the two-VM lab with the pinned RustFS 1.1.0. The per-step change log with its rollbacks is kept locally in
+`.cache\v25-evidence\changes.log` (and the setup script's own in `.cache\v25-run-evidence\changes.log`); neither is
+committed.
+
+- **Apply.** `setup_run_evidence apply --confirm` succeeded on its first run: the app, service principal and role
+  assignment, the two Key Vault secrets, the two RustFS policies and the new start script, with one RustFS restart.
+  `status` then reported the OpenID provider live.
+- **After a cold reboot.** Both VMs were deallocated by another principal about 3.5 hours after they had been
+  started (the lab resource group has no DevTest auto-shutdown schedule), and started again. `status` reported the
+  provider live, so the boot-time discovery worked from a cold start. That is one observation; it does not show that
+  RustFS retries a failed discovery.
+- **From a Fabric notebook.** A temporary Python notebook read `run-evidence-writer` from Key Vault and got a v2 token
+  (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`, `aud` the app's client ID, `ver` 2.0, `roles`
+  `["inventory-lab-run-evidence"]`). RustFS's STS over the private route returned credentials that lived 900 seconds.
+  With them a PUT to the run's own prefix returned 200, the same key again 412, and a PUT to a sibling run prefix,
+  `iceberg/` or `staging/` returned 403. GET, list and delete returned 403, and a token with a tampered signature
+  was refused with "invalid signature". The temporary notebook and its scratch files were deleted.
+- **Both real notebooks.** The v2.5 Polars and Spark notebooks ran to completion (the Spark run took about nine minutes).
+  Each stored `dbt/manifest.json`, `dbt/run_results.json`, `dbt/catalog.json`, `openlineage/events.json` and
+  `receipt.json`. Read as root on the storage VM, each receipt listed exactly the stored objects, every size and
+  SHA-256 matched, and `status` was `succeeded`. `platform_job_id` was `null` because these jobs were started with
+  `fab job run`, which supplied none. No receipt holds a token, secret or credential value; the Spark receipt only
+  contains the Spark setting name `token-refresh-enabled` and the check `token_in_session_conf: false`.
+- **Governance read.** On the storage VM, `governance.evidence.fetch` ran as the real `inventory-reader` (its secret read
+  from Key Vault by the VM's identity, in memory only). For both engines it selected the latest ingestible run and,
+  separately, a run by its explicit ID, and downloaded its three dbt files, each verified against the receipt. A PUT and
+  a DELETE by the reader into `run-evidence/` were both refused with 403.
+
+**Not verified in the lab.** The OpenMetadata VM of the v2.4 lab no longer existed, so the catalog ingestion and its
+seal/unseal exchange were not re-run against the S3-fetched files. `teardown` (including the permanent delete of the
+Entra app through Microsoft Graph) was not run on the lab, and a corrupt receipt was only tested offline. Whether
+RustFS retries a failed OpenID discovery is still unknown. The listing that finds the latest run grows with the number
+of runs under an engine; nothing here bounds it.
+
+**Adding a key to the storage VM.** The acceptance run needed a temporary SSH key for the vault tunnel, and the
+`az vm user update` command that adds one (VMAccessForLinux 1.5.25) did more than append the key: it also added the line
+`ChallengeResponseAuthentication no` to `/etc/ssh/sshd_config`, left that file with mode 600, and restarted `ssh`. If you
+do this on a lab, remove that line and the extension afterwards. The run reverted it by deleting the extension, the key
+and exactly that one line, and confirmed the `sshd_config` hash, the drop-in hashes, the single original authorized key
+and the extension list (`MDE.Linux` only) against the values recorded beforehand.
+
 ## Reset Polaris v2 for another take
 
 **Stop all notebook jobs, interactive Spark sessions and other writers first.** Run the helper from the storage VM so

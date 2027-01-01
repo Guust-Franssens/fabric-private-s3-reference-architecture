@@ -243,7 +243,8 @@ Polaris would reuse the credentials Polaris vends and make the evidence queryabl
 reads JSON files, and the evidence would share Polaris's failure domain.
 
 **What this does and does not protect.** These points come from running the pinned RustFS 1.1.0 with a real Entra v2
-token in a local container, and are repeated here so nobody relies on more than the design gives:
+token in a local container, and the write path and its denials were confirmed again from Fabric notebooks in the lab
+(see the [lab results](setup.md#v25-lab-results)). They are repeated here so nobody relies on more than the design gives:
 
 - The notebook holds an Entra client secret, in Key Vault like the Polaris one. Whoever has it can obtain put-only
   credentials; they cannot read, list or delete objects or touch `iceberg/` and `staging/`.
