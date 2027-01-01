@@ -165,9 +165,33 @@ def test_the_workflow_reads_only_our_workspace_with_the_scanner_api_and_measures
     assert source["serviceConnection"]["config"]["useAdminApis"] is True
     pipeline = source["sourceConfig"]["config"]
     assert pipeline["includeDataModels"] and pipeline["includeMetrics"]
-    assert pipeline["dbServicePrefixes"] == ["inventory_lakehouse"]
+    assert pipeline["lineageInformation"] == {"dbServicePrefixes": ["inventory_lakehouse"]}
     assert pipeline["projectFilterPattern"] == {"includes": ["^Inventory-Replenishment Lab$"]}
     assert config["workflowConfig"]["openMetadataServerConfig"]["securityConfig"] == {"jwtToken": "jwt"}
+
+
+# Field names of the OpenMetadata 2.1.2 schemas, which reject unknown keys (extra="forbid"):
+# metadataIngestion/dashboardServiceMetadataPipeline and entity/services/connections/dashboard/powerBIConnection.
+PIPELINE_FIELDS_2_1_2 = {
+    "type", "lineageInformation", "dashboardFilterPattern", "chartFilterPattern", "dataModelFilterPattern",
+    "projectFilterPattern", "queryParserConfig", "includeOwners", "markDeletedDashboards", "markDeletedDataModels",
+    "markDeletedCharts", "includeTags", "includeDataModels", "includeMetrics", "includeCustomProperties",
+    "includeDraftDashboard", "includeUsage", "overrideMetadata", "overrideLineage",
+}  # fmt: skip
+CONNECTION_FIELDS_2_1_2 = {
+    "type", "clientId", "clientSecret", "tenantId", "apiURL", "authorityURI", "hostPort", "scope",
+    "pagination_entity_per_page", "useAdminApis", "displayTableNameFromSource", "pbitFilesSource",
+    "dashboardFilterPattern", "chartFilterPattern", "dataModelFilterPattern", "projectFilterPattern",
+    "supportsMetadataExtraction",
+}  # fmt: skip
+
+
+def test_the_workflow_uses_only_keys_the_2_1_2_schemas_accept():
+    """2.1.2 rejects unknown keys; a misplaced dbServicePrefixes once failed the first lab run after tests passed."""
+    source = powerbi_ingest.workflow_config(SETTINGS, "jwt")["source"]
+    assert set(source["sourceConfig"]["config"]) <= PIPELINE_FIELDS_2_1_2
+    assert set(source["serviceConnection"]["config"]) <= CONNECTION_FIELDS_2_1_2
+    assert set(source["sourceConfig"]["config"]["lineageInformation"]) == {"dbServicePrefixes"}
 
 
 @pytest.mark.parametrize("name", ["Lab (1)", "it's", "a.b", "", "x*"])

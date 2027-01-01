@@ -104,7 +104,7 @@ def workflow_config(settings: dict[str, str], token: str, url: str = OM_URL) -> 
             "sourceConfig": {
                 "config": {
                     "type": "DashboardMetadata",
-                    "dbServicePrefixes": [settings["db_service_prefix"]],
+                    "lineageInformation": {"dbServicePrefixes": [settings["db_service_prefix"]]},
                     "includeDataModels": True,
                     "includeMetrics": True,
                     "includeOwners": False,

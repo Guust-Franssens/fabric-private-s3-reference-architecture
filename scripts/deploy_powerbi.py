@@ -38,6 +38,9 @@ SMOKE_DAX = (
 REFRESH_TERMINAL = {"Completed", "Failed", "Disabled", "Cancelled"}
 STATE_REPLACE_ATTEMPTS = 8
 STATE_REPLACE_PAUSE_SECONDS = 0.05
+FAB_AUTH_ATTEMPTS = 5
+FAB_AUTH_PAUSE_SECONDS = 3
+FAB_LOCAL_AUTH_MESSAGE = "Azure CLI is not installed or not logged in"
 
 
 class Collision(RuntimeError):
@@ -184,14 +187,7 @@ class FabricCli:
                 ) as stream:
                     temporary = Path(stream.name)
                     json.dump(payload, stream, ensure_ascii=False)
-            result = subprocess.run(
-                self.command(endpoint, method, audience, temporary),
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env={**os.environ, "PYTHONUTF8": "1"},
-            )
+            result = self._run_fab(self.command(endpoint, method, audience, temporary))
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -199,6 +195,30 @@ class FabricCli:
             detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
             raise RuntimeError(f"fab api {method.upper()} {endpoint} failed: {detail}")
         return fabric_api._parse_response(result.stdout)  # pylint: disable=protected-access
+
+    @staticmethod
+    def _run_fab(command: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run fab, retrying only its own intermittent local token failure.
+
+        fab intermittently reports ``AuthenticationFailed`` when its Azure CLI token step fails, for example on 2 of 12
+        identical probes. That error is produced before any request is sent; a service-side rejection arrives as an HTTP
+        status instead, so a retry cannot duplicate a create.
+        """
+        for attempt in range(FAB_AUTH_ATTEMPTS):
+            result = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
+            output = f"{result.stdout}\n{result.stderr}"
+            local_auth_failure = "AuthenticationFailed" in output and FAB_LOCAL_AUTH_MESSAGE in output
+            if not result.returncode or not local_auth_failure or attempt == FAB_AUTH_ATTEMPTS - 1:
+                return result
+            time.sleep(FAB_AUTH_PAUSE_SECONDS * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def get(self, endpoint: str) -> Any:
         """GET with a bounded retry on throttling; a 404 raises NotFound."""

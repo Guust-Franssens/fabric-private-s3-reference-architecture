@@ -2,6 +2,7 @@
 
 import base64
 import json
+import subprocess
 import uuid
 
 import pytest
@@ -276,6 +277,66 @@ def test_create_does_not_retry_a_rejected_post():
     with pytest.raises(RuntimeError, match="bad"):
         cli.create("workspaces/w/reports", {})
     assert len(cli.calls) == 1
+
+
+def fab_result(returncode, stdout="", stderr=""):
+    """What subprocess.run returns for one fab invocation."""
+    return subprocess.CompletedProcess(["fab"], returncode, stdout, stderr)
+
+
+LOCAL_AUTH_FAILURE = json.dumps(
+    {
+        "status": "Failure",
+        "result": {
+            "error_code": "AuthenticationFailed",
+            "message": "Azure CLI is not installed or not logged in. Run 'az login' to authenticate, then retry",
+        },
+    }
+)
+
+
+def test_fab_retries_only_its_own_local_token_failure(monkeypatch):
+    """fab fails intermittently before sending anything; that is retried, a service rejection is not."""
+    monkeypatch.setattr(deploy_powerbi.time, "sleep", lambda _seconds: None)
+    runs = []
+
+    def scripted(results):
+        def run(command, **_kwargs):
+            runs.append(command)
+            return results.pop(0)
+
+        return run
+
+    ok = json.dumps(
+        {"status": "Success", "result": {"data": [{"status_code": 200, "headers": {}, "text": {"value": 1}}]}}
+    )
+    monkeypatch.setattr(
+        deploy_powerbi.subprocess, "run", scripted([fab_result(1, LOCAL_AUTH_FAILURE), fab_result(0, ok)])
+    )
+    assert deploy_powerbi.FabricCli().call("get", "workspaces/w").status == 200
+    assert len(runs) == 2
+
+    runs.clear()
+    rejected = json.dumps({"status": "Failure", "result": {"error_code": "Forbidden", "message": "no access"}})
+    monkeypatch.setattr(deploy_powerbi.subprocess, "run", scripted([fab_result(1, rejected), fab_result(0, ok)]))
+    with pytest.raises(RuntimeError, match="no access"):
+        deploy_powerbi.FabricCli().call("post", "workspaces/w/reports")
+    assert len(runs) == 1
+
+
+def test_fab_local_token_failure_gives_up_after_a_bounded_number_of_tries(monkeypatch):
+    """A persistent login problem surfaces as an error instead of looping."""
+    monkeypatch.setattr(deploy_powerbi.time, "sleep", lambda _seconds: None)
+    runs = []
+
+    def run(command, **_kwargs):
+        runs.append(command)
+        return fab_result(1, LOCAL_AUTH_FAILURE)
+
+    monkeypatch.setattr(deploy_powerbi.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="not logged in"):
+        deploy_powerbi.FabricCli().call("get", "workspaces/w")
+    assert len(runs) == deploy_powerbi.FAB_AUTH_ATTEMPTS
 
 
 def test_get_maps_404_and_list_refuses_a_second_page():
