@@ -8,7 +8,8 @@ verified facts but not tested) or **[unverified]** (plausible, nobody checked).
 
 ## What the on-premises variant would be
 
-The on-premises stack in this repository reads the same Gold tables through Trino (see `docs/architecture.md`).
+On premises, the same Gold tables would be read through Trino: an optional fallback that reads the Iceberg tables
+through Polaris and is not built in this repository (see `docs/governance.md`).
 Power BI Report Server is the on-premises counterpart of the Power BI service for `.pbix` reports.
 
 | Question | Answer |

@@ -13,20 +13,6 @@ builds:
 - **Target only, not built:** Copilot or any AI chat querying Fabric through Fabric MCP, the ontology, the data agent,
   your own encryption keys (customer-managed keys) and the Trino fallback.
 
-Two parts of the target also simplify what Fabric offers today:
-
-- **One MCP step across three item types.** The
-  [Fabric IQ MCP server](https://learn.microsoft.com/en-us/fabric/iq/connectors/fabric-iq-mcp) finds and queries
-  Power BI reports and semantic models only. Ontologies and published data agents each have their own MCP server, so
-  no single server finds, ranks and picks across all three as the drawings show.
-- **"Encrypts all Fabric items and cache."**
-  [Customer-managed keys for workspaces](https://learn.microsoft.com/en-us/fabric/security/workspace-customer-managed-keys)
-  cover a listed set of item types; semantic models, reports, ontologies and data agents are not on it, and a workspace
-  that holds unlisted items cannot turn the keys on. Power BI has a separate
-  [bring-your-own-key option](https://learn.microsoft.com/en-us/fabric/enterprise/powerbi/service-encryption-byok) for
-  data imported into semantic models. Microsoft also lists data the workspace keys do not protect, such as Spark
-  shuffle and cache data.
-
 The drawings do not label the lab's VMs or show its load balancer, TCP forwarder and Private Link Service; the sections
 below describe the lab itself. Each PNG is a 3200 × 1800 render of the editable SVG next to it. The SVG text was laid
 out with Segoe UI, and GitHub shows an SVG with the viewer's fonts, so the Markdown shows the PNGs; after editing an

@@ -197,9 +197,8 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
   credentials, rather than through its own engine. OneLake conversion is asynchronous, and a successful
   conversion log alone does not establish that the current Delta files are readable.
 - The architecture drawings show the target design. Customer-managed keys, AI chat through Fabric MCP, the ontology,
-  the data agent and a Trino fallback are not implemented as part of this demo, and the
-  [architecture notes](docs/architecture.md#architecture-drawings) list where the design simplifies what Fabric offers
-  today. The Power BI report is a one-page proof of the lineage, not a reporting product.
+  the data agent and a Trino fallback are not implemented as part of this demo. The Power BI report is a one-page proof
+  of the lineage, not a reporting product.
 - The OpenMetadata catalog (v2.4) documents the data and does not enforce access to it. It does not audit Fabric's
   own metadata or logging, and the Iceberg tables are registered by a script, not discovered automatically. See
   [data governance](docs/governance.md#boundaries).
