@@ -13,9 +13,10 @@ Together they answer questions such as *"Why are we proposing 373 replenishment 
 code. In this lab the catalog is [OpenMetadata](https://open-metadata.org/) 2.1.2; any catalog that provides these
 capabilities and can be self-hosted fits the same place in the architecture.
 
-In the [architecture diagram](architecture.png), the catalog is **VM 3** in the self-hosted infrastructure, next to the
-storage and Polaris VM. It reads Polaris with a read-only principal and ingests the run evidence (the dbt artifacts)
-that every notebook run publishes. The pillar below the diagram lists the four capabilities.
+The [architecture drawings](architecture.md#architecture-drawings), which show the target architecture, place the
+catalog inside your private network, next to the storage and Polaris; in the lab it is **VM 3** in the self-hosted
+infrastructure. It reads Polaris with a read-only principal and ingests the run evidence (the dbt artifacts) that every
+notebook run publishes.
 
 The positioning, in short:
 
