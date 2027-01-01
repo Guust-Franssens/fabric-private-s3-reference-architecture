@@ -72,6 +72,21 @@ and what it does not (the 15-minute cap and write-once are client-side) are in t
 [architecture notes](docs/architecture.md#v25-run-evidence-on-private-s3); the steps are in
 [setup](docs/setup.md#v25-run-evidence-on-s3).
 
+## Lineage to Power BI (v2.6)
+
+V2.6 extends the lineage from the Gold tables to a Power BI **semantic model in Direct Lake mode** and a one-page
+report, both in the Power BI service, and shows them in the same catalog. The demo moment: pick a measure in the report
+(for example `Suggested Units`) and follow it in OpenMetadata, column by column, back to the source CSV column.
+
+![The Suggested Units measure traced back to the raw CSV columns](docs/images/powerbi-column-trace.png)
+
+Direct Lake reads the Gold tables through the same gateway-backed Iceberg shortcuts, with no gateway of its own. Three
+of the six measures trace all the way to the raw columns; the others stop earlier because of what they compute (a
+`count(*)`, a `COUNTROWS`, a ratio of two measures), and the report itself is one object-level hop.
+[Lineage to Power BI](docs/powerbi-lineage.md) has the lab result measure by measure, the setup and rollback, and the
+design decisions. The on-premises variant (Power BI Report Server) is research only: see
+[Power BI Report Server](docs/powerbi-report-server.md).
+
 ## Version boundary and data paths
 
 The tags preserve `v1.0.0` (Delta), `v2.0.0` (Iceberg and Polaris) and `v2.1.0` (stable reader with a Key Vault
@@ -174,7 +189,8 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
 - Each notebook re-reads its five committed tables with a separate PyIceberg client through Polaris, using vended
   credentials, rather than through its own engine. OneLake conversion is asynchronous, and a successful
   conversion log alone does not establish that the current Delta files are readable.
-- Customer-managed keys and a Power BI report are not implemented as part of this demo.
+- Customer-managed keys are not implemented as part of this demo. The Power BI report is a one-page proof of the
+  lineage, not a reporting product.
 - The OpenMetadata catalog (v2.4) documents the data and does not enforce access to it. It does not audit Fabric's
   own metadata or logging, and the Iceberg tables are registered by a script, not discovered automatically. See
   [data governance](docs/governance.md#boundaries).

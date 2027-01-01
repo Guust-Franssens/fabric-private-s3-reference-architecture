@@ -18,6 +18,9 @@ and a simpler [Excalidraw schematic](architecture.excalidraw), shows the **v2.4 
 - **VM 3 (v2.4):** a self-hosted governance catalog for lineage, data quality and a business glossary (OpenMetadata
   in this lab), shown with the supporting data governance pillar below the diagram; see
   [V2.4](#v24-self-hosted-data-governance).
+- **Power BI (v2.6):** a Direct Lake semantic model and a one-page report over the Gold tables, in the same Fabric
+  workspace, with their lineage ingested into the catalog. The diagram does not show them yet; see
+  [V2.6](#v26-lineage-to-power-bi).
 
 V2.3 keeps these paths and adds a second notebook; see [one dbt project, two engines](#v23-one-dbt-project-two-engines).
 V2.4 adds the governance pillar without changing any of them.
@@ -272,6 +275,42 @@ error is raised unchanged.
 receipt, downloads its files, checks every size and hash against the receipt and only then hands the folder to the
 existing dbt ingestion. A run without a receipt, a mismatch or a receipt that describes another run is refused. The
 v2.4 folder-based path still works with `--artifacts-root`. See the [governance guide](governance.md#run-it).
+
+## V2.6: lineage to Power BI
+
+V2.6 extends the lineage past the Gold tables, to a Power BI **semantic model in Direct Lake mode** and a report, both in
+the Power BI service, and shows them in the same catalog. Nothing about the write path changes. In the lab, Direct Lake
+reads the Spark Gold tables through the Lakehouse's Iceberg shortcuts, so the model sits on the same gateway-backed
+read route as the SQL analytics endpoint; it needs no gateway of its own.
+
+```mermaid
+flowchart LR
+    subgraph Fabric["Microsoft Fabric workspace"]
+        LH["Lakehouse:<br/>Gold table shortcuts"]
+        SM["Direct Lake semantic model<br/>inventory_sm_replenishment"]
+        RP["Report<br/>inventory_rpt_replenishment"]
+    end
+    subgraph OM["VM 3: governance catalog (OpenMetadata)"]
+        PB["Power BI ingestion"]
+        CAT["lineage: raw file column to measure"]
+    end
+    LH -- "Direct Lake (OneLake)" --> SM --> RP
+    PB -- "read-only admin scanner API<br/>(outbound HTTPS, app identity)" --> SM
+    PB --> CAT
+```
+
+- **What is ingested.** The connector reads the workspace through the Power BI admin scanner API and creates the model
+  (as a data model), its measures (as metrics) and the report (as a dashboard), with table and column edges from the
+  Gold tables already in the catalog.
+- **Identity.** A dedicated Entra app with no Power BI API permission, in a dedicated security group that is added to
+  the three read-only admin API tenant settings only. Its short-lived secret lives in a root-only file on VM 3.
+- **Network.** VM 3 needs outbound HTTPS to Microsoft Entra and the Power BI API (in the lab, through the NAT gateway).
+  It reads metadata only; it never queries the model or the tables.
+- **Separate workspaces later.** The deploy config takes independent source (lakehouse) and target (model and report)
+  workspaces, so the model and report can move to another workspace without changing the lakehouse.
+- **Limits.** The report hop is object level; measures that read no column or only other measures stop at the model.
+  See [Lineage to Power BI](powerbi-lineage.md) for the lab result measure by measure, and
+  [Power BI Report Server](powerbi-report-server.md) for the on-premises variant, which is research only.
 
 ## V1 Delta read and write paths
 

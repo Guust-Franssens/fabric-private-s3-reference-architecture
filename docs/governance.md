@@ -87,7 +87,7 @@ After the tasks below ran, `governance check` reports (it exits with an error wh
 |---|---|
 | 10 Iceberg tables (five per engine) with their columns | `register`, from Polaris |
 | The two raw CSV files, shared by both engines, as containers | `register` |
-| Raw → Bronze → Silver → Gold lineage for both engines | `register` (raw → Bronze) and `dbt` (the rest) |
+| Raw → Bronze → Silver → Gold lineage for both engines | `register` (raw → Bronze) and `dbt` (the rest). Table level for both engines; column level was followed for the Spark chain in v2.6 |
 | 16 data quality test cases (eight per engine) with results | `dbt`, from `run_results.json` |
 | Team `inventory-planning`, domain `Inventory` | `glossary` |
 | Glossary `InventoryGlossary`: 10 terms linked to their columns and tables | `glossary` |
@@ -96,6 +96,25 @@ The dbt project carries no descriptions, so the governance layer owns the descri
 and their payload did not change. The glossary definitions mirror the dbt SQL; a test fails if they drift.
 
 ![Lineage of the Spark engine, from the raw files to Gold](images/governance-lineage.png)
+
+### Lineage continues to Power BI (v2.6)
+
+Since v2.6 the lineage does not stop at Gold. A Power BI semantic model in Direct Lake mode and a one-page report sit
+on the two Spark Gold tables, and the catalog's Power BI connector ingests them, so one measure in the report can be
+followed in OpenMetadata back to a column of the raw CSV file:
+
+![The Suggested Units measure traced back to the raw CSV columns](images/powerbi-column-trace.png)
+
+The trace for the **Suggested Units** card (373) reads, right to left: metric `Suggested Units` ← model column
+`gd_fct_replenishment.suggested_units` ← Gold `suggested_units` ← Silver and Bronze `on_hand_units` and
+`target_stock_units` ← those two columns in both raw files. Open the metric, its *Lineage* tab, raise the upstream
+depth in the gear to 8, choose *Layers* → *Column* and click the model column.
+
+Be exact about what this shows. Three of the six measures (`Suggested Units`, `Proposed Units`, `At Risk Pairs`) reach
+the raw columns. `Inventory Pairs` is `count(*)` in Gold, so its chain is table level below the Gold column.
+`Replenishment Proposals` (`COUNTROWS`) and `At Risk Share` (a ratio of two measures) read no source column, so they
+stop at the model. The report itself is one object-level hop (model → report). The
+[Power BI lineage guide](powerbi-lineage.md) has the per-measure table, the walkthrough and the setup.
 
 ![The replenishment table with its owner, domain and description; its suggested_units column carries two glossary terms](images/governance-table.png)
 
@@ -270,8 +289,10 @@ since that setup.
 - **Singular tests attach to one table.** `complete_inventory` and `fixture_totals` read several tables, but
   OpenMetadata attaches each to the first one (Bronze).
 - **Fabric's own metadata was not audited.** There is no OneLake or Fabric Lakehouse connector in OpenMetadata
-  2.1.2; its Power BI connector covers BI objects only. The lineage here is the dbt pipeline, not Fabric's own lineage or
-  logging.
+  2.1.2. Its Power BI connector is used from v2.6 (see [Lineage to Power BI](powerbi-lineage.md)): it ingests the
+  semantic model, its measures and the report, and links them to the Gold tables. The lineage here is the dbt pipeline
+  plus that Power BI scan, not Fabric's own lineage or logging. The scan needs outbound HTTPS from VM 3 to Microsoft
+  Entra and the Power BI API, and a scanner secret on VM 3.
 - **Evidence is read with a static reader key.** The catalog fetches evidence with `inventory-reader`, the gateway's
   read-only identity, now also allowed on `run-evidence/`. It cannot write. The evidence's integrity rests on the
   receipt's hashes, which detect corruption and a partial run, not an attacker who can rewrite a file and its receipt

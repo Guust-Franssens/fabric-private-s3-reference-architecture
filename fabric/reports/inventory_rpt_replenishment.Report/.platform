@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.1.0/schema.json",
+  "metadata": {
+    "type": "Report",
+    "displayName": "inventory_rpt_replenishment"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "fd63a587-90b3-433d-b532-31d0143c9059"
+  }
+}

@@ -76,6 +76,12 @@ Seen with OpenMetadata 2.1.2:
 - A singular test is attached to one table, not to every table it reads.
 - OpenMetadata's OpenLineage endpoint added only table-to-table edges and ignored the test results, so the dbt
   ingestion is the better route. The OpenLineage export is therefore an open output, not an input of this catalog.
+- **The dbt ingestion also builds column lineage.** v2.4 only showed it at table level, but the edges between the
+  Bronze, Silver and Gold columns were there all along: OpenMetadata parses each model's compiled SQL. The v2.6 lab run
+  followed the Spark columns from both raw files to both Gold tables
+  (see [Lineage to Power BI](powerbi-lineage.md)). The Polars chain was not followed at column level.
+- **The lineage now continues to Power BI.** A semantic model and a report over the Gold tables are ingested with the
+  Power BI connector, and a measure in the report can be followed back to the source CSV column.
 
 ## Marquez (optional)
 
