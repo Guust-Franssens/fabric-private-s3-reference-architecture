@@ -66,6 +66,8 @@ resource natPublicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
   }
 }
 
+// Lab egress: the compute subnet shares one public IP and has no outbound rules. A production network would send
+// egress through a firewall with an allow list (docs/networking.md).
 resource natGateway 'Microsoft.Network/natGateways@2024-05-01' = {
   name: 'inventory-nat'
   location: location
@@ -318,6 +320,8 @@ resource loadBalancer 'Microsoft.Network/loadBalancers@2024-05-01' = {
       }
     ]
     backendAddressPools: [
+      // Lab: one backend (the gateway VM, which is also the forwarder), so the load balancer gives no redundancy.
+      // Production: two or more forwarder VMs in different zones (docs/networking.md).
       {
         name: 'gateway'
       }
@@ -347,6 +351,8 @@ resource loadBalancer 'Microsoft.Network/loadBalancers@2024-05-01' = {
           id: resourceId('Microsoft.Network/loadBalancers/probes', loadBalancerName, 'tcp-${service.name}')
         }
         enableFloatingIP: false
+        // Measured: a Private Link Service closed an idle connection at 282 seconds, long before this value applies,
+        // so clients need TCP keepalives or short-lived pooled connections (docs/networking.md).
         idleTimeoutInMinutes: 15
       }
     }]
@@ -359,7 +365,9 @@ resource privateLinkService 'Microsoft.Network/privateLinkServices@2024-05-01' =
   tags: tags
   properties: {
     enableProxyProtocol: false
-    // Let Fabric's managed subscription request access; all requests still require explicit approval.
+    // Measured: Fabric sends requests from several subscriptions it owns, so visibility cannot be narrowed to one
+    // known subscription; every request needs manual approval. Check the workspace ID at the start of each
+    // connection name before approving (docs/networking.md).
     visibility: polarisEnabled ? { subscriptions: ['*'] } : null
     loadBalancerFrontendIpConfigurations: [
       {
@@ -367,6 +375,8 @@ resource privateLinkService 'Microsoft.Network/privateLinkServices@2024-05-01' =
       }
     ]
     ipConfigurations: [
+      // One NAT IP is enough for the lab. Each NAT IP adds source ports for consumer connections; a Private Link
+      // Service supports up to eight.
       {
         name: 'private-link-nat'
         properties: {

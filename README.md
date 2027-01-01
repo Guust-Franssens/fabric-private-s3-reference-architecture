@@ -178,6 +178,9 @@ yours to do, and the tool takes your word for it (`--notebooks-trust-ca`).
   or prove regulatory compliance.
 - Both previous two-VM labs were rehearsed with manual setup and recovery. A physical on-premises deployment remains
   unverified. Local tests do not replace an environment-specific rehearsal.
+- The network is a single-instance lab design, not a production network: one forwarder that shares the gateway VM,
+  open outbound access and no monitoring. [Networking](docs/networking.md) lists the limits the lab chose, the scaling
+  numbers, what workspace outbound access protection would break and how to build an enterprise-grade version.
 - Fabric authenticates to Polaris with a Polaris client ID and secret held in Key Vault. Entra ID or Active
   Directory federation for Polaris is not implemented.
 - The run-evidence writer is a separate Entra app whose client secret (30 days) is also held in Key Vault. The 15-minute
