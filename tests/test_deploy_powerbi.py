@@ -195,6 +195,30 @@ def test_state_and_config_must_live_under_cache(tmp_path, monkeypatch):
         deploy_powerbi.read_state(tmp_path / "elsewhere.json")
 
 
+def test_write_state_retries_a_transient_windows_lock_and_gives_up_loudly(tmp_path, monkeypatch):
+    """A scanner holding the fresh file must not drop the record of a tenant object that was just created."""
+    monkeypatch.setattr(deploy_powerbi, "ROOT", tmp_path)
+    monkeypatch.setattr(deploy_powerbi.time, "sleep", lambda _seconds: None)
+    path = tmp_path / ".cache" / "powerbi-state.json"
+    real_replace = deploy_powerbi.Path.replace
+    failures = {"left": 3}
+
+    def flaky(self, target):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise PermissionError("locked")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(deploy_powerbi.Path, "replace", flaky)
+    deploy_powerbi.write_state(path, {"items": {"report": {"id": "x"}}})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"items": {"report": {"id": "x"}}}
+    assert failures["left"] == 0
+
+    failures["left"] = deploy_powerbi.STATE_REPLACE_ATTEMPTS
+    with pytest.raises(PermissionError):
+        deploy_powerbi.write_state(path, {"items": {}})
+
+
 def test_config_defaults_the_target_to_the_source_workspace(tmp_path, monkeypatch):
     """No live object moves by default; a different target is a config change only."""
     monkeypatch.setattr(deploy_powerbi, "ROOT", tmp_path)

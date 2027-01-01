@@ -36,6 +36,8 @@ SMOKE_DAX = (
     '"Replenishment Proposals", [Replenishment Proposals])'
 )
 REFRESH_TERMINAL = {"Completed", "Failed", "Disabled", "Cancelled"}
+STATE_REPLACE_ATTEMPTS = 8
+STATE_REPLACE_PAUSE_SECONDS = 0.05
 
 
 class Collision(RuntimeError):
@@ -136,7 +138,15 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    # On Windows a scanner or indexer can briefly hold the fresh file; losing this record would orphan a tenant object.
+    for attempt in range(STATE_REPLACE_ATTEMPTS):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if attempt == STATE_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(STATE_REPLACE_PAUSE_SECONDS * (attempt + 1))
 
 
 def _as_json(body: Any) -> Any:
