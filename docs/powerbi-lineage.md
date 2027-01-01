@@ -164,7 +164,8 @@ bound to the model by path in the repository and rewritten to a connection to th
 ## Runbook
 
 Everything writes nothing unless `--confirm` is given; every script prints its plan first and stops (exit code 2)
-when it finds a same-named object it did not create. State and configuration live under `.cache\v26\` (git-ignored).
+when it finds a same-named object it did not create. State and configuration live under `.cache\v26\` (git-ignored);
+`om_powerbi` reads the governance VM's `lab.json` and `known_hosts` from `.cache\om\` (also git-ignored).
 
 ```powershell
 # 1. Scanner identity: app, group, three tenant settings

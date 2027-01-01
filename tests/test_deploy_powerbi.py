@@ -287,6 +287,24 @@ def test_rollback_records_each_deletion_even_when_a_later_item_is_not_ours(cache
     assert set(deploy_powerbi.read_state(cache)["items"]) == {"semantic_model"}
 
 
+class FailingDelete(FakeApi):
+    """A workspace whose delete call fails."""
+
+    def delete(self, endpoint):
+        raise fabric_api.OperationFailed("delete failed")
+
+
+def test_a_failed_delete_keeps_the_record_so_the_item_is_never_orphaned(cache):
+    """The record leaves the state only after the delete succeeded."""
+    api = FailingDelete()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    recorded = set(deploy_powerbi.read_state(cache)["items"])
+    with pytest.raises(fabric_api.OperationFailed):
+        deploy_powerbi.run_rollback(api, cache, confirm=True)
+    assert set(deploy_powerbi.read_state(cache)["items"]) == recorded
+    assert api.items["reports"] and api.items["semanticModels"]
+
+
 def test_refresh_runs_the_smoke_query_and_reports_the_service_error_on_failure(cache, capsys):
     """A failed Direct Lake refresh prints the exact service error and exits 1."""
     api = FakeApi()
