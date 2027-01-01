@@ -389,7 +389,8 @@ shares VM 1 with the gateway only in the lab.
 To reach on-premises S3 and Polaris, the forwarder needs a private route such as a site-to-site VPN or
 ExpressRoute, plus working DNS, firewalls, return routing and TLS. **That scenario has not been tested here.**
 [Microsoft's Fabric networking guidance](https://learn.microsoft.com/en-us/fabric/security/connect-to-on-premise-sources-using-managed-private-endpoints)
-describes the Private Link pattern for on-premises sources.
+describes the Private Link pattern for on-premises sources. [Networking](networking.md) lists the limits this lab chose
+(one forwarder, one gateway, open egress, no monitoring) and how to build an enterprise-grade version.
 
 ## Shortcut cache
 
