@@ -1,0 +1,8 @@
+/// Direct Lake connection to the lakehouse that holds the Gold shortcuts. The two tokens are replaced by
+/// scripts/deploy_powerbi.py at deploy time, so no workspace or item ID is committed. Source and report workspaces
+/// are independent: this expression only names where the lakehouse lives.
+expression 'DirectLake - inventory_sm_replenishment' =
+		let
+		    Source = AzureStorage.DataLake("https://onelake.dfs.fabric.microsoft.com/__SOURCE_WORKSPACE_ID__/__SOURCE_LAKEHOUSE_ID__", [HierarchicalNavigation=true])
+		in
+		    Source

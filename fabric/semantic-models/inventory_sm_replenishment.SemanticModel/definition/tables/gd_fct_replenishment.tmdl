@@ -1,0 +1,91 @@
+/// Replenishment proposals: one row per site and product whose on-hand stock is below its reorder point.
+/// Gold table of the medallion pipeline, read in place through the lakehouse shortcut Tables/gold/gd_fct_replenishment.
+/// Table and column names are the Gold names on purpose: OpenMetadata matches Direct Lake tables and columns to
+/// the lineage graph by name, so renaming anything here would cut the lineage.
+table gd_fct_replenishment
+
+	/// Units to order so a site/product pair gets back to its target stock. Never negative.
+	measure 'Suggested Units' = SUM(gd_fct_replenishment[suggested_units])
+		formatString: #,##0
+		displayFolder: Replenishment
+
+	/// Number of site/product pairs that currently have a replenishment proposal.
+	measure 'Replenishment Proposals' = COUNTROWS(gd_fct_replenishment)
+		formatString: #,##0
+		displayFolder: Replenishment
+
+	/// Snapshot the row was computed for, as yyyymmdd.
+	column snapshot_date_id
+		dataType: int64
+		formatString: 0
+		summarizeBy: none
+		sourceColumn: snapshot_date_id
+
+	/// Snapshot date.
+	column snapshot_date
+		dataType: dateTime
+		formatString: Long Date
+		summarizeBy: none
+		sourceColumn: snapshot_date
+
+	/// Site identifier.
+	column site_id
+		dataType: int64
+		formatString: 0
+		summarizeBy: none
+		sourceColumn: site_id
+
+	/// Product identifier.
+	column product_id
+		dataType: int64
+		formatString: 0
+		summarizeBy: none
+		sourceColumn: product_id
+
+	/// Units in stock at the snapshot.
+	column on_hand_units
+		dataType: int64
+		formatString: #,##0
+		summarizeBy: none
+		sourceColumn: on_hand_units
+
+	/// Stock level below which the pair needs replenishment: daily demand times lead time plus safety stock.
+	column reorder_point_units
+		dataType: int64
+		formatString: #,##0
+		summarizeBy: none
+		sourceColumn: reorder_point_units
+
+	/// Stock level a replenishment order should reach.
+	column target_stock_units
+		dataType: int64
+		formatString: #,##0
+		summarizeBy: none
+		sourceColumn: target_stock_units
+
+	/// Units to order: target stock minus on-hand units, never below zero.
+	column suggested_units
+		dataType: int64
+		formatString: #,##0
+		summarizeBy: none
+		sourceColumn: suggested_units
+
+	/// Pipeline run that wrote the row, for tracing it back to a run.
+	column execution_id
+		dataType: string
+		summarizeBy: none
+		sourceColumn: execution_id
+
+	/// When the pipeline wrote the row (UTC).
+	column written_at
+		dataType: dateTime
+		formatString: General Date
+		summarizeBy: none
+		sourceColumn: written_at
+
+	partition gd_fct_replenishment = entity
+		mode: directLake
+		source
+			entityName: gd_fct_replenishment
+			schemaName: gold
+			expressionSource: 'DirectLake - inventory_sm_replenishment'
