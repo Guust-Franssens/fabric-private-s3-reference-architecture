@@ -4,8 +4,8 @@ This version extends the lineage from the Gold tables to a Power BI **semantic m
 report, both in the Power BI service, and shows them in the self-hosted OpenMetadata catalog. The showcase is a column
 trace: pick one measure in the report and follow it back to the source CSV column.
 
-> **Status.** The semantic model, the scripts, their tests and the offline lineage experiment are done. Nothing has
-> run in the lab yet. Every statement below is tagged **[verified]** (read in the source or run offline),
+> **Status.** The semantic model, the report, the scripts, their tests and the offline lineage experiment are done.
+> Nothing has run in the lab yet. Every statement below is tagged **[verified]** (read in the source or run offline),
 > **[expected]** (follows from the source, not seen running) or **[unproven]** (needs the lab). The lab results
 > replace the tags in [Lab acceptance](#lab-acceptance) when the lab check has run.
 >
@@ -189,19 +189,26 @@ How the scripts stay inside their own changes:
 
 ## Lab check plan
 
-Gated. It starts only when the lab is free and the tenant and lab writes below are approved. The lab baseline in this
-repository has no OpenMetadata VM; it is a separate add-on that a run deploys only if absent and with its own
-approval.
+Gated. It starts only when the coordinator reports the lab free. The user approved writes 1–7 below; nothing runs
+before that signal, and only read-only checks that start no VM are allowed until then.
 
-| # | Write | Rollback |
-|---|---|---|
-| 1 | Entra app `inventory-om-powerbi-scanner`, no API permissions, no admin consent | delete the app by recorded ID |
-| 2 | Short-lived client secret, streamed to the VM | delete the credential by key ID; remove the VM file |
-| 3 | Security group containing the app's service principal | delete the group by recorded ID |
-| 4 | Add that group to the three read-only settings | remove only our group from the current list, after a drift check |
-| 5 | OpenMetadata VM, only if absent | the existing lab teardown, only for a VM this run deployed |
-| 6 | Fabric items `inventory_sm_replenishment` and `inventory_rpt_replenishment` | delete by recorded ID after the marker check |
-| 7 | OpenMetadata service `inventory_powerbi` | delete that service only, after checking it is wired to our app |
+- **Catalog VM.** v2.5 is rebuilding the governance catalog VM with the v2.4 setup and will deallocate all three lab
+  VMs when it finishes. Expect that VM to exist: reuse it, do not deploy another, and start it and the storage and
+  gateway VMs when the check begins. The lab baseline in this repository alone has no OpenMetadata VM, so the
+  read-only state check confirms it is present before anything else.
+- **After acceptance the tenant objects and Fabric items stay** (the demo is left ready). Rollback is not run on
+  success; it remains the way out of a failed or abandoned run.
+- **If Direct Lake fails, stop.** Report the exact error. The fallback below is *not* pre-approved.
+
+| # | Write | Approved | Rollback |
+|---|---|---|---|
+| 1 | Entra app `inventory-om-powerbi-scanner`, no API permissions, no admin consent | yes | delete the app by recorded ID |
+| 2 | Short-lived client secret, streamed to the VM | yes | delete the credential by key ID; remove the VM file |
+| 3 | Security group containing the app's service principal | yes | delete the group by recorded ID |
+| 4 | Add that group to the three read-only settings | yes | remove only our group from the current list, after a drift check |
+| 5 | OpenMetadata VM, only if absent | yes (reuse expected) | the existing lab teardown, only for a VM this run deployed |
+| 6 | Fabric items `inventory_sm_replenishment` and `inventory_rpt_replenishment`; stop on a name collision | yes | delete by recorded ID after the marker check |
+| 7 | OpenMetadata service `inventory_powerbi` | yes | delete that service only, after checking it is wired to our app |
 
 Steps: read-only state check (workspace, VM, egress from the VM to the Microsoft login and Power BI endpoints,
 `msal` in the ingestion container, tenant settings, existing Gold edges in OpenMetadata) → identity → deploy → Direct
@@ -216,13 +223,14 @@ valid Delta tables "either natively or through shortcuts"
 holds for these shortcuts is what the lab check decides. Also unknown: whether the model reframes by itself after a
 notebook run on shortcut tables, or needs a refresh step.
 
-If Direct Lake on OneLake fails, the result is reported with the exact error, and the fallback is Direct Lake on the
-SQL analytics endpoint (which already reads these shortcuts, with DirectQuery fallback). The scan shape is the same for
-both, so the lineage is expected to behave the same. "Not feasible" is a valid outcome.
+If Direct Lake on OneLake fails, **stop and report the exact error**. The user has not pre-approved a fallback. The
+candidate, to be proposed for approval rather than started, is Direct Lake on the SQL analytics endpoint (which already
+reads these shortcuts, with DirectQuery fallback). The scan shape is the same for both, so the lineage is expected to
+behave the same. "Not feasible" is a valid outcome.
 
 ### Lab acceptance
 
-1. The model answers a DAX query in Direct Lake (or the exact error and the fallback result).
+1. The model answers a DAX query in Direct Lake (or the exact error, with the run stopped before any fallback).
 2. Model columns show upstream column lineage to both Gold tables.
 3. At least one measure (Metric) shows lineage from its model columns.
 4. The full chain source CSV column → Bronze → Silver → Gold → model column → measure, **or the exact hop where it
