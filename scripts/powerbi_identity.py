@@ -152,7 +152,8 @@ class Graph:
         try:
             return self._request("get", path)
         except IdentityError as error:
-            if "ResourceNotFound" in str(error) or "Request_ResourceNotFound" in str(error) or "404" in str(error):
+            # Only Graph's own error code counts; "404" also occurs in GUIDs and 403/5xx text.
+            if "Request_ResourceNotFound" in str(error):
                 return None
             raise
 
@@ -349,6 +350,8 @@ def _rollback_settings(tenant: Tenant, state: dict[str, Any], path: Path, accept
     current = tenant.settings()
     drifted = []
     for name, record in state["settings"].items():
+        if name not in current:
+            raise IdentityError(f"Tenant setting {name} was not returned by the Fabric admin API; nothing changed.")
         before = {group["graphId"] for group in record["before"].get("enabledSecurityGroups") or []}
         if {group["graphId"] for group in _groups(current[name])} - {group_id} != before:
             drifted.append(name)

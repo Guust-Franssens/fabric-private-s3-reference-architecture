@@ -1,5 +1,10 @@
 """The connector config is narrow, a service is deleted only when ours, and the column trace is honest."""
 
+import io
+import sys
+import types
+import urllib.error
+
 import pytest
 
 from infra import powerbi_ingest
@@ -216,6 +221,7 @@ class FakeServiceClient:  # pylint: disable=too-few-public-methods
     def __init__(self, service):
         self.service = service
         self.deleted = []
+        self.token = "jwt"
 
     def get_or_none(self, _path, **_params):
         """The service or None."""
@@ -243,3 +249,69 @@ def test_ingest_stops_before_running_when_the_service_name_is_taken(capsys):
     foreign = {"id": "x", "serviceType": "PowerBI", "connection": {"config": {"clientId": "other"}}}
     assert powerbi_ingest.ingest(FakeServiceClient(foreign), SETTINGS) == 2
     assert "is not ours" in capsys.readouterr().err
+
+
+def test_deleted_assets_are_never_marked_deleted_by_a_scan():
+    """A scan of one workspace must not soft-delete dashboards, models or charts it did not see."""
+    config = powerbi_ingest.workflow_config(SETTINGS, "jwt")["source"]["sourceConfig"]["config"]
+    for key in ("markDeletedDashboards", "markDeletedDataModels", "markDeletedCharts"):
+        assert config[key] is False
+
+
+def client_failing_with(monkeypatch, code):
+    """A logged-in client whose every request fails with this status and a body that holds secrets."""
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, code, "Bad", {}, io.BytesIO(b'{"password":"hunter2","token":"tok-123"}')
+        )
+
+    monkeypatch.setattr(powerbi_ingest.urllib.request, "urlopen", refuse)
+    client = powerbi_ingest.Client.__new__(powerbi_ingest.Client)
+    client.url, client.token = "http://om", "tok-123"
+    return client
+
+
+def test_an_http_error_names_the_request_but_never_its_body_or_token(monkeypatch):
+    """The message is method, path and status only."""
+    client = client_failing_with(monkeypatch, 500)
+    with pytest.raises(powerbi_ingest.OpenMetadataError) as caught:
+        client.get("/api/v1/metrics")
+    text = str(caught.value)
+    assert "hunter2" not in text and "tok-123" not in text and "Bearer" not in text and "HTTP 500" in text
+
+
+def test_only_a_real_404_status_is_absent(monkeypatch):
+    """A path that merely contains 'HTTP 404' on a 403 must still raise."""
+    assert client_failing_with(monkeypatch, 404).get_or_none("/api/v1/x") is None
+    with pytest.raises(powerbi_ingest.OpenMetadataError):
+        client_failing_with(monkeypatch, 403).get_or_none("/api/v1/x?q=HTTP 404")
+
+
+def test_a_failed_ingestion_prints_only_the_exception_type(monkeypatch, capsys):
+    """The connector's exception text can carry the client secret, so it is never printed."""
+
+    class Workflow:
+        """A workflow whose run fails with a message holding the secret."""
+
+        @staticmethod
+        def create(_config):
+            """Build the workflow."""
+            return Workflow()
+
+        def execute(self):
+            """Fail like a connector that echoes its configuration."""
+            raise RuntimeError(f"bad config {SETTINGS['client_secret']}")
+
+        def stop(self):
+            """Nothing to release."""
+
+    module = types.ModuleType("metadata.workflow.metadata")
+    module.MetadataWorkflow = Workflow
+    for name in ("metadata", "metadata.workflow"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "metadata.workflow.metadata", module)
+    client = FakeServiceClient(None)
+    assert powerbi_ingest.ingest(client, SETTINGS) == 1
+    captured = capsys.readouterr()
+    assert SETTINGS["client_secret"] not in captured.out + captured.err and "RuntimeError" in captured.err

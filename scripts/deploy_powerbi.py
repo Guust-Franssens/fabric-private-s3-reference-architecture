@@ -325,7 +325,7 @@ def run_deploy(api: Api, config: Config, state_path: Path, *, confirm: bool) -> 
             f"A create of {state['pending']['name']} did not finish cleanly. Look in the target workspace, then "
             "either delete the item yourself or add it to the state file before running again."
         )
-    if state.get("target_workspace_id") not in (None, config.target_workspace_id):
+    if state["items"] and state.get("target_workspace_id") not in (None, config.target_workspace_id):
         raise Collision("The state belongs to another target workspace; roll that back first.")
     check_environment(api, config)
     steps = plan_steps(api, config, state)
@@ -432,6 +432,8 @@ def run_rollback(api: Api, state_path: Path, *, confirm: bool) -> int:
         except NotFound:
             print(f"{kind} {name} is already gone")
             state["items"].pop(kind)
+            if confirm:
+                write_state(state_path, state)
             continue
         if item.get("displayName") != name or not _owned(item, entry):
             raise Collision(f"{kind} {entry['id']} no longer carries our marker; it is left alone.")
@@ -439,10 +441,9 @@ def run_rollback(api: Api, state_path: Path, *, confirm: bool) -> int:
         if confirm:
             api.delete(path)
             state["items"].pop(kind)
+            write_state(state_path, state)
     if not confirm:
         print("Plan only; add --confirm to apply.")
-        return 0
-    write_state(state_path, state)
     return 0
 
 

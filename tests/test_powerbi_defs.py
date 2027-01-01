@@ -246,3 +246,9 @@ def test_committed_report_payload_carries_every_part_and_no_local_state():
     assert ".platform" not in files
     assert not any(".pbi/" in name for name in files)
     assert b"byPath" not in files["definition.pbir"]
+
+
+def test_the_model_keeps_qna_enabled_so_copilot_reads_the_ai_instructions():
+    """With qnaEnabled false the Q&A and Copilot surface silently ignores the linguistic metadata."""
+    path = ROOT / "fabric" / "semantic-models" / "inventory_sm_replenishment.SemanticModel" / "definition.pbism"
+    assert json.loads(path.read_text(encoding="utf-8"))["settings"]["qnaEnabled"] is True

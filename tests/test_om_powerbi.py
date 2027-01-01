@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 
 import pytest
 
@@ -122,3 +123,36 @@ def test_a_failed_store_says_the_secret_was_created_but_not_kept(config, monkeyp
         ["secret", "--confirm", "--config", config, "--identity-state", str(tmp_path / "s")], Recorder(code=255)
     )
     assert code == 255 and "expires on its own" in capsys.readouterr().err
+
+
+class Scripted:  # pylint: disable=too-few-public-methods
+    """Like Recorder, but each call returns the next exit code."""
+
+    def __init__(self, *codes):
+        self.codes = list(codes)
+        self.calls = []
+
+    def __call__(self, argv, stdin=None):
+        self.calls.append((argv, stdin))
+        return self.codes.pop(0)
+
+
+def test_the_om_admin_password_is_never_in_any_command_line(config):
+    """The VM reads it from its own root-only file; ssh and scp argv and the docker exec line carry no value."""
+    recorder = Recorder()
+    om_powerbi.main(["ingest", "--workspace-name", "Lab", "--confirm", "--config", config], recorder)
+    for argv, _ in recorder.calls:
+        assert not any(word in " ".join(argv).upper() for word in ("PASSWORD", "SECRET"))
+    script = recorder.calls[1][1]
+    assert re.search(r"-e OM_ADMIN_PASSWORD(?![=\w])", script) and "-e OM_ADMIN_PASSWORD=" not in script
+    assert "POWERBI_CLIENT_SECRET=" not in script
+
+
+def test_a_failed_cleanup_step_keeps_the_secret_file_only_because_a_retry_needs_it(config):
+    """The retry reads the client ID from that file; it is removed in the same run once the service is gone."""
+    failing = Scripted(0, 2)
+    assert om_powerbi.main(["cleanup", "--confirm", "--config", config], failing) == 2
+    assert not any(f"rm -f {om_powerbi.SECRET_FILE}" in (stdin or "") for _, stdin in failing.calls)
+    succeeding = Scripted(0, 0, 0)
+    assert om_powerbi.main(["cleanup", "--confirm", "--config", config], succeeding) == 0
+    assert f"rm -f {om_powerbi.SECRET_FILE}" in succeeding.calls[2][1]

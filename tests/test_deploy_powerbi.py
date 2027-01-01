@@ -12,6 +12,7 @@ from scripts import deploy_powerbi, fabric_api, powerbi_defs
 SOURCE_WORKSPACE = "11111111-2222-4333-8444-555555555555"
 SOURCE_LAKEHOUSE = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 TARGET_WORKSPACE = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+OTHER_TARGET = "cccccccc-dddd-4eee-8fff-000000000000"
 CONFIG = deploy_powerbi.Config(SOURCE_WORKSPACE, SOURCE_LAKEHOUSE, TARGET_WORKSPACE)
 
 
@@ -27,8 +28,8 @@ class FakeApi:
     def get(self, endpoint):
         """Workspace, lakehouse and item reads."""
         parts = endpoint.split("/")
-        if endpoint == f"workspaces/{TARGET_WORKSPACE}":
-            return {"id": TARGET_WORKSPACE, "capacityId": "cap"}
+        if endpoint in (f"workspaces/{TARGET_WORKSPACE}", f"workspaces/{OTHER_TARGET}"):
+            return {"id": parts[1], "capacityId": "cap"}
         if endpoint == f"workspaces/{SOURCE_WORKSPACE}/lakehouses/{SOURCE_LAKEHOUSE}":
             return {"id": SOURCE_LAKEHOUSE}
         for item in self.items.get(parts[2], []):
@@ -174,6 +175,116 @@ def test_rollback_leaves_an_item_whose_marker_changed(cache):
     with pytest.raises(deploy_powerbi.Collision):
         deploy_powerbi.run_rollback(api, cache, confirm=True)
     assert not api.writes and len(api.items["semanticModels"]) == 1
+
+
+class ReadsStateOnCreate(FakeApi):
+    """Reads the state file from disk at the moment a create request is sent."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.seen = []
+
+    def create(self, endpoint, body):
+        """Remember what a crash at this instant would leave on disk."""
+        self.seen.append(json.loads(self.path.read_text(encoding="utf-8")).get("pending"))
+        return super().create(endpoint, body)
+
+
+def test_the_pending_marker_is_on_disk_before_each_create_is_sent(cache):
+    """A crash during the request must leave a marker that blocks a blind retry."""
+    api = ReadsStateOnCreate(cache)
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    assert [pending["kind"] for pending in api.seen] == ["semantic_model", "report"]
+
+
+def test_the_pending_marker_is_cleared_only_in_the_write_that_records_the_new_id(cache, monkeypatch):
+    """Between the marker and the ID there is never a record with neither, or the item could be orphaned."""
+    snapshots = []
+    real = deploy_powerbi.write_state
+
+    def spy(path, state):
+        snapshots.append(json.loads(json.dumps(state)))
+        real(path, state)
+
+    monkeypatch.setattr(deploy_powerbi, "write_state", spy)
+    deploy_powerbi.run_deploy(FakeApi(), CONFIG, cache, confirm=True)
+    for kind in ("semantic_model", "report"):
+        marked = [i for i, snap in enumerate(snapshots) if (snap.get("pending") or {}).get("kind") == kind]
+        recorded = [i for i, snap in enumerate(snapshots) if kind in snap["items"]]
+        assert marked and recorded and marked[-1] < recorded[0]
+        assert all("pending" in snapshots[i] for i in range(marked[0], recorded[0]))
+        assert "pending" not in snapshots[recorded[0]]
+
+
+def test_ownership_uses_the_recorded_id_not_the_name_or_marker(cache):
+    """A same-named item with our marker but another ID is not ours: the run stops and nothing is written."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    api.items["reports"][0]["id"] = str(uuid.uuid4())
+    api.writes.clear()
+    with pytest.raises(deploy_powerbi.Collision):
+        deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    assert not api.writes
+
+
+def test_several_same_named_items_stop_the_run_even_when_one_is_recorded(cache):
+    """Two candidates cannot be told apart by name, so nothing is updated."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    api.items["semanticModels"].append({**api.items["semanticModels"][0], "id": str(uuid.uuid4())})
+    api.writes.clear()
+    with pytest.raises(deploy_powerbi.Collision):
+        deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    assert not api.writes
+
+
+def test_a_recorded_item_that_no_longer_exists_stops_the_deploy(cache):
+    """A missing recorded item is never silently re-created."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    api.items["reports"].clear()
+    api.writes.clear()
+    with pytest.raises(deploy_powerbi.Collision, match="no longer exists"):
+        deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    assert not api.writes
+
+
+def test_after_a_full_rollback_the_old_target_no_longer_blocks_another_workspace(cache):
+    """Nothing is left in the first workspace, so the recorded target must not demand a rollback of it."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    deploy_powerbi.run_rollback(api, cache, confirm=True)
+    other = deploy_powerbi.Config(SOURCE_WORKSPACE, SOURCE_LAKEHOUSE, OTHER_TARGET)
+    assert deploy_powerbi.run_deploy(api, other, cache, confirm=True) == 0
+    assert deploy_powerbi.read_state(cache)["target_workspace_id"] == OTHER_TARGET
+
+
+def test_a_stale_target_with_no_recorded_items_does_not_block_a_deploy(cache):
+    """State files written before rollback cleared the target must not demand an impossible rollback."""
+    deploy_powerbi.write_state(cache, {"items": {}, "target_workspace_id": TARGET_WORKSPACE})
+    other = deploy_powerbi.Config(SOURCE_WORKSPACE, SOURCE_LAKEHOUSE, OTHER_TARGET)
+    assert deploy_powerbi.run_deploy(FakeApi(), other, cache, confirm=True) == 0
+
+
+def test_recorded_items_still_pin_the_target_workspace(cache):
+    """While something recorded exists in the first workspace, another target is refused."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    other = deploy_powerbi.Config(SOURCE_WORKSPACE, SOURCE_LAKEHOUSE, OTHER_TARGET)
+    with pytest.raises(deploy_powerbi.Collision, match="another target"):
+        deploy_powerbi.run_deploy(api, other, cache, confirm=True)
+
+
+def test_rollback_records_each_deletion_even_when_a_later_item_is_not_ours(cache):
+    """The report is gone and must not stay in the state just because the model then stopped the run."""
+    api = FakeApi()
+    deploy_powerbi.run_deploy(api, CONFIG, cache, confirm=True)
+    api.items["semanticModels"][0]["description"] = "edited by someone"
+    with pytest.raises(deploy_powerbi.Collision):
+        deploy_powerbi.run_rollback(api, cache, confirm=True)
+    assert not api.items["reports"]
+    assert set(deploy_powerbi.read_state(cache)["items"]) == {"semantic_model"}
 
 
 def test_refresh_runs_the_smoke_query_and_reports_the_service_error_on_failure(cache, capsys):

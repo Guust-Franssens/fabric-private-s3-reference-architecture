@@ -231,3 +231,49 @@ def test_graph_quotes_the_filter_and_refuses_a_paged_list(tmp_path, monkeypatch)
     graph.post("groups", {"displayName": "n"})
     assert calls[-1][calls[-1].index("--body") + 1].startswith("@")
     assert not list((tmp_path / ".cache").iterdir())
+
+
+FORBIDDEN_WITH_404_IN_A_GUID = (
+    "az rest failed (exit 1): Forbidden: Insufficient privileges to tenant a3bf65f3-481b-404c-b69d-67e5bd9911af"
+)
+
+
+def failing_graph(message):
+    """A Graph whose az call fails with this diagnostic line."""
+
+    def run(_args):
+        raise powerbi_identity.IdentityError(message)
+
+    return powerbi_identity.Graph(run)
+
+
+def test_only_a_genuine_graph_not_found_means_absent():
+    """A 403 or 5xx that happens to contain '404' (a GUID, a request id) is an error, not an absent object."""
+    not_found = 'az rest failed (exit 1): ERROR: Not Found({"error":{"code":"Request_ResourceNotFound"}})'
+    assert failing_graph(not_found).get("groups/abc") is None
+    for message in (FORBIDDEN_WITH_404_IN_A_GUID, "az rest failed (exit 1): Service Unavailable 5404"):
+        with pytest.raises(powerbi_identity.IdentityError):
+            failing_graph(message).get("groups/abc")
+
+
+def test_rollback_does_not_treat_a_forbidden_lookup_as_already_gone(env):
+    """The record and the tenant objects must survive an error that only looks like a 404."""
+    directory, tenant, path = env
+    state = apply_all(directory, tenant, path)
+    recorded = {label: dict(state[label]) for label in ("group", "application", "service_principal")}
+    with pytest.raises(powerbi_identity.IdentityError):
+        powerbi_identity.rollback(failing_graph(FORBIDDEN_WITH_404_IN_A_GUID), tenant, state, path)
+    assert {label: state[label] for label in recorded} == recorded
+    assert {label: powerbi_identity.read_state(path)[label] for label in recorded} == recorded
+
+
+def test_rollback_with_a_setting_missing_from_the_tenant_stops_cleanly(env, capsys):
+    """A missing setting is a controlled stop with exit code 2, never a KeyError or a silent skip."""
+    directory, tenant, path = env
+    apply_all(directory, tenant, path)
+    del tenant.state["AdminApisIncludeExpressions"]
+    updates = len(tenant.updates)
+    code = powerbi_identity.main(["rollback", "--confirm", "--state", str(path)], directory, tenant)
+    assert code == 2 and "AdminApisIncludeExpressions" in capsys.readouterr().err
+    assert len(tenant.updates) == updates and any(directory.objects.values())
+    assert "AdminApisIncludeExpressions" in powerbi_identity.read_state(path)["settings"]

@@ -183,7 +183,8 @@ uv run --no-sync python -m scripts.om_powerbi secret --confirm
 uv run --no-sync python -m scripts.om_powerbi ingest --workspace-name "<workspace>" --confirm
 uv run --no-sync python -m scripts.om_powerbi trace --metric "Suggested Units"
 
-# Roll back, newest first (each removes only what our state file records)
+# Roll back, newest first. deploy_powerbi and powerbi_identity remove only what their state files record;
+# om_powerbi cleanup records nothing and instead deletes the service only after a live ownership check.
 uv run --no-sync python -m scripts.om_powerbi cleanup --confirm
 uv run --no-sync python -m scripts.deploy_powerbi rollback --confirm
 uv run --no-sync python -m scripts.powerbi_identity rollback --confirm
@@ -193,7 +194,10 @@ How the scripts stay inside their own changes:
 
 - **Ownership, not names.** Each created object carries an ownership marker in its description and its ID is recorded
   in the state file. Rollback deletes by recorded ID, and only after a live read proves the marker. A same-named object
-  that is not ours stops the run.
+  that is not ours stops the run. `om_powerbi cleanup` has no record: it deletes the OpenMetadata service only if its
+  `connection.clientId` equals the scanner's client ID read from the VM's secret file. A failed cleanup keeps that file
+  so the step can be retried; it is removed after a successful one.
+- **A rollback is persisted step by step**, and once nothing is recorded any workspace can be the next target.
 - **Tenant settings are merged, not replaced.** The settings API replaces the group list, so the script reads the
   current list, appends our group, writes it back and reads it again. Rollback removes only our group from the
   **current** list and stops with a drift report if anyone else changed the setting since (`--accept-drift` overrides
@@ -219,9 +223,9 @@ below. The VMs were started for the run and deallocated afterwards.
 
 | # | Write | Approved | Applied | Rollback |
 |---|---|---|---|---|
-| 1 | Entra app `inventory-om-powerbi-scanner`, no API permissions, no admin consent | yes | yes | delete the app by recorded ID |
-| 2 | Short-lived client secret (7 days), streamed to the VM | yes | yes | delete the credential by key ID; remove the VM file |
-| 3 | Security group containing the app's service principal | yes | yes | delete the group by recorded ID |
+| 1 | Entra app `inventory-om-powerbi-scanner`, no API permissions, no admin consent | yes | yes | delete the app by recorded ID, after the marker check; its secrets go with it |
+| 2 | Short-lived client secret (7 days), streamed to the VM | yes | yes | no separate step: the secret is deleted with the app (only its key ID and expiry are recorded); `om_powerbi cleanup` removes the VM file once the service is gone |
+| 3 | Security group containing the app's service principal | yes | yes | delete the service principal and the group by recorded ID, after the marker check |
 | 4 | Add that group to the three read-only settings | yes | yes | remove only our group from the current list, after a drift check |
 | 5 | OpenMetadata VM, only if absent | yes (reuse expected) | no-op, reused | the existing lab teardown, only for a VM this run deployed |
 | 6 | Fabric items `inventory_sm_replenishment` and `inventory_rpt_replenishment`; stop on a name collision | yes | yes | delete by recorded ID after the marker check |

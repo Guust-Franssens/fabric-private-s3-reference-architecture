@@ -34,6 +34,10 @@ SOURCE_TYPES = {"container"}
 class OpenMetadataError(RuntimeError):
     """A failed call; the message holds the method, path and status, never a credential."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class Client:
     """A tiny OpenMetadata REST client that logs in as the admin once."""
@@ -56,7 +60,7 @@ class Client:
             with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - fixed in-cluster URL
                 payload = response.read()
         except urllib.error.HTTPError as error:
-            raise OpenMetadataError(f"{method} {path} returned HTTP {error.code}") from None
+            raise OpenMetadataError(f"{method} {path} returned HTTP {error.code}", error.code) from None
         except urllib.error.URLError:
             raise OpenMetadataError(f"{method} {path} failed: connection error") from None
         return json.loads(payload) if payload else None
@@ -71,7 +75,7 @@ class Client:
         try:
             return self.get(path, **params)
         except OpenMetadataError as error:
-            if "HTTP 404" in str(error):
+            if error.status == 404:
                 return None
             raise
 
